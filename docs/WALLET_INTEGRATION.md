@@ -33,10 +33,9 @@ tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ### Path B: Direct HTTP/JSON API (`scruple-mint-api`) — For Third-Party Clients & Services
 Non-Rust wallets, `scruple-pay` HTTP `402` gateways, and web/mobile clients can call the guardian HTTP/JSON API directly while using `scruple-cash-core` + `scruple-cash-zk` (or a compatible pure-Rust/WASM prover) for commitments, nullifiers, `scashA...` tokens, ML-DSA-65 verification, and STARK proving.
 
-### HTTP / Transport Note
-To stay **100% pure Rust with zero C/C++ build dependencies and zero classical elliptic curves** (no `openssl`, `ring`, `aws-lc-sys`, or `secp256k1`), `scruple-mint-api` and `scruple-cash-wallet` speak plain HTTP/1.1 by default:
-- **Localhost / Devnet / LAN:** Connect directly over `http://127.0.0.1:3338` (or a local sidecar proxy).
-- **Public Testnet / Production:** Terminate PQ-TLS (`TLS 1.3` with `X25519MLKEM768`) at a reverse proxy (Caddy/Nginx/Envoy) or route over **Tor `.onion` hidden services**. Set `trust_forwarded_for: true` in `ApiConfig` (or `--trust-forwarded-for` on `scruple-mint serve`) only when running behind a trusted reverse proxy so per-IP rate limiting keys off the real client IP.
+### HTTPS / Transport Note
+- **Wallet Client (`scruple-cash-wallet` / `scruple-cash`):** Natively supports **`https://` (TLS 1.3 via `rustls` with Mozilla WebPKI root certificates)** out of the box, while still permitting `http://127.0.0.1:...` for local Devnet and integration tests. **Always use `https://`** (e.g., behind Cloudflare Tunnel, Caddy, or Nginx) for all non-loopback endpoints.
+- **Mint Gateway (`scruple-mint-api` / `scruple-mint`):** Remains 100% pure Rust (zero C/C++ or elliptic-curve crates in protocol/server layers) and binds plain HTTP locally (`127.0.0.1:3338`). For public Testnet or production deployments, terminate PQ-TLS (`TLS 1.3` with `X25519MLKEM768`) at a reverse proxy (Cloudflare Tunnel / Caddy / Nginx / Envoy) or expose via **Tor `.onion` hidden services**. Set `trust_forwarded_for: true` in `ApiConfig` (or `--trust-forwarded-for` on `scruple-mint serve`) only when running behind a trusted reverse proxy so per-IP rate limiting keys off the real client IP.
 
 ---
 

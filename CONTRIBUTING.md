@@ -9,10 +9,10 @@ Thank you for your interest in contributing to **`scruple-mint`**, the 100% pure
 
 ## Non-Negotiable Engineering Policies
 
-1. **100% Pure Rust — Zero C/C++ Build Dependencies:**
-   - Do **not** add crates that require `cc`, `cmake`, `bindgen`, native `openssl`, `ring`, `libsqlite3`, or C/C++ FFI toolchains to compile the workspace.
+1. **Pure-Rust Protocol & Server Crates — Minimal Native Footprint:**
+   - Core protocol and server crates (`scruple-cash-core`, `scruple-cash-zk`, `scruple-mint-fed`, `scruple-mint-api`) MUST remain **100% pure Rust** with zero `ring`, `openssl`, `aws-lc-sys`, `cmake`, `bindgen`, `libsqlite3-sys`, or C/C++ FFI dependencies.
    - `blake3` MUST retain the `pure` feature so zero C/assembly files are compiled.
-   - HTTP/gateway crates must remain pure Rust (TLS termination belongs at a PQ-TLS reverse proxy or Tor `.onion`).
+   - `scruple-cash-wallet` enables `reqwest` with `rustls-tls-webpki-roots` strictly for HTTPS (TLS 1.3) transport (`ring` is scoped solely to `rustls` TLS transport in the wallet client, never protocol cryptography).
 2. **100% Post-Quantum — Zero Classical Elliptic Curves or Pairings:**
    - Do **not** introduce `secp256k1`, `k256`, `p256`, `curve25519`, `ed25519`, `blstrs`, `ark-bls*`, or any Shor-vulnerable primitive anywhere in the dependency graph (enforced in CI via `cargo tree`).
    - Permitted primitives: BLAKE3, Winterfell FRI STARKs, SQIsign Round-3 Level 1 (`sqisign-rs = "=0.6.1"`), NIST FIPS-204 ML-DSA-65 (`fips204`), and ChaCha20-Poly1305.

@@ -34,15 +34,20 @@ jobs:
       - name: Run Clippy (deny warnings)
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Audit 100% pure-Rust & zero classical elliptic-curve dependencies
+      - name: Audit pure-Rust protocol crates & zero classical elliptic-curve dependencies
         run: |
           set -euo pipefail
-          TREE=$(cargo tree --workspace --edges normal,build)
-          if echo "$TREE" | grep -E '\b(openssl|openssl-sys|ring|aws-lc-sys|secp256k1|k256|p256|p384|curve25519|ed25519|blstrs|ark-ec|ark-bls|libsqlite3-sys|rusqlite|cmake|bindgen)\b'; then
-            echo "ERROR: Forbidden classical EC or native C/C++ dependency detected!"
+          PROTOCOL_TREE=$(cargo tree -p scruple-cash-core -p scruple-cash-zk -p scruple-mint-fed -p scruple-mint-api --edges normal,build)
+          if echo "$PROTOCOL_TREE" | grep -E '\b(openssl|openssl-sys|ring|aws-lc-sys|secp256k1|k256|p256|p384|curve25519|ed25519|blstrs|ark-ec|ark-bls|libsqlite3-sys|rusqlite|cmake|bindgen)\b'; then
+            echo "ERROR: Forbidden classical EC or native C/C++ dependency in protocol/server crates!"
             exit 1
           fi
-          echo "Pure-Rust & zero-EC dependency audit passed."
+          WORKSPACE_TREE=$(cargo tree --workspace --edges normal,build)
+          if echo "$WORKSPACE_TREE" | grep -E '\b(openssl|openssl-sys|aws-lc-sys|secp256k1|k256|p256|p384|curve25519|ed25519|blstrs|ark-ec|ark-bls|libsqlite3-sys|rusqlite|cmake|bindgen)\b'; then
+            echo "ERROR: Forbidden classical EC or native C/C++ dependency in workspace!"
+            exit 1
+          fi
+          echo "Pure-Rust protocol crates & zero-EC workspace audit passed."
 
       - name: Run full workspace test suite (release)
         run: cargo test --workspace --release

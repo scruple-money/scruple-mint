@@ -242,3 +242,25 @@ async fn decode_response<T: DeserializeOwned>(resp: reqwest::Response) -> Wallet
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn federation_client_builds_with_rustls_tls_and_accepts_https_and_loopback_urls() {
+        let client = FederationClient::new(vec![
+            "https://mint.testnet.scruple.money/".into(),
+            "http://127.0.0.1:3338".into(),
+        ])
+        .expect("reqwest client with rustls-tls-webpki-roots should build cleanly");
+        assert_eq!(
+            client.urls(),
+            &[
+                "https://mint.testnet.scruple.money".to_string(),
+                "http://127.0.0.1:3338".to_string(),
+            ]
+        );
+        assert!(FederationClient::new(vec![]).is_err());
+    }
+}
