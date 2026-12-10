@@ -170,6 +170,14 @@ enum Commands {
         #[arg(long)]
         quote_id: String,
     },
+    /// Resume and reconcile any interrupted write-ahead sends, melts, receives, or mints.
+    RecoverPending,
+    /// Migrate unspent notes from retired Merkle trees into the federation's active tree.
+    Migrate {
+        /// 64-hex federation_id.
+        #[arg(long)]
+        fed_id: String,
+    },
     /// Generate a fresh HTLC invoice (preimage saved in wallet) or lock an HTLC scashA... note.
     HtlcCreate {
         /// Generate a receiver HTLC invoice (preimage + htlc_digest + receiver_pk) instead of locking a note.
@@ -303,6 +311,17 @@ async fn run(cli: Cli) -> Result<(), String> {
             if let Some(ref fh) = fed_id {
                 let filter = fh.trim().to_ascii_lowercase();
                 balances.retain(|b| b.federation_id == filter);
+            }
+            for b in &balances {
+                if b.retired_tree_note_count > 0 {
+                    eprintln!(
+                        "WARNING: federation {} has {} unspent note(s) ({} grains) in a RETIRED tree! Run `scruple-cash migrate --fed-id {}` before sunset.",
+                        b.federation_id,
+                        b.retired_tree_note_count,
+                        b.retired_tree_grains,
+                        b.federation_id
+                    );
+                }
             }
             println!(
                 "{}",
@@ -441,6 +460,34 @@ async fn run(cli: Cli) -> Result<(), String> {
             println!(
                 "{}",
                 serde_json::to_string_pretty(&quote).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::RecoverPending => {
+            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
+                .map_err(|e| e.to_string())?;
+            let summary = wallet.recover_pending().await.map_err(|e| e.to_string())?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&summary).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Migrate { fed_id } => {
+            let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
+                .map_err(|e| e.to_string())?;
+            let fid = parse_hash32(&fed_id, "fed_id")?;
+            let migrated = wallet
+                .migrate_retired_notes(&fid)
+                .await
+                .map_err(|e| e.to_string())?;
+            let out = serde_json::json!({
+                "federation_id": fed_id,
+                "migrated_notes": migrated,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
             );
             Ok(())
         }

@@ -8,14 +8,15 @@
 //!    monotonic per-tree counters, and cross-tree auto-migration over live HTTP with real STARK proofs.
 
 use std::net::SocketAddr;
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
 use rand::rngs::StdRng;
 use rand::{RngCore, SeedableRng};
-use tokio::net::TcpListener;
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use scruple_cash_core::{
@@ -24,13 +25,13 @@ use scruple_cash_core::{
     derive_multisig_pubkey, format_address_bech32m, generate_keypair_from_seed,
     parse_bech32m_for_network, sign_message, CheckStateRequest, CompactNote, Encoder,
     FederationStatus, GuardianDescriptor, Hash32, HtlcLock, HtlcWitness, LockAuthorization,
-    LockDescriptor, LockWitness, MeltQuoteRequest, MeltRequest, MeltSpeed, MintOutputSpec,
-    MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker, Network,
-    NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
+    LockDescriptor, LockWitness, MeltQuoteRequest, MeltRequest, MeltSpeed, MeltState,
+    MintOutputSpec, MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker,
+    Network, NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
     ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_CHECKSTATE_BATCH, MAX_NOTE_AMOUNT_EXCLUSIVE,
     MAX_RESTORE_BATCH, MAX_TREE_LEAVES, SUITE_PQ_STARK_BLAKE3, TOKEN_PREFIX, TOKEN_VERSION_V1,
 };
-use scruple_cash_wallet::Wallet;
+use scruple_cash_wallet::{PendingReceiveRecord, Wallet, WalletError};
 use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
 use scruple_mint_fed::{
     FedError, FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
@@ -307,6 +308,7 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
         lock_witnesses: vec![],
         refund_note_id: None,
         refund_lock_hash: None,
+        refund_recovery_hint: None,
         recovery_hints: vec![],
     };
     let swap_out_cm = compute_commitment(
@@ -397,6 +399,7 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             lock_witnesses: vec![],
             refund_note_id: None,
             refund_lock_hash: None,
+            refund_recovery_hint: None,
             recovery_hints: vec![],
         })
         .unwrap();
@@ -464,6 +467,7 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             lock_witnesses: vec![],
             refund_note_id: None,
             refund_lock_hash: None,
+            refund_recovery_hint: None,
             recovery_hints: vec![],
         }),
         Err(FedError::Conflict(_))
@@ -636,6 +640,7 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
             lock_witnesses: vec![],
             refund_note_id: None,
             refund_lock_hash: None,
+            refund_recovery_hint: None,
             recovery_hints: vec![],
         })
         .unwrap_err();
@@ -1412,4 +1417,687 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
         .all(|n| n.tree_id == 1));
 
     let _ = shutdown_tx.send(true);
+}
+
+// ---------------------------------------------------------------------------
+// Fault-injecting HTTP/1.1 reverse proxy helper for C1, C3, C4 live tests
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Debug)]
+enum ProxyFault {
+    /// Forward request to upstream, wait for upstream commit + full response,
+    /// then drop the client TCP stream without forwarding the response (one-shot).
+    DropAfterCommit(String),
+    /// Forward request to upstream, then rewrite `"leaf_indices":[...]` to `"leaf_indices":[]`
+    /// in the JSON body before replying to the client (one-shot).
+    MutateEmptyLeafIndices(String),
+}
+
+async fn spawn_fault_proxy(
+    upstream: SocketAddr,
+    fault: Arc<Mutex<Option<ProxyFault>>>,
+) -> (String, watch::Sender<bool>) {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let proxy_addr = listener.local_addr().unwrap();
+    let (tx, mut rx) = watch::channel(false);
+
+    tokio::spawn(async move {
+        loop {
+            tokio::select! {
+                _ = rx.changed() => break,
+                accepted = listener.accept() => {
+                    let Ok((client, _)) = accepted else { break };
+                    let fault_ref = Arc::clone(&fault);
+                    tokio::spawn(async move {
+                        let _ = handle_proxy_conn(client, upstream, fault_ref).await;
+                    });
+                }
+            }
+        }
+    });
+
+    (format!("http://{proxy_addr}"), tx)
+}
+
+async fn handle_proxy_conn(
+    mut client: TcpStream,
+    upstream_addr: SocketAddr,
+    fault: Arc<Mutex<Option<ProxyFault>>>,
+) -> std::io::Result<()> {
+    // 1. Read full HTTP/1.1 request headers from client.
+    let mut req_buf = Vec::with_capacity(4096);
+    let mut tmp = [0u8; 4096];
+    let header_end = loop {
+        if let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos + 4;
+        }
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            return Ok(());
+        }
+        req_buf.extend_from_slice(&tmp[..n]);
+    };
+
+    let header_str = String::from_utf8_lossy(&req_buf[..header_end]).to_string();
+    let mut lines = header_str.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let path = request_line
+        .split_whitespace()
+        .nth(1)
+        .unwrap_or("")
+        .to_string();
+
+    let mut content_len: usize = 0;
+    let mut rebuilt_headers = format!("{request_line}\r\n");
+    for line in lines {
+        if line.is_empty() {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        if let Some(v) = lower.strip_prefix("content-length:") {
+            content_len = v.trim().parse().unwrap_or(0);
+        }
+        if lower.starts_with("connection:") {
+            continue;
+        }
+        rebuilt_headers.push_str(line);
+        rebuilt_headers.push_str("\r\n");
+    }
+    rebuilt_headers.push_str("Connection: close\r\n\r\n");
+
+    let mut body = req_buf[header_end..].to_vec();
+    while body.len() < content_len {
+        let n = client.read(&mut tmp).await?;
+        if n == 0 {
+            break;
+        }
+        body.extend_from_slice(&tmp[..n]);
+    }
+
+    // 2. Forward request to upstream and read FULL response (ensuring server commit finishes!).
+    let mut up = TcpStream::connect(upstream_addr).await?;
+    up.write_all(rebuilt_headers.as_bytes()).await?;
+    up.write_all(&body).await?;
+    up.flush().await?;
+
+    let mut resp_buf = Vec::with_capacity(4096);
+    up.read_to_end(&mut resp_buf).await?;
+
+    // 3. Evaluate one-shot fault injection.
+    let active_fault = {
+        let mut g = fault.lock().unwrap();
+        match g.as_ref() {
+            Some(ProxyFault::DropAfterCommit(p)) if p == &path => g.take(),
+            Some(ProxyFault::MutateEmptyLeafIndices(p)) if p == &path => g.take(),
+            _ => None,
+        }
+    };
+
+    match active_fault {
+        Some(ProxyFault::DropAfterCommit(_)) => {
+            // Upstream committed! Drop client stream immediately without replying.
+            drop(client);
+            return Ok(());
+        }
+        Some(ProxyFault::MutateEmptyLeafIndices(_)) => {
+            if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let resp_hdr = String::from_utf8_lossy(&resp_buf[..pos]).to_string();
+                let resp_body = String::from_utf8_lossy(&resp_buf[pos + 4..]).to_string();
+                let mutated_body = if let Some(start) = resp_body.find("\"leaf_indices\":[") {
+                    let after = &resp_body[start + "\"leaf_indices\":[".len()..];
+                    if let Some(end) = after.find(']') {
+                        format!(
+                            "{}\"leaf_indices\":[]{}",
+                            &resp_body[..start],
+                            &after[end + 1..]
+                        )
+                    } else {
+                        resp_body
+                    }
+                } else {
+                    resp_body
+                };
+                let mut out_hdr = String::new();
+                for (idx, line) in resp_hdr.split("\r\n").enumerate() {
+                    if idx == 0 {
+                        out_hdr.push_str(line);
+                        out_hdr.push_str("\r\n");
+                        continue;
+                    }
+                    let lower = line.to_ascii_lowercase();
+                    if lower.starts_with("content-length:") || lower.starts_with("connection:") {
+                        continue;
+                    }
+                    out_hdr.push_str(line);
+                    out_hdr.push_str("\r\n");
+                }
+                out_hdr.push_str(&format!(
+                    "Content-Length: {}\r\nConnection: close\r\n\r\n",
+                    mutated_body.len()
+                ));
+                client.write_all(out_hdr.as_bytes()).await?;
+                client.write_all(mutated_body.as_bytes()).await?;
+                client.flush().await?;
+                return Ok(());
+            }
+        }
+        None => {}
+    }
+
+    // 4. Normal passthrough (forcing Connection: close so each request gets fresh framing).
+    if let Some(pos) = resp_buf.windows(4).position(|w| w == b"\r\n\r\n") {
+        let resp_hdr = String::from_utf8_lossy(&resp_buf[..pos]).to_string();
+        let resp_body = &resp_buf[pos + 4..];
+        let mut out_hdr = String::new();
+        for (idx, line) in resp_hdr.split("\r\n").enumerate() {
+            if idx == 0 {
+                out_hdr.push_str(line);
+                out_hdr.push_str("\r\n");
+                continue;
+            }
+            if line.to_ascii_lowercase().starts_with("connection:") {
+                continue;
+            }
+            out_hdr.push_str(line);
+            out_hdr.push_str("\r\n");
+        }
+        out_hdr.push_str("Connection: close\r\n\r\n");
+        client.write_all(out_hdr.as_bytes()).await?;
+        client.write_all(resp_body).await?;
+    } else {
+        client.write_all(&resp_buf).await?;
+    }
+    client.flush().await?;
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// 6. C1 + C2 + C4 + H4: Fault-injecting HTTP proxy drops committed responses
+//    for mint, send, and melt -> Argon2id wallet reopen + recover_pending()
+//    recovers funds with zero loss + Path-B refund restored & SPENT cleanly!
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_spend() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+
+    let fix = build_engine(Network::Devnet, 61, ScrupleCashZkVerifier);
+    let fed_id = fix.fed_id;
+    let state = ApiState::new(
+        Arc::clone(&fix.engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, router, shutdown_rx).await;
+    });
+
+    let fault = Arc::new(Mutex::new(None::<ProxyFault>));
+    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let passphrase = Some("argon2id-wal-test-passphrase".to_string());
+
+    let (mut alice, alice_mnemonic) = Wallet::init(
+        alice_dir.path(),
+        Network::Devnet,
+        passphrase.clone(),
+        Some(1_000_000),
+    )
+    .unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .await
+        .unwrap();
+
+    let (mut bob, _) =
+        Wallet::init(bob_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
+    bob.join_federation(std::slice::from_ref(&proxy_url), None)
+        .await
+        .unwrap();
+
+    // --- (a) C4: Drop HTTP response AFTER server commits `POST /v1/mint/xsl` (`Issued`) ---
+    let q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+    fix.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
+    fix.rpc.mine_empty_blocks(3);
+    fix.engine.tick_l1_sync().unwrap();
+
+    *fault.lock().unwrap() = Some(ProxyFault::DropAfterCommit("/v1/mint/xsl".into()));
+    let mint_err = alice.mint(&fed_id, &q.quote_id).await.unwrap_err();
+    assert!(
+        matches!(mint_err, WalletError::Transport(_)),
+        "expected dropped HTTP error on mint, got {mint_err:?}"
+    );
+    assert_eq!(
+        fix.engine.get_mint_quote(&q.quote_id).unwrap().state,
+        MintQuoteState::Issued,
+        "server MUST have committed the mint before proxy dropped response"
+    );
+
+    // Simulate process crash + reopen Argon2id-encrypted wallet from disk -> `recover_pending()`!
+    drop(alice);
+    let mut alice = Wallet::open(alice_dir.path(), Network::Devnet, passphrase.clone()).unwrap();
+    assert_eq!(alice.balance_for_federation(&fed_id), 0);
+    let rec_mint = alice.recover_pending().await.unwrap();
+    assert_eq!(rec_mint.recovered_mints, vec![q.quote_id.clone()]);
+    assert!(rec_mint.errors.is_empty(), "errors: {:?}", rec_mint.errors);
+    assert_eq!(alice.balance_for_federation(&fed_id), 200_000);
+
+    // --- (b) C1: Drop HTTP response AFTER server commits `POST /v1/swap` during `send` ---
+    *fault.lock().unwrap() = Some(ProxyFault::DropAfterCommit("/v1/swap".into()));
+    let send_err = alice
+        .send(&fed_id, 40_000, "wal-drop-send")
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(send_err, WalletError::Transport(_)),
+        "expected dropped HTTP error on send, got {send_err:?}"
+    );
+
+    // Reopen from disk -> WAL PendingSendRecord MUST exist and recover exact token + change!
+    drop(alice);
+    let mut alice = Wallet::open(alice_dir.path(), Network::Devnet, passphrase.clone()).unwrap();
+    assert_eq!(alice.data().pending_sends.len(), 1);
+    let rec_send = alice.recover_pending().await.unwrap();
+    assert!(rec_send.errors.is_empty(), "errors: {:?}", rec_send.errors);
+    assert_eq!(rec_send.recovered_sends.len(), 1);
+    assert_eq!(alice.balance_for_federation(&fed_id), 159_999);
+    assert!(alice.data().pending_sends.is_empty());
+
+    // Bob MUST be able to genuinely redeem the recovered `scashA...` bearer token!
+    let recovered_token = &rec_send.recovered_sends[0].token;
+    bob.receive(recovered_token).await.unwrap();
+    assert_eq!(bob.balance_for_federation(&fed_id), 39_999);
+
+    // --- (c) C1: Drop HTTP response AFTER server commits `POST /v1/melt/xsl` (Path B) ---
+    let l1_dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0xCC; 32]);
+    *fault.lock().unwrap() = Some(ProxyFault::DropAfterCommit("/v1/melt/xsl".into()));
+    let melt_err = alice
+        .melt(&fed_id, &l1_dest, 50_000, MeltSpeed::Batched, true)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(melt_err, WalletError::Transport(_)),
+        "expected dropped HTTP error on melt, got {melt_err:?}"
+    );
+
+    // Reopen from disk -> WAL PendingMeltRecord (`submitted == false`) MUST recover cleanly!
+    drop(alice);
+    let mut alice = Wallet::open(alice_dir.path(), Network::Devnet, passphrase).unwrap();
+    assert_eq!(alice.data().pending_melts.len(), 1);
+    let melt_qid = alice.data().pending_melts.keys().next().unwrap().clone();
+    assert!(!alice.data().pending_melts[&melt_qid].submitted);
+    let rec_melt = alice.recover_pending().await.unwrap();
+    assert!(rec_melt.errors.is_empty(), "errors: {:?}", rec_melt.errors);
+    assert_eq!(rec_melt.recovered_melts, vec![melt_qid.clone()]);
+    assert!(alice.data().pending_melts[&melt_qid].submitted);
+
+    // --- (d) C2: Drive that recovered Path-B melt to timeout -> anti-zombie -> Refunded,
+    //     wipe wallet, restore from 24-word mnemonic, AND SPEND the restored refund note! ---
+    let batch_rep = fix.engine.tick_melt_batch().unwrap();
+    let batch_txid = batch_rep.l1_txid.expect("melt batch broadcast");
+    assert!(fix.rpc.evict_from_mempool(&batch_txid));
+    let now = fix.engine.info().unwrap().epoch_timestamp;
+    fix.engine
+        .set_consensus_timestamp_for_test(now + 90_000)
+        .unwrap();
+    assert_eq!(fix.engine.tick_l1_sync().unwrap().batches_invalidating, 1);
+    fix.rpc.mine_mempool_block();
+    fix.rpc.mine_empty_blocks(1);
+    assert_eq!(fix.engine.tick_l1_sync().unwrap().batches_refunded, 1);
+
+    let restored_dir = tempfile::tempdir().unwrap();
+    let (mut restored_alice, summaries) = Wallet::restore_from_mnemonic(
+        restored_dir.path(),
+        Network::Devnet,
+        &alice_mnemonic,
+        None,
+        std::slice::from_ref(&proxy_url),
+        Some(64),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summaries[0].unspent_notes_restored, 2); // change (104_999) + Path-B refund (55_000)
+    assert_eq!(restored_alice.balance_for_federation(&fed_id), 159_999);
+
+    // Spend > change (120_000 > 104_999) so the restored Path-B refund note MUST be spent via real STARK!
+    let spend_refund = restored_alice
+        .send(&fed_id, 120_000, "spend-restored-path-b-refund")
+        .await
+        .unwrap();
+    assert_eq!(restored_alice.balance_for_federation(&fed_id), 39_998);
+    bob.receive(&spend_refund.token).await.unwrap();
+    assert_eq!(bob.balance_for_federation(&fed_id), 159_998);
+
+    let _ = proxy_shutdown.send(true);
+    let _ = shutdown_tx.send(true);
+}
+
+// ---------------------------------------------------------------------------
+// 7. H6: Tree rotation between counter allocation & uncommitted mint/receive
+//    retry cleanly re-allocates on the new active tree and succeeds!
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active_tree() {
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let addr = listener.local_addr().unwrap();
+    let base_url = format!("http://{addr}");
+
+    let fix = build_engine(Network::Devnet, 71, ScrupleCashZkVerifier);
+    let fed_id = fix.fed_id;
+    let state = ApiState::new(
+        Arc::clone(&fix.engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, router, shutdown_rx).await;
+    });
+
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, _) =
+        Wallet::init(alice_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+    let (mut bob, _) =
+        Wallet::init(bob_dir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
+    bob.join_federation(std::slice::from_ref(&base_url), None)
+        .await
+        .unwrap();
+
+    // 7a. Create & fund a mint quote while active_tree_id == 0, then simulate a persisted
+    //     uncommitted `allocated_counter = Some((0, 0))` right before tree rotates 0 -> 1!
+    let q = alice.mint_quote(&fed_id, 60_000).await.unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+    fix.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 60_000)]);
+    fix.rpc.mine_empty_blocks(3);
+    fix.engine.tick_l1_sync().unwrap();
+
+    let alloc_c0 = alice.data_mut().counters.allocate_next(&fed_id, 0).unwrap();
+    alice
+        .data_mut()
+        .pending_mint_quotes
+        .get_mut(&q.quote_id)
+        .unwrap()
+        .allocated_counter = Some((0, alloc_c0));
+
+    // Rotate active tree: 0 -> 1 before Alice retries `mint`!
+    assert_eq!(fix.engine.maybe_rotate_active_tree(true).unwrap(), Some(1));
+
+    let (minted, _) = alice.mint(&fed_id, &q.quote_id).await.unwrap();
+    assert_eq!(
+        minted.tree_id, 1,
+        "uncommitted mint must re-allocate onto new active tree 1"
+    );
+    assert_eq!(minted.amount, 60_000);
+    assert_eq!(alice.balance_for_federation(&fed_id), 60_000);
+
+    // 7b. Alice sends a token on tree 1; simulate Bob having an uncommitted PendingReceiveRecord
+    //     pinned to retired tree 0 (`out_tree_id = 0`) -> receive MUST re-allocate on tree 1!
+    let sent = alice
+        .send(&fed_id, 20_000, "h6-rotate-receive")
+        .await
+        .unwrap();
+    let decoded = TokenV1::decode_string(&sent.token).unwrap();
+    let note_id = compute_note_id(&decoded.notes[0].secret);
+    let cm = compute_commitment(
+        &fed_id,
+        decoded.notes[0].tree_id,
+        decoded.notes[0].amount,
+        &BEARER_LOCK_HASH,
+        &note_id,
+    )
+    .unwrap();
+    let in_nf = compute_nullifier(
+        &fed_id,
+        decoded.notes[0].tree_id,
+        &cm,
+        &decoded.notes[0].secret,
+    );
+    let rx_key = format!("{}:{}", hex::encode(fed_id), hex::encode(in_nf));
+    let bob_c0 = bob.data_mut().counters.allocate_next(&fed_id, 0).unwrap();
+    bob.data_mut().pending_receives.insert(
+        rx_key,
+        PendingReceiveRecord {
+            out_tree_id: 0, // stale retired tree!
+            hd_counter: bob_c0,
+            request_id: "stale_tree0_rx".into(),
+            token_str: sent.token.clone(),
+        },
+    );
+
+    let (bob_note, _) = bob.receive(&sent.token).await.unwrap();
+    assert_eq!(
+        bob_note.tree_id, 1,
+        "uncommitted receive must re-allocate onto new active tree 1"
+    );
+    assert_eq!(bob_note.amount, 19_999);
+    assert_eq!(bob.balance_for_federation(&fed_id), 19_999);
+
+    let _ = shutdown_tx.send(true);
+}
+
+// ---------------------------------------------------------------------------
+// 8. C3 over live HTTP (malicious empty `leaf_indices` -> WalletError::InvalidResponse,
+//    zero panic) + Anti-zombie sweep top-up when first Hot UTXO < sweep_fee + DUST_FLOOR
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topup() {
+    // --- 8a. C3 over live HTTP: malicious guardian returns `leaf_indices: []` ---
+    let listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let upstream_addr = listener.local_addr().unwrap();
+
+    let fix_http = build_engine(Network::Devnet, 81, TestDigestStarkVerifier);
+    let fed_id = fix_http.fed_id;
+    let state = ApiState::new(
+        Arc::clone(&fix_http.engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    );
+    let (shutdown_tx, shutdown_rx) = watch::channel(false);
+    let router = build_router(state);
+    tokio::spawn(async move {
+        let _ = serve_listener(listener, router, shutdown_rx).await;
+    });
+
+    let fault = Arc::new(Mutex::new(None::<ProxyFault>));
+    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
+
+    let wdir = tempfile::tempdir().unwrap();
+    let (mut wallet, _) =
+        Wallet::init(wdir.path(), Network::Devnet, None, Some(1_000_000)).unwrap();
+    wallet
+        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .await
+        .unwrap();
+
+    let q = wallet.mint_quote(&fed_id, 50_000).await.unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+    fix_http
+        .rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 50_000)]);
+    fix_http.rpc.mine_empty_blocks(3);
+    fix_http.engine.tick_l1_sync().unwrap();
+
+    *fault.lock().unwrap() = Some(ProxyFault::MutateEmptyLeafIndices("/v1/mint/xsl".into()));
+    let err = wallet.mint(&fed_id, &q.quote_id).await.unwrap_err();
+    assert!(
+        matches!(err, WalletError::InvalidResponse(_)),
+        "malicious empty leaf_indices MUST return typed WalletError::InvalidResponse (zero panic), got {err:?}"
+    );
+
+    let _ = proxy_shutdown.send(true);
+    let _ = shutdown_tx.send(true);
+
+    // --- 8b. Anti-zombie sweep with first Hot Pool UTXO < sweep_fee + DUST_FLOOR ---
+    // Construct a fresh federation whose earliest Hot Pool UTXO (sorted first by outpoint) is
+    // strictly 5_100 grains (< est_fee + 5_000 DUST_FLOOR), followed by a 100_000 UTXO and a
+    // 50_000 unreserved UTXO for anti-zombie top-up!
+    let mut cold_seeds = Vec::new();
+    let mut hot_seeds = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut signers = Vec::new();
+    for i in 0u8..4 {
+        let bft = GuardianBftKeypair::from_seed(i, &[91u8.wrapping_add(i + 1); 32]);
+        let cold_seed = [91u8.wrapping_add(i + 20); 64];
+        let hot_seed = [91u8.wrapping_add(i + 60); 64];
+        descriptors.push(GuardianDescriptor {
+            guardian_id: i,
+            name: format!("g{i}"),
+            url: format!("http://127.0.0.1:0/g{i}"),
+            mldsa65_pk: bft.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
+        });
+        signers.push(bft);
+        cold_seeds.push(cold_seed);
+        hot_seeds.push(hot_seed);
+    }
+    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
+    let mut vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
+            .unwrap();
+    let hot0 = vault_keys
+        .derive_address(VaultTier::HotPayoutPool, 0)
+        .unwrap();
+
+    let mut cfg =
+        FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
+    cfg.fees.min_melt_fee_reserve_grains = 5_000;
+
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    // Block 1 -> tiny 5_100-grain UTXO (guaranteed first by outpoint sort, < sweep_fee + 5_000!)
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 5_100)]);
+    // Block 2 -> 100_000-grain UTXO (combined with 5_100 to fund the 60_000 melt batch)
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 100_000)]);
+    // Block 3 -> 50_000-grain unreserved UTXO (available to top up the anti-zombie sweep!)
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 50_000)]);
+    rpc.mine_empty_blocks(3);
+
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::in_memory().unwrap(),
+            rpc.clone(),
+            TestDigestStarkVerifier,
+        )
+        .unwrap(),
+    );
+    engine.tick_l1_sync().unwrap();
+    let fix_az = EngineFixture {
+        fed_id: engine.federation_id(),
+        engine,
+        rpc,
+    };
+
+    // Mint a 65_000-grain note (note: its deposit goes to hot_addr, adding another UTXO at higher height).
+    let note = mint_note(&fix_az, 65_000, BEARER_LOCK_HASH, 91);
+    let dest_hash = [0xDD; 32];
+    let dest_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &dest_hash);
+    let mq = fix_az
+        .engine
+        .create_melt_quote(MeltQuoteRequest {
+            address: dest_addr,
+            amount_grains: 60_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    let anchor = fix_az.engine.merkle_root(0).unwrap().anchor_root;
+    let bind = compute_melt_bind_digest(
+        "req_az_small_first",
+        &mq.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &dest_hash,
+        60_000,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+    );
+    let stmt = SwapMeltStatement {
+        federation_id: fix_az.fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: anchor,
+        nullifiers: vec![note.nf],
+        out_commitments: vec![],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 65_000,
+        fee: 0,
+        bind_digest: bind,
+    };
+    fix_az
+        .engine
+        .melt(MeltRequest {
+            request_id: "req_az_small_first".into(),
+            quote_id: mq.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: anchor,
+            nullifiers: vec![note.nf],
+            out_commitments: vec![],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: bind,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        })
+        .unwrap();
+
+    let batch_rep = fix_az.engine.tick_melt_batch().unwrap();
+    let batch_txid = batch_rep.l1_txid.expect("melt batch should broadcast");
+    assert!(fix_az.rpc.evict_from_mempool(&batch_txid));
+
+    let now = fix_az.engine.info().unwrap().epoch_timestamp;
+    fix_az
+        .engine
+        .set_consensus_timestamp_for_test(now + 90_000)
+        .unwrap();
+
+    // Anti-zombie sweep MUST top up the tiny 5_100 first input with the unreserved 50_000 UTXO!
+    let inv_rep = fix_az.engine.tick_l1_sync().unwrap();
+    assert_eq!(inv_rep.batches_invalidating, 1);
+
+    // Confirm the topped-up anti-zombie sweep -> clean Refunded (Path A, zero stranding)!
+    fix_az.rpc.mine_mempool_block();
+    fix_az.rpc.mine_empty_blocks(1);
+    let ref_rep = fix_az.engine.tick_l1_sync().unwrap();
+    assert_eq!(ref_rep.batches_refunded, 1);
+    assert_eq!(
+        fix_az.engine.get_melt_quote(&mq.quote_id).unwrap().state,
+        MeltState::Refunded
+    );
 }

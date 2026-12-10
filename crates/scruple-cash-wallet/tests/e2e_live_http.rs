@@ -7,12 +7,15 @@ use tokio::sync::watch;
 use scruple_cash_core::{
     derive_multisig_pubkey, format_address_bech32m, parse_bech32m_for_network, CustodyConfig,
     CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, L1Policy,
-    MeltSpeed, MeltState, MintLimits, MintQuoteState, MonotonicCounterTracker, Network, TokenV1,
-    TreesInfo, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
+    MeltSpeed, MeltState, MintLimits, MintQuoteState, MintResponse, MonotonicCounterTracker,
+    Network, SwapResponse, TokenV1, TreesInfo, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR,
+    MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_wallet::{
-    cross_fed_htlc_swap, epoch_attestation_digest, verify_merkle_root_response,
-    verify_quorum_epoch_attestation, Wallet, WalletError,
+    cross_fed_htlc_swap, epoch_attestation_digest, verify_htlc_locktime_margin,
+    verify_merkle_root_response, verify_mint_response, verify_quorum_epoch_attestation,
+    verify_swap_response, PendingMintQuoteRecord, Wallet, WalletError,
+    MIN_HTLC_LOCKTIME_MARGIN_SECS,
 };
 use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
 use scruple_mint_fed::{
@@ -491,4 +494,185 @@ async fn wallet_refuses_to_join_or_trust_unsafe_bft_quorum_federations() {
         );
         let _ = server_task.join();
     }
+}
+
+#[tokio::test]
+async fn adversarial_wal_issued_mint_path_b_refund_restore_and_checked_leaves() {
+    let fed = spawn_live_federation(Network::Devnet, 99).await;
+    let fed_id = fed.engine.federation_id();
+
+    // 1. C3: Checked leaf_indices lengths reject malformed/truncated guardian responses without panicking.
+    let info = fed.engine.info().unwrap();
+    let bad_mint_resp = MintResponse {
+        quote_id: "mq_bad".into(),
+        tree_id: 0,
+        leaf_indices: vec![], // shorter than expected 1!
+        new_root: [0x11; 32],
+        epoch_id: 1,
+        epoch_timestamp: info.epoch_timestamp,
+        guardian_sigs: vec![],
+    };
+    let mint_err = verify_mint_response(&info, &bad_mint_resp, 1).unwrap_err();
+    assert!(
+        matches!(mint_err, WalletError::InvalidResponse(_)),
+        "expected InvalidResponse for mismatched MintResponse leaf_indices, got {mint_err:?}"
+    );
+    let bad_swap_resp = SwapResponse {
+        request_id: "req_bad".into(),
+        out_tree_id: 0,
+        leaf_indices: vec![0], // shorter than expected 2!
+        new_root: [0x22; 32],
+        epoch_id: 1,
+        epoch_timestamp: info.epoch_timestamp,
+        guardian_sigs: vec![],
+    };
+    let swap_err = verify_swap_response(&info, &bad_swap_resp, 2).unwrap_err();
+    assert!(
+        matches!(swap_err, WalletError::InvalidResponse(_)),
+        "expected InvalidResponse for mismatched SwapResponse leaf_indices, got {swap_err:?}"
+    );
+
+    // 2. H3: HTLC locktime margin guard rejects expired and tight (< 300s) locktimes.
+    assert!(verify_htlc_locktime_margin(
+        1_800_000_000,
+        1_800_000_000,
+        3_600,
+        MIN_HTLC_LOCKTIME_MARGIN_SECS
+    )
+    .is_err());
+    assert!(verify_htlc_locktime_margin(
+        1_800_003_800,
+        1_800_000_000,
+        3_600,
+        MIN_HTLC_LOCKTIME_MARGIN_SECS
+    )
+    .is_err());
+    assert!(verify_htlc_locktime_margin(
+        1_800_003_900,
+        1_800_000_000,
+        3_600,
+        MIN_HTLC_LOCKTIME_MARGIN_SECS
+    )
+    .is_ok());
+
+    // 3. C4: Issued mint quote recovery via `recover_pending()` after simulated dropped HTTP response.
+    let alice_dir = tempfile::tempdir().unwrap();
+    let (mut alice, alice_mnemonic) = Wallet::init(
+        alice_dir.path(),
+        Network::Devnet,
+        Some("strong-argon2-passphrase".into()),
+        None,
+    )
+    .unwrap();
+    alice
+        .join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
+
+    let quote = alice.mint_quote(&fed_id, 200_000).await.unwrap();
+    let (_ver, dep_hash) = parse_bech32m_for_network(&quote.address, Network::Devnet).unwrap();
+    fed.rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
+    fed.rpc.mine_empty_blocks(3);
+    fed.engine.tick_l1_sync().unwrap();
+
+    let (minted, _mint_resp) = alice.mint(&fed_id, &quote.quote_id).await.unwrap();
+    assert_eq!(minted.amount, 200_000);
+    let allocated_counter = minted.hd_counter.expect("minted note has hd_counter");
+    let minted_tree_id = minted.tree_id;
+    let mut issued_quote = quote.clone();
+    issued_quote.state = MintQuoteState::Issued;
+
+    // Simulate process crash after server persisted MintResponse (`Issued`) but before wallet saved the note.
+    alice.data_mut().notes.clear();
+    alice.data_mut().pending_mint_quotes.insert(
+        quote.quote_id.clone(),
+        PendingMintQuoteRecord {
+            fed_id,
+            quote: issued_quote,
+            allocated_counter: Some((minted_tree_id, allocated_counter)),
+        },
+    );
+    assert_eq!(alice.balance_for_federation(&fed_id), 0);
+
+    let rec = alice.recover_pending().await.unwrap();
+    assert_eq!(rec.recovered_mints.len(), 1);
+    assert_eq!(alice.balance_for_federation(&fed_id), 200_000);
+    assert!(alice.data().pending_mint_quotes.is_empty());
+
+    // 4. C1: Send works cleanly with WAL persistence (no leftover pending_sends) + valid token.
+    let send_res = alice.send(&fed_id, 30_000, "wal-send").await.unwrap();
+    assert_eq!(send_res.fee_grains, 1);
+    assert_eq!(send_res.change_grains, 169_999); // 200_000 - 30_000 - 1 swap fee
+    assert!(alice.data().pending_sends.is_empty());
+    assert_eq!(alice.balance_for_federation(&fed_id), 169_999);
+    assert!(TokenV1::decode_string(&send_res.token).is_ok());
+
+    // 5. C2: Path-B melt with `use_refund_note = true` -> timeout -> anti-zombie -> Path-B Refunded
+    //    -> full 24-word BIP-39 restore recovers BOTH Path-B refund note AND change note!
+    let l1_dest = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0xAB; 32]);
+    let melt_res = alice
+        .melt(&fed_id, &l1_dest, 50_000, MeltSpeed::Batched, true)
+        .await
+        .unwrap();
+    assert_eq!(melt_res.quote.amount_grains, 50_000);
+    assert_eq!(melt_res.quote.fee_reserve_grains, 5_000);
+    assert_eq!(melt_res.change_grains, 114_999); // 169_999 - 55_000
+
+    // Broadcast batch, then evict from mempool and exceed `melt_timeout_secs` (86_400s).
+    let batch_rep = fed.engine.tick_melt_batch().unwrap();
+    let batch_txid = batch_rep
+        .l1_txid
+        .expect("melt batch should broadcast an L1 tx");
+    assert!(fed.rpc.evict_from_mempool(&batch_txid));
+
+    let now = fed.engine.info().unwrap().epoch_timestamp;
+    fed.engine
+        .set_consensus_timestamp_for_test(now + 90_000)
+        .unwrap();
+
+    // First L1 sync triggers mandatory anti-zombie self-spend invalidation.
+    let inv_rep = fed.engine.tick_l1_sync().unwrap();
+    assert_eq!(inv_rep.batches_invalidating, 1);
+    assert_eq!(inv_rep.batches_refunded, 0);
+
+    // Mine anti-zombie tx to Devnet standard confirmations (2 blocks) -> Path-B Refunded!
+    fed.rpc.mine_mempool_block();
+    fed.rpc.mine_empty_blocks(1);
+    let ref_rep = fed.engine.tick_l1_sync().unwrap();
+    assert_eq!(ref_rep.batches_refunded, 1);
+
+    let polled = alice
+        .poll_melt(&fed_id, &melt_res.quote.quote_id)
+        .await
+        .unwrap();
+    assert_eq!(polled.state, MeltState::Refunded);
+    // Alice's live wallet has both change (114_999) + Path-B refund (55_000) = 169_999!
+    assert_eq!(alice.balance_for_federation(&fed_id), 169_999);
+
+    // Now wipe everything and restore Alice purely from her 24-word BIP-39 mnemonic!
+    let restored_dir = tempfile::tempdir().unwrap();
+    let (restored, summaries) = Wallet::restore_from_mnemonic(
+        restored_dir.path(),
+        Network::Devnet,
+        &alice_mnemonic,
+        None,
+        std::slice::from_ref(&fed.base_url),
+        Some(64),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(
+        summaries[0].unspent_notes_restored, 2,
+        "expected both change + Path-B refund note recovered, got {:?}",
+        summaries[0]
+    );
+    assert_eq!(
+        restored.balance_for_federation(&fed_id),
+        169_999,
+        "BIP-39 restore MUST recover full change (114_999) + Path-B refund (55_000) via refund_recovery_hint!"
+    );
+
+    let _ = fed.shutdown_tx.send(true);
 }

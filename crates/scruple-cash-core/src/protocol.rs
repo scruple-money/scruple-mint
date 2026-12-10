@@ -207,6 +207,9 @@ pub struct RecoveryHintEnvelope {
     pub ciphertext: Vec<u8>,
 }
 
+/// Alias for [`RecoveryHintEnvelope`].
+pub type RecoveryHint = RecoveryHintEnvelope;
+
 // --- Minting API types (§6.2) ---
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -383,6 +386,8 @@ pub struct MeltRequest {
     pub refund_lock_hash: Option<Hash32>,
     #[serde(default)]
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub refund_recovery_hint: Option<RecoveryHintEnvelope>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

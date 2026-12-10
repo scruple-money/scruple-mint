@@ -1,11 +1,14 @@
 //! Persistent multi-federation wallet storage with monotonic HD counters per
-//! `(federation_id, tree_id)`, atomic on-disk writes, optional ChaCha20-Poly1305
-//! passphrase encryption, cached 1,024-leaf Merkle subtrees, and pending mint/melt tracking.
+//! `(federation_id, tree_id)`, write-ahead pending records (`PendingSend`, `PendingMelt`,
+//! `PendingReceive`, `PendingMint`), `fsync`-hardened atomic on-disk writes, and Argon2id +
+//! ChaCha20-Poly1305 passphrase encryption.
 
 use std::collections::BTreeMap;
-use std::fs;
+use std::fs::{self, File, OpenOptions};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
+use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit};
 use chacha20poly1305::{ChaCha20Poly1305, Key, Nonce};
 use rand::rngs::OsRng;
@@ -16,6 +19,7 @@ use zeroize::Zeroizing;
 use scruple_cash_core::{
     compute_commitment, compute_note_id, compute_nullifier, FederationInfo, Hash32, MeltState,
     MerklePath, MerkleSubtreeResponse, MintQuote, MonotonicCounterTracker, Network, Note,
+    RecoveryHintEnvelope,
 };
 
 use crate::error::{WalletError, WalletResult};
@@ -26,14 +30,20 @@ pub const WALLET_STATE_FILE: &str = "wallet.json";
 /// Default per-federation soft balance cap (100 XSL = 10,000,000,000 grains) per SIP-0002 §2.
 pub const DEFAULT_SOFT_BALANCE_CAP_GRAINS: u64 = 10_000_000_000;
 
-/// Number of BLAKE3 KDF stretching rounds for optional passphrase-encrypted wallet storage.
-const WALLET_KDF_ROUNDS: u32 = 4_096;
+/// Legacy BLAKE3 KDF rounds (read-only backward compatibility for pre-Argon2id encrypted wallets).
+const LEGACY_WALLET_KDF_ROUNDS: u32 = 4_096;
+
+/// OWASP-recommended interactive Argon2id parameters (19 MiB RAM, 2 iterations, 1 lane, 32-byte key).
+const ARGON2_M_COST_KIB: u32 = 19_456;
+const ARGON2_T_COST: u32 = 2;
+const ARGON2_P_COST: u32 = 1;
 
 /// Lifecycle state of a tracked note in the wallet.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum WalletNoteState {
     Unspent,
+    PendingSend { request_id: String },
     PendingMelt { quote_id: String },
     Spent,
 }
@@ -136,21 +146,56 @@ pub struct PendingMintQuoteRecord {
     #[serde(with = "hex_arr32")]
     pub fed_id: Hash32,
     pub quote: MintQuote,
-    /// Allocated HD counter for idempotent retry of `POST /v1/mint/xsl`.
+    /// Allocated `(tree_id, hd_counter)` for idempotent retry of `POST /v1/mint/xsl`.
     #[serde(default)]
     pub allocated_counter: Option<(u32, u32)>,
 }
 
+/// Write-ahead persisted record for an in-flight `send` swap, written & `fsync`ed BEFORE proving
+/// or calling `POST /v1/swap` so lost HTTP responses never orphan recipient bearer notes or change.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PendingSendRecord {
+    pub request_id: String,
+    #[serde(with = "hex_arr32")]
+    pub fed_id: Hash32,
+    pub suite_id: u8,
+    pub gateway_url: String,
+    pub in_tree_id: u32,
+    pub out_tree_id: u32,
+    pub input_note_ids: Vec<String>,
+    #[serde(with = "hex_arr32_vec")]
+    pub input_nullifiers: Vec<Hash32>,
+    pub change_counter: Option<u32>,
+    pub change_amount: u64,
+    #[serde(with = "hex_arr32")]
+    pub recipient_secret: Hash32,
+    pub recipient_amount: u64,
+    #[serde(default, with = "opt_hex_bytes")]
+    pub recipient_lock_desc: Option<Vec<u8>>,
+    #[serde(with = "hex_arr32_vec")]
+    pub out_commitments: Vec<Hash32>,
+    #[serde(with = "hex_arr32")]
+    pub bind_digest: Hash32,
+    #[serde(default)]
+    pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    pub fee_grains: u64,
+    pub memo: String,
+}
+
 /// Persisted idempotency record for an in-flight `receive` swap-on-receipt, ensuring retries
-/// after a dropped HTTP response reuse the exact same `(tree_id, hd_counter, request_id)`.
+/// after a dropped HTTP response reuse the exact same `(out_tree_id, hd_counter, request_id)`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingReceiveRecord {
     pub out_tree_id: u32,
     pub hd_counter: u32,
     pub request_id: String,
+    /// Original `scashA...` token string so `recover_pending()` can resume an interrupted receive.
+    #[serde(default)]
+    pub token_str: String,
 }
 
-/// Persisted record for an in-flight confirmation-atomic L1 melt.
+/// Write-ahead persisted record for an in-flight confirmation-atomic L1 melt, written & `fsync`ed
+/// BEFORE proving or calling `POST /v1/melt/xsl`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PendingMeltRecord {
     pub quote_id: String,
@@ -163,11 +208,32 @@ pub struct PendingMeltRecord {
     pub amount_grains: u64,
     pub fee_reserve_grains: u64,
     pub input_note_ids: Vec<String>,
+    #[serde(default, with = "hex_arr32_vec")]
+    pub input_nullifiers: Vec<Hash32>,
     pub pending_change_notes: Vec<PendingOutputNote>,
     pub pending_refund_note: Option<PendingOutputNote>,
+    #[serde(default, with = "opt_hex_arr32")]
+    pub refund_note_id: Option<Hash32>,
+    #[serde(default, with = "opt_hex_arr32")]
+    pub refund_lock_hash: Option<Hash32>,
+    #[serde(default)]
+    pub refund_recovery_hint: Option<RecoveryHintEnvelope>,
+    #[serde(default, with = "hex_arr32_vec")]
+    pub out_commitments: Vec<Hash32>,
+    #[serde(default, with = "hex_arr32")]
+    pub bind_digest: Hash32,
+    #[serde(default)]
+    pub recovery_hints: Vec<RecoveryHintEnvelope>,
+    /// `false` until `POST /v1/melt/xsl` returns a response (allows `recover_pending` to retry!).
+    #[serde(default = "default_true")]
+    pub submitted: bool,
     pub state: MeltState,
     #[serde(default, with = "opt_hex_arr32")]
     pub l1_txid: Option<Hash32>,
+}
+
+fn default_true() -> bool {
+    true
 }
 
 /// Persisted HTLC preimage secret created by this wallet when generating an HTLC invoice.
@@ -196,6 +262,9 @@ pub struct WalletData {
     /// Active / recent L1 deposit mint quotes keyed by `quote_id`.
     #[serde(default)]
     pub pending_mint_quotes: BTreeMap<String, PendingMintQuoteRecord>,
+    /// In-flight write-ahead sends keyed by `request_id`.
+    #[serde(default)]
+    pub pending_sends: BTreeMap<String, PendingSendRecord>,
     /// Active / recent L1 melts keyed by `quote_id`.
     #[serde(default)]
     pub pending_melts: BTreeMap<String, PendingMeltRecord>,
@@ -220,6 +289,7 @@ impl WalletData {
             federations: BTreeMap::new(),
             notes: Vec::new(),
             pending_mint_quotes: BTreeMap::new(),
+            pending_sends: BTreeMap::new(),
             pending_melts: BTreeMap::new(),
             pending_receives: BTreeMap::new(),
             htlc_secrets: BTreeMap::new(),
@@ -240,20 +310,47 @@ enum DiskEnvelope {
     Plain {
         data: WalletData,
     },
+    /// Legacy pre-Argon2id BLAKE3-KDF envelope (read-only backward compatibility).
     EncryptedChaCha20Poly1305 {
         salt_hex: String,
         nonce_hex: String,
         ciphertext_hex: String,
     },
+    /// Hardened Argon2id + ChaCha20-Poly1305 encrypted wallet envelope.
+    EncryptedArgon2idChaCha20Poly1305 {
+        salt_hex: String,
+        nonce_hex: String,
+        ciphertext_hex: String,
+        m_cost_kib: u32,
+        t_cost: u32,
+        p_cost: u32,
+    },
 }
 
-fn derive_wallet_enc_key(passphrase: &str, salt: &[u8; 16]) -> Zeroizing<[u8; 32]> {
+fn derive_wallet_enc_key_argon2id(
+    passphrase: &str,
+    salt: &[u8; 16],
+    m_cost_kib: u32,
+    t_cost: u32,
+    p_cost: u32,
+) -> WalletResult<Zeroizing<[u8; 32]>> {
+    let params = Params::new(m_cost_kib, t_cost, p_cost, Some(32))
+        .map_err(|e| WalletError::Crypto(format!("invalid Argon2id params: {e}")))?;
+    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
+    let mut key = Zeroizing::new([0u8; 32]);
+    argon2
+        .hash_password_into(passphrase.as_bytes(), salt, key.as_mut())
+        .map_err(|e| WalletError::Crypto(format!("Argon2id KDF failed: {e}")))?;
+    Ok(key)
+}
+
+fn derive_wallet_enc_key_legacy(passphrase: &str, salt: &[u8; 16]) -> Zeroizing<[u8; 32]> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(b"scruple-wallet-enc-v1");
     hasher.update(salt);
     hasher.update(passphrase.as_bytes());
     let mut key = Zeroizing::new(*hasher.finalize().as_bytes());
-    for _ in 0..WALLET_KDF_ROUNDS {
+    for _ in 0..LEGACY_WALLET_KDF_ROUNDS {
         let mut h = blake3::Hasher::new();
         h.update(b"scruple-wallet-kdf-v1");
         h.update(key.as_ref());
@@ -263,7 +360,8 @@ fn derive_wallet_enc_key(passphrase: &str, salt: &[u8; 16]) -> Zeroizing<[u8; 32
     key
 }
 
-/// On-disk wallet persistence manager with atomic writes and optional AEAD encryption.
+/// On-disk wallet persistence manager with `fsync`-hardened atomic writes and optional Argon2id +
+/// ChaCha20-Poly1305 passphrase encryption.
 #[derive(Debug, Clone)]
 pub struct WalletStore {
     path: PathBuf,
@@ -293,53 +391,110 @@ impl WalletStore {
 
         let envelope = match &self.passphrase {
             Some(pass) => {
-                let plaintext = serde_json::to_vec(data)
-                    .map_err(|e| WalletError::Storage(format!("serialize wallet: {e}")))?;
+                let plaintext = Zeroizing::new(
+                    serde_json::to_vec(data)
+                        .map_err(|e| WalletError::Storage(format!("serialize wallet: {e}")))?,
+                );
                 let mut salt = [0u8; 16];
                 let mut nonce = [0u8; 12];
                 OsRng.fill_bytes(&mut salt);
                 OsRng.fill_bytes(&mut nonce);
-                let key = derive_wallet_enc_key(pass.as_str(), &salt);
+                let key = derive_wallet_enc_key_argon2id(
+                    pass.as_str(),
+                    &salt,
+                    ARGON2_M_COST_KIB,
+                    ARGON2_T_COST,
+                    ARGON2_P_COST,
+                )?;
                 let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
                 let ciphertext = cipher
-                    .encrypt(Nonce::from_slice(&nonce), plaintext.as_ref())
+                    .encrypt(Nonce::from_slice(&nonce), plaintext.as_slice())
                     .map_err(|_| WalletError::Crypto("wallet AEAD encryption failed".into()))?;
-                DiskEnvelope::EncryptedChaCha20Poly1305 {
+                DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
                     salt_hex: hex::encode(salt),
                     nonce_hex: hex::encode(nonce),
                     ciphertext_hex: hex::encode(ciphertext),
+                    m_cost_kib: ARGON2_M_COST_KIB,
+                    t_cost: ARGON2_T_COST,
+                    p_cost: ARGON2_P_COST,
                 }
             }
             None => DiskEnvelope::Plain { data: data.clone() },
         };
 
-        let bytes = serde_json::to_vec_pretty(&envelope)
-            .map_err(|e| WalletError::Storage(format!("encode wallet file: {e}")))?;
+        let bytes = Zeroizing::new(
+            serde_json::to_vec_pretty(&envelope)
+                .map_err(|e| WalletError::Storage(format!("encode wallet file: {e}")))?,
+        );
 
         let tmp = self.path.with_extension("json.tmp");
-        fs::write(&tmp, &bytes).map_err(|e| WalletError::Storage(e.to_string()))?;
-        #[cfg(unix)]
         {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = fs::Permissions::from_mode(0o600);
-            fs::set_permissions(&tmp, perms).map_err(|e| WalletError::Storage(e.to_string()))?;
+            let mut opts = OpenOptions::new();
+            opts.create(true).write(true).truncate(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts
+                .open(&tmp)
+                .map_err(|e| WalletError::Storage(e.to_string()))?;
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::PermissionsExt;
+                let perms = fs::Permissions::from_mode(0o600);
+                file.set_permissions(perms)
+                    .map_err(|e| WalletError::Storage(e.to_string()))?;
+            }
+            file.write_all(bytes.as_slice())
+                .map_err(|e| WalletError::Storage(e.to_string()))?;
+            file.sync_all()
+                .map_err(|e| WalletError::Storage(format!("fsync wallet tmp file: {e}")))?;
         }
         fs::rename(&tmp, &self.path).map_err(|e| WalletError::Storage(e.to_string()))?;
+        #[cfg(unix)]
+        if let Some(parent) = self.path.parent() {
+            if let Ok(dir_fd) = File::open(parent) {
+                let _ = dir_fd.sync_all();
+            }
+        }
         Ok(())
     }
 
     pub fn load(&self) -> WalletResult<WalletData> {
-        let bytes = fs::read(&self.path).map_err(|e| {
+        let bytes = Zeroizing::new(fs::read(&self.path).map_err(|e| {
             WalletError::Storage(format!(
                 "failed to open wallet at {}: {e}",
                 self.path.display()
             ))
-        })?;
-        let envelope: DiskEnvelope = serde_json::from_slice(&bytes)
+        })?);
+        let envelope: DiskEnvelope = serde_json::from_slice(bytes.as_slice())
             .map_err(|e| WalletError::Storage(format!("corrupt wallet file: {e}")))?;
 
         match envelope {
             DiskEnvelope::Plain { data } => Ok(data),
+            DiskEnvelope::EncryptedArgon2idChaCha20Poly1305 {
+                salt_hex,
+                nonce_hex,
+                ciphertext_hex,
+                m_cost_kib,
+                t_cost,
+                p_cost,
+            } => {
+                let pass = self.passphrase.as_ref().ok_or_else(|| {
+                    WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
+                })?;
+                let (salt, nonce, ct) =
+                    decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
+                let key = derive_wallet_enc_key_argon2id(
+                    pass.as_str(),
+                    &salt,
+                    m_cost_kib,
+                    t_cost,
+                    p_cost,
+                )?;
+                decrypt_wallet_json(&key, &nonce, &ct)
+            }
             DiskEnvelope::EncryptedChaCha20Poly1305 {
                 salt_hex,
                 nonce_hex,
@@ -348,32 +503,42 @@ impl WalletStore {
                 let pass = self.passphrase.as_ref().ok_or_else(|| {
                     WalletError::Crypto("wallet is encrypted; provide --passphrase".into())
                 })?;
-                let salt_raw = hex::decode(&salt_hex)
-                    .map_err(|e| WalletError::Crypto(format!("bad salt hex: {e}")))?;
-                let salt: [u8; 16] = salt_raw
-                    .try_into()
-                    .map_err(|_| WalletError::Crypto("invalid salt length".into()))?;
-                let nonce_raw = hex::decode(&nonce_hex)
-                    .map_err(|e| WalletError::Crypto(format!("bad nonce hex: {e}")))?;
-                let nonce: [u8; 12] = nonce_raw
-                    .try_into()
-                    .map_err(|_| WalletError::Crypto("invalid nonce length".into()))?;
-                let ct = hex::decode(&ciphertext_hex)
-                    .map_err(|e| WalletError::Crypto(format!("bad ciphertext hex: {e}")))?;
-                let key = derive_wallet_enc_key(pass.as_str(), &salt);
-                let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
-                let pt = cipher
-                    .decrypt(Nonce::from_slice(&nonce), ct.as_ref())
-                    .map_err(|_| {
-                        WalletError::Crypto(
-                            "wallet decryption failed (wrong passphrase or tampered file)".into(),
-                        )
-                    })?;
-                serde_json::from_slice(&pt)
-                    .map_err(|e| WalletError::Storage(format!("corrupt decrypted wallet: {e}")))
+                let (salt, nonce, ct) =
+                    decode_encrypted_fields(&salt_hex, &nonce_hex, &ciphertext_hex)?;
+                let key = derive_wallet_enc_key_legacy(pass.as_str(), &salt);
+                decrypt_wallet_json(&key, &nonce, &ct)
             }
         }
     }
+}
+
+fn decode_encrypted_fields(
+    salt_hex: &str,
+    nonce_hex: &str,
+    ciphertext_hex: &str,
+) -> WalletResult<([u8; 16], [u8; 12], Vec<u8>)> {
+    let salt_raw =
+        hex::decode(salt_hex).map_err(|e| WalletError::Crypto(format!("bad salt hex: {e}")))?;
+    let salt: [u8; 16] = salt_raw
+        .try_into()
+        .map_err(|_| WalletError::Crypto("invalid salt length".into()))?;
+    let nonce_raw =
+        hex::decode(nonce_hex).map_err(|e| WalletError::Crypto(format!("bad nonce hex: {e}")))?;
+    let nonce: [u8; 12] = nonce_raw
+        .try_into()
+        .map_err(|_| WalletError::Crypto("invalid nonce length".into()))?;
+    let ct = hex::decode(ciphertext_hex)
+        .map_err(|e| WalletError::Crypto(format!("bad ciphertext hex: {e}")))?;
+    Ok((salt, nonce, ct))
+}
+
+fn decrypt_wallet_json(key: &[u8; 32], nonce: &[u8; 12], ct: &[u8]) -> WalletResult<WalletData> {
+    let cipher = ChaCha20Poly1305::new(Key::from_slice(key));
+    let pt = Zeroizing::new(cipher.decrypt(Nonce::from_slice(nonce), ct).map_err(|_| {
+        WalletError::Crypto("wallet decryption failed (wrong passphrase or tampered file)".into())
+    })?);
+    serde_json::from_slice(pt.as_slice())
+        .map_err(|e| WalletError::Storage(format!("corrupt decrypted wallet: {e}")))
 }
 
 mod hex_arr32 {
@@ -388,6 +553,27 @@ mod hex_arr32 {
         let raw = hex::decode(&st).map_err(D::Error::custom)?;
         raw.try_into()
             .map_err(|_| D::Error::custom("expected 32-byte hex string"))
+    }
+}
+
+mod hex_arr32_vec {
+    use serde::{de::Error, Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(val: &[[u8; 32]], s: S) -> Result<S::Ok, S::Error> {
+        let hexes: Vec<String> = val.iter().map(hex::encode).collect();
+        serde::Serialize::serialize(&hexes, s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; 32]>, D::Error> {
+        let hexes = Vec::<String>::deserialize(d)?;
+        hexes
+            .into_iter()
+            .map(|st| {
+                let raw = hex::decode(&st).map_err(D::Error::custom)?;
+                raw.try_into()
+                    .map_err(|_| D::Error::custom("expected 32-byte hex string"))
+            })
+            .collect()
     }
 }
 
@@ -441,7 +627,7 @@ mod tests {
     use scruple_cash_core::generate_mnemonic_24;
 
     #[test]
-    fn encrypted_wallet_roundtrip_and_wrong_passphrase_rejected() {
+    fn encrypted_wallet_argon2id_roundtrip_and_wrong_passphrase_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let mnemonic = generate_mnemonic_24().unwrap().to_string();
         let mut data = WalletData::new(
@@ -455,6 +641,13 @@ mod tests {
 
         let store = WalletStore::new(dir.path(), Some("correct-horse-battery".into()));
         store.save(&data).unwrap();
+
+        // Confirm Argon2id envelope format on disk.
+        let raw_json = fs::read_to_string(store.path()).unwrap();
+        assert!(
+            raw_json.contains("encrypted_argon2id_cha_cha20_poly1305")
+                || raw_json.contains("argon2id")
+        );
 
         let loaded = store.load().unwrap();
         assert_eq!(loaded.mnemonic, mnemonic);

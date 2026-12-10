@@ -148,6 +148,11 @@ impl EpochAttestation {
 }
 
 /// Deterministic BFT vote payload for guardian proposals (deposits, melts, tree rotations).
+///
+/// **v0.1 Note (Reserved for Multi-Host BFT):** The current v0.1 release runs a single
+/// `FederationEngine` holding `M` local keys; `BftVotePayload` defines the canonical wire digest
+/// reserved for future distributed multi-host BFT state replication and guardian-to-guardian vote
+/// exchange prior to Mainnet deployment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct BftVotePayload {
     pub federation_id: Hash32,

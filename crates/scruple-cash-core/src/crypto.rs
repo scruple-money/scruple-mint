@@ -5,6 +5,7 @@ use zeroize::{Zeroize, ZeroizeOnDrop};
 use crate::error::{CoreError, CoreResult};
 use crate::params::{checked_amount_sum, validate_bft_quorum_numbers, validate_note_amount};
 use crate::protocol::{GuardianDescriptor, MintOutputSpec, RecoveryHintEnvelope};
+use crate::sqisign::validate_public_key_curve;
 
 /// 256-bit hash / digest size in bytes.
 pub const HASH_LEN: usize = 32;
@@ -108,6 +109,48 @@ pub fn merkle_node_hash(left: &Hash32, right: &Hash32) -> Hash32 {
     *hasher.finalize().as_bytes()
 }
 
+/// Validate a slice of [`GuardianDescriptor`]s for federation formation and client verification:
+///
+/// - Every `guardian_id` is strictly unique (no duplicate guardian IDs).
+/// - Every `mldsa65_pk` is non-empty and strictly unique.
+/// - Every guardian's `cold_master_pk` and `hot_master_pk` passes full supersingular SQIsign
+///   curve validation ([`validate_public_key_curve`]).
+pub fn validate_guardian_descriptors(guardians: &[GuardianDescriptor]) -> CoreResult<()> {
+    let mut seen_ids = BTreeSet::new();
+    let mut seen_mldsa_pks = BTreeSet::new();
+    for g in guardians {
+        if !seen_ids.insert(g.guardian_id) {
+            return Err(CoreError::InvalidFederation(format!(
+                "duplicate guardian_id {}",
+                g.guardian_id
+            )));
+        }
+        if g.mldsa65_pk.is_empty() {
+            return Err(CoreError::InvalidFederation(
+                "guardian mldsa65_pk cannot be empty".into(),
+            ));
+        }
+        if !seen_mldsa_pks.insert(g.mldsa65_pk.as_slice()) {
+            return Err(CoreError::InvalidFederation(
+                "duplicate guardian mldsa65_pk".into(),
+            ));
+        }
+        validate_public_key_curve(&g.cold_master_pk).map_err(|_| {
+            CoreError::InvalidFederation(format!(
+                "guardian {} cold_master_pk failed SQIsign curve validation",
+                g.guardian_id
+            ))
+        })?;
+        validate_public_key_curve(&g.hot_master_pk).map_err(|_| {
+            CoreError::InvalidFederation(format!(
+                "guardian {} hot_master_pk failed SQIsign curve validation",
+                g.guardian_id
+            ))
+        })?;
+    }
+    Ok(())
+}
+
 /// Compute the deterministic 32-byte `federation_id` per SIP-0002 v1.1 §5.1:
 ///
 /// ```text
@@ -117,6 +160,9 @@ pub fn merkle_node_hash(left: &Hash32, right: &Hash32) -> Hash32 {
 /// // sorted strictly ascending by mldsa65_pk_i
 /// federation_id = BLAKE3("scruple-ecash-fed-v1" || u8(M) || u8(N) || u8(suite_id) || sorted_guardian_descriptors)
 /// ```
+///
+/// Enforces `3M > 2N` quorum safety and validates all guardian descriptors via
+/// [`validate_guardian_descriptors`].
 pub fn compute_federation_id(
     threshold: u8,
     total: u8,
@@ -134,22 +180,10 @@ pub fn compute_federation_id(
         return Err(CoreError::InvalidFederation("suite_id cannot be 0".into()));
     }
 
+    validate_guardian_descriptors(guardians)?;
+
     let mut sorted: Vec<&GuardianDescriptor> = guardians.iter().collect();
-    for g in &sorted {
-        if g.mldsa65_pk.is_empty() {
-            return Err(CoreError::InvalidFederation(
-                "guardian mldsa65_pk cannot be empty".into(),
-            ));
-        }
-    }
     sorted.sort_by(|a, b| a.mldsa65_pk.cmp(&b.mldsa65_pk));
-    for pair in sorted.windows(2) {
-        if pair[0].mldsa65_pk == pair[1].mldsa65_pk {
-            return Err(CoreError::InvalidFederation(
-                "duplicate guardian mldsa65_pk".into(),
-            ));
-        }
-    }
 
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_FEDERATION);
@@ -159,6 +193,10 @@ pub fn compute_federation_id(
     }
     Ok(*hasher.finalize().as_bytes())
 }
+
+/// Sentinel byte separating `change_hints` from an optional Path B `refund_recovery_hint` inside
+/// [`compute_hints_hash_with_refund`].
+pub const REFUND_HINT_SENTINEL: u8 = 0xFF;
 
 /// Compute the canonical `hints_hash` committed inside `bind_digest` per SIP-0002 v1.1 §3.4:
 ///
@@ -175,6 +213,42 @@ pub fn compute_hints_hash(recovery_hints: &[RecoveryHintEnvelope]) -> Hash32 {
         hasher.update(&(h.ciphertext.len() as u32).to_le_bytes());
         hasher.update(&h.ciphertext);
     }
+    *hasher.finalize().as_bytes()
+}
+
+/// Compute `hints_hash` committing both change `recovery_hints` and an optional Path B
+/// `refund_recovery_hint`:
+///
+/// - When `refund_hint` is `None`: returns [`compute_hints_hash(change_hints)`] identically.
+/// - When `refund_hint` is `Some(r)`:
+///   ```text
+///   BLAKE3(
+///       u32_le(change_hints.len())
+///       || for each h in change_hints: h.tag (16 B) || u32_le(h.ciphertext.len()) || h.ciphertext
+///       || u8(0xFF)
+///       || r.tag (16 B)
+///       || u32_le(r.ciphertext.len())
+///       || r.ciphertext
+///   )
+///   ```
+pub fn compute_hints_hash_with_refund(
+    change_hints: &[RecoveryHintEnvelope],
+    refund_hint: Option<&RecoveryHintEnvelope>,
+) -> Hash32 {
+    let Some(r) = refund_hint else {
+        return compute_hints_hash(change_hints);
+    };
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(&(change_hints.len() as u32).to_le_bytes());
+    for h in change_hints {
+        hasher.update(&h.tag);
+        hasher.update(&(h.ciphertext.len() as u32).to_le_bytes());
+        hasher.update(&h.ciphertext);
+    }
+    hasher.update(&[REFUND_HINT_SENTINEL]);
+    hasher.update(&r.tag);
+    hasher.update(&(r.ciphertext.len() as u32).to_le_bytes());
+    hasher.update(&r.ciphertext);
     *hasher.finalize().as_bytes()
 }
 
@@ -195,9 +269,37 @@ pub fn compute_swap_bind_digest(
     *hasher.finalize().as_bytes()
 }
 
-/// Compute the canonical `bind_digest` for `POST /v1/melt/xsl` per SIP-0002 v1.1 §3.4:
+/// Compute the canonical `bind_digest` for `POST /v1/melt/xsl` without a Path B
+/// `refund_recovery_hint` (equivalent to [`compute_melt_bind_digest_with_refund`] with `None`).
+#[allow(clippy::too_many_arguments)]
+pub fn compute_melt_bind_digest(
+    request_id: &str,
+    quote_id: &str,
+    recipient_addr_version: u8,
+    recipient_addr_hash: &Hash32,
+    payout_amount_grains: u64,
+    refund_note_id: &Hash32,
+    refund_lock_hash: &Hash32,
+    recovery_hints: &[RecoveryHintEnvelope],
+) -> Hash32 {
+    compute_melt_bind_digest_with_refund(
+        request_id,
+        quote_id,
+        recipient_addr_version,
+        recipient_addr_hash,
+        payout_amount_grains,
+        refund_note_id,
+        refund_lock_hash,
+        recovery_hints,
+        None,
+    )
+}
+
+/// Compute the canonical `bind_digest` for `POST /v1/melt/xsl` committing to change
+/// `recovery_hints` AND an optional Path B `refund_recovery_hint`:
 ///
 /// ```text
+/// hints_hash = compute_hints_hash_with_refund(recovery_hints, refund_recovery_hint)
 /// BLAKE3(
 ///     "scruple-ecash-bind-v1"
 ///     || 0x02
@@ -212,7 +314,7 @@ pub fn compute_swap_bind_digest(
 /// )
 /// ```
 #[allow(clippy::too_many_arguments)]
-pub fn compute_melt_bind_digest(
+pub fn compute_melt_bind_digest_with_refund(
     request_id: &str,
     quote_id: &str,
     recipient_addr_version: u8,
@@ -221,8 +323,9 @@ pub fn compute_melt_bind_digest(
     refund_note_id: &Hash32,
     refund_lock_hash: &Hash32,
     recovery_hints: &[RecoveryHintEnvelope],
+    refund_recovery_hint: Option<&RecoveryHintEnvelope>,
 ) -> Hash32 {
-    let hints_hash = compute_hints_hash(recovery_hints);
+    let hints_hash = compute_hints_hash_with_refund(recovery_hints, refund_recovery_hint);
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_BIND);
     hasher.update(&[BIND_CONTEXT_MELT]);
@@ -409,7 +512,26 @@ impl Note {
 mod tests {
     use super::*;
     use crate::params::{ADDR_VERSION_SQISIGN_L1, SUITE_PQ_STARK_BLAKE3};
-    use crate::sqisign::PK_LEN;
+    use crate::sqisign::{generate_keypair_from_seed, PK_LEN};
+
+    fn make_valid_guardian(id: u8) -> GuardianDescriptor {
+        let mut cold_seed = [0u8; 32];
+        cold_seed[0] = 0x10;
+        cold_seed[1] = id;
+        let mut hot_seed = [0u8; 32];
+        hot_seed[0] = 0x20;
+        hot_seed[1] = id;
+        let (cold_pk, _) = generate_keypair_from_seed(cold_seed);
+        let (hot_pk, _) = generate_keypair_from_seed(hot_seed);
+        GuardianDescriptor {
+            guardian_id: id,
+            name: format!("guardian-{id}"),
+            url: format!("https://g{id}.example.com"),
+            mldsa65_pk: vec![id + 1; 32],
+            cold_master_pk: cold_pk,
+            hot_master_pk: hot_pk,
+        }
+    }
 
     #[test]
     fn commitment_nullifier_domain_separation_and_secret_reuse_safety() {
@@ -437,51 +559,50 @@ mod tests {
     }
 
     #[test]
-    fn federation_id_excludes_mutable_urls_and_sorts_by_mldsa_pk() {
-        let g1 = GuardianDescriptor {
-            guardian_id: 1,
-            name: "guardian-alpha".into(),
-            url: "https://g1.example.com".into(),
-            mldsa65_pk: vec![0x01; 32],
-            cold_master_pk: [0x11; PK_LEN],
-            hot_master_pk: [0x21; PK_LEN],
-        };
+    fn federation_id_excludes_mutable_urls_validates_curves_and_rejects_duplicates() {
+        let g1 = make_valid_guardian(1);
         let mut g1_rotated_url = g1.clone();
         g1_rotated_url.url = "https://new-g1.example.org".into();
-        let g2 = GuardianDescriptor {
-            guardian_id: 2,
-            name: "guardian-beta".into(),
-            url: "https://g2.example.com".into(),
-            mldsa65_pk: vec![0x02; 32],
-            cold_master_pk: [0x12; PK_LEN],
-            hot_master_pk: [0x22; PK_LEN],
-        };
+        let g2 = make_valid_guardian(2);
 
         let id1 =
             compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2.clone()]).unwrap();
-        let id2 =
-            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g2, g1_rotated_url]).unwrap();
+        let id2 = compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g2.clone(), g1_rotated_url])
+            .unwrap();
         assert_eq!(id1, id2);
 
-        // Duplicate mldsa65_pk rejected.
+        // Duplicate mldsa65_pk rejected (even with distinct guardian_id).
+        let mut g2_dup_pk = g2.clone();
+        g2_dup_pk.mldsa65_pk = g1.mldsa65_pk.clone();
         assert!(
-            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g1.clone()]).is_err()
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2_dup_pk]).is_err()
+        );
+
+        // Duplicate guardian_id rejected (even with distinct mldsa65_pk).
+        let mut g2_dup_id = g2.clone();
+        g2_dup_id.guardian_id = g1.guardian_id;
+        assert!(
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2_dup_id]).is_err()
+        );
+
+        // Invalid SQIsign curve in cold_master_pk or hot_master_pk rejected.
+        let mut g2_bad_cold = g2.clone();
+        g2_bad_cold.cold_master_pk = [0x11; PK_LEN];
+        assert!(
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2_bad_cold]).is_err()
+        );
+        let mut g2_bad_hot = g2.clone();
+        g2_bad_hot.hot_master_pk = [0x22; PK_LEN];
+        assert!(
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2_bad_hot]).is_err()
         );
 
         // Unsafe BFT quorums (e.g. 2-of-3, 3-of-5) rejected by compute_federation_id.
-        let mk_g = |id: u8| GuardianDescriptor {
-            guardian_id: id,
-            name: format!("g{id}"),
-            url: format!("https://g{id}.example.com"),
-            mldsa65_pk: vec![id + 1; 32],
-            cold_master_pk: [0x10 + id; PK_LEN],
-            hot_master_pk: [0x20 + id; PK_LEN],
-        };
-        let g3_set: Vec<_> = (0..3).map(mk_g).collect();
+        let g3_set: Vec<_> = (0..3).map(make_valid_guardian).collect();
         assert!(compute_federation_id(2, 3, SUITE_PQ_STARK_BLAKE3, &g3_set).is_err());
         assert!(compute_federation_id(3, 3, SUITE_PQ_STARK_BLAKE3, &g3_set).is_ok());
 
-        let g5_set: Vec<_> = (0..5).map(mk_g).collect();
+        let g5_set: Vec<_> = (0..5).map(make_valid_guardian).collect();
         assert!(compute_federation_id(3, 5, SUITE_PQ_STARK_BLAKE3, &g5_set).is_err());
         assert!(compute_federation_id(4, 5, SUITE_PQ_STARK_BLAKE3, &g5_set).is_ok());
 
@@ -490,16 +611,35 @@ mod tests {
     }
 
     #[test]
-    fn bind_digest_and_spend_digest_detect_single_bit_changes() {
+    fn bind_digest_and_spend_digest_detect_single_bit_changes_and_refund_hint() {
         let hint = RecoveryHintEnvelope {
             tag: [0x55u8; 16],
-            ciphertext: vec![0xAA; 56],
+            ciphertext: vec![0xAA; 68],
+        };
+        let refund_hint = RecoveryHintEnvelope {
+            tag: [0x66u8; 16],
+            ciphertext: vec![0xBB; 68],
         };
         let bd_swap = compute_swap_bind_digest("req_1", std::slice::from_ref(&hint));
         let bd_swap_other_req = compute_swap_bind_digest("req_2", std::slice::from_ref(&hint));
         let bd_swap_no_hints = compute_swap_bind_digest("req_1", &[]);
         assert_ne!(bd_swap, bd_swap_other_req);
         assert_ne!(bd_swap, bd_swap_no_hints);
+
+        // hints_hash with None matches compute_hints_hash bit-for-bit; Some(r) differs even when change_hints is empty.
+        assert_eq!(compute_hints_hash_with_refund(&[], None), [0u8; 32]);
+        assert_eq!(
+            compute_hints_hash_with_refund(std::slice::from_ref(&hint), None),
+            compute_hints_hash(std::slice::from_ref(&hint))
+        );
+        assert_ne!(
+            compute_hints_hash_with_refund(&[], Some(&refund_hint)),
+            [0u8; 32]
+        );
+        assert_ne!(
+            compute_hints_hash_with_refund(&[], Some(&refund_hint)),
+            compute_hints_hash(std::slice::from_ref(&refund_hint))
+        );
 
         let bd_melt = compute_melt_bind_digest(
             "req_1",
@@ -511,6 +651,45 @@ mod tests {
             &[0u8; 32],
             &[],
         );
+        let bd_melt_none = compute_melt_bind_digest_with_refund(
+            "req_1",
+            "q_1",
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x33u8; 32],
+            50_000,
+            &[0u8; 32],
+            &[0u8; 32],
+            &[],
+            None,
+        );
+        assert_eq!(bd_melt, bd_melt_none);
+
+        let bd_melt_with_refund_hint = compute_melt_bind_digest_with_refund(
+            "req_1",
+            "q_1",
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x33u8; 32],
+            50_000,
+            &[0x77u8; 32],
+            &[0u8; 32],
+            &[],
+            Some(&refund_hint),
+        );
+        let mut tampered_refund = refund_hint.clone();
+        tampered_refund.ciphertext[0] ^= 0x01;
+        let bd_melt_tampered_refund = compute_melt_bind_digest_with_refund(
+            "req_1",
+            "q_1",
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x33u8; 32],
+            50_000,
+            &[0x77u8; 32],
+            &[0u8; 32],
+            &[],
+            Some(&tampered_refund),
+        );
+        assert_ne!(bd_melt_with_refund_hint, bd_melt_tampered_refund);
+
         let bd_melt_redirect = compute_melt_bind_digest(
             "req_1",
             "q_1",

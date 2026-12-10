@@ -8,9 +8,9 @@ use fips204::traits::{SerDes, Verifier};
 
 use scruple_cash_core::{
     blake3_domain, compute_federation_id, merkle_leaf_hash, merkle_node_hash,
-    validate_bft_quorum_numbers, validate_federation_quorum, FederationInfo, GuardianDescriptor,
-    GuardianSignature, Hash32, MerklePath, MerkleRootResponse, MerkleSubtreeResponse, MintResponse,
-    SwapResponse, TREE_DEPTH,
+    validate_bft_quorum_numbers, validate_federation_quorum, validate_guardian_descriptors,
+    FederationInfo, GuardianDescriptor, GuardianSignature, Hash32, MerklePath, MerkleRootResponse,
+    MerkleSubtreeResponse, MintResponse, SwapResponse, TREE_DEPTH,
 };
 
 use crate::error::{WalletError, WalletResult};
@@ -72,6 +72,8 @@ pub fn verify_federation_info(info: &FederationInfo) -> WalletResult<()> {
             info.custody.guardians_total
         )));
     }
+    validate_guardian_descriptors(&info.custody.guardians)
+        .map_err(|e| WalletError::InvalidFederation(e.to_string()))?;
     let computed = compute_federation_id(
         info.custody.threshold,
         info.custody.guardians_total,
@@ -180,10 +182,21 @@ pub fn verify_merkle_root_response(
     )
 }
 
-/// Verify the `$M$-of-$N$` ML-DSA-65 attestation on `POST /v1/mint/xsl`.
-pub fn verify_mint_response(info: &FederationInfo, resp: &MintResponse) -> WalletResult<()> {
+/// Verify the `$M$-of-$N$` ML-DSA-65 attestation and exact `leaf_indices` length on
+/// `POST /v1/mint/xsl`.
+pub fn verify_mint_response(
+    info: &FederationInfo,
+    resp: &MintResponse,
+    expected_leaf_count: usize,
+) -> WalletResult<()> {
+    if resp.leaf_indices.len() != expected_leaf_count {
+        return Err(WalletError::InvalidResponse(format!(
+            "mint response returned {} leaf_indices, expected {expected_leaf_count}",
+            resp.leaf_indices.len()
+        )));
+    }
     let Some(&last_idx) = resp.leaf_indices.iter().max() else {
-        return Err(WalletError::InvalidAttestation(
+        return Err(WalletError::InvalidResponse(
             "mint response contained no leaf_indices".into(),
         ));
     };
@@ -201,8 +214,19 @@ pub fn verify_mint_response(info: &FederationInfo, resp: &MintResponse) -> Walle
     )
 }
 
-/// Verify the `$M$-of-$N$` ML-DSA-65 attestation on a non-empty `POST /v1/swap` response.
-pub fn verify_swap_response(info: &FederationInfo, resp: &SwapResponse) -> WalletResult<()> {
+/// Verify the `$M$-of-$N$` ML-DSA-65 attestation and exact `leaf_indices` length on
+/// `POST /v1/swap`.
+pub fn verify_swap_response(
+    info: &FederationInfo,
+    resp: &SwapResponse,
+    expected_leaf_count: usize,
+) -> WalletResult<()> {
+    if resp.leaf_indices.len() != expected_leaf_count {
+        return Err(WalletError::InvalidResponse(format!(
+            "swap response returned {} leaf_indices, expected {expected_leaf_count}",
+            resp.leaf_indices.len()
+        )));
+    }
     if let Some(&last_idx) = resp.leaf_indices.iter().max() {
         let leaf_count = last_idx
             .checked_add(1)

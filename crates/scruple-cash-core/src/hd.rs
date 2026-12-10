@@ -15,8 +15,12 @@ use crate::protocol::RecoveryHintEnvelope;
 
 /// Fixed plaintext byte size of a recovery hint (`u64_le(amount) || lock_hash_32` = 40 B).
 pub const HINT_PLAINTEXT_LEN: usize = 8 + 32;
-/// Fixed ciphertext byte size of an AEAD recovery hint (`40 B plaintext + 16 B Poly1305 tag` = 56 B).
-pub const HINT_CIPHERTEXT_LEN: usize = HINT_PLAINTEXT_LEN + 16;
+/// Byte length of the ChaCha20-Poly1305 AEAD nonce prepended to v2 recovery hint ciphertexts.
+pub const HINT_NONCE_LEN: usize = 12;
+/// Legacy v1 ciphertext byte size without prepended nonce (`40 B plaintext + 16 B Poly1305 tag` = 56 B).
+pub const HINT_LEGACY_CIPHERTEXT_LEN: usize = HINT_PLAINTEXT_LEN + 16;
+/// Current v2 ciphertext byte size (`12 B nonce || 40 B plaintext + 16 B Poly1305 tag` = 68 B).
+pub const HINT_CIPHERTEXT_LEN: usize = HINT_NONCE_LEN + HINT_PLAINTEXT_LEN + 16;
 
 /// Domain separation sub-tag for deriving the 32-byte ChaCha20-Poly1305 `hint_key`.
 const HINT_SUBTAG_KEY: u8 = 0x01;
@@ -95,17 +99,42 @@ pub fn derive_hint_tag(secret: &Hash32) -> HintTag {
     tag
 }
 
-/// Derive the 12-byte ChaCha20-Poly1305 nonce for a unique `secret_i`:
+/// Legacy v1 12-byte ChaCha20-Poly1305 nonce derived solely from `secret_i`
+/// (retained only for decrypting legacy 56-byte recovery hints):
 ///
-/// `hint_nonce_i = BLAKE3("scruple-ecash-hint-v1" || 0x03 || secret_i)[0..12]`
-pub fn derive_hint_nonce(secret: &Hash32) -> [u8; 12] {
+/// `hint_nonce_legacy = BLAKE3("scruple-ecash-hint-v1" || 0x03 || secret_i)[0..12]`
+pub fn derive_hint_nonce(secret: &Hash32) -> [u8; HINT_NONCE_LEN] {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_HINT);
     hasher.update(&[HINT_SUBTAG_NONCE]);
     hasher.update(secret);
     let digest = hasher.finalize();
-    let mut nonce = [0u8; 12];
-    nonce.copy_from_slice(&digest.as_bytes()[..12]);
+    let mut nonce = [0u8; HINT_NONCE_LEN];
+    nonce.copy_from_slice(&digest.as_bytes()[..HINT_NONCE_LEN]);
+    nonce
+}
+
+/// Nonce-reuse-safe 12-byte ChaCha20-Poly1305 nonce binding `(secret, amount, lock_hash)`:
+///
+/// `nonce_12 = BLAKE3("scruple-ecash-hint-v1" || 0x03 || secret_32 || u64_le(amount) || lock_hash_32)[0..12]`
+///
+/// Because the nonce is derived from the full plaintext `(amount, lock_hash)` as well as `secret`
+/// and prepended to the ciphertext, even accidental `secret` reuse for two distinct notes produces
+/// distinct ChaCha20-Poly1305 nonces (preventing XOR keystream recovery / Poly1305 forgery).
+pub fn derive_hint_nonce_for_payload(
+    secret: &Hash32,
+    amount: u64,
+    lock_hash: &Hash32,
+) -> [u8; HINT_NONCE_LEN] {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_HINT);
+    hasher.update(&[HINT_SUBTAG_NONCE]);
+    hasher.update(secret);
+    hasher.update(&amount.to_le_bytes());
+    hasher.update(lock_hash);
+    let digest = hasher.finalize();
+    let mut nonce = [0u8; HINT_NONCE_LEN];
+    nonce.copy_from_slice(&digest.as_bytes()[..HINT_NONCE_LEN]);
     nonce
 }
 
@@ -138,7 +167,8 @@ impl RecoveryHintPlaintext {
 }
 
 /// Encrypt a recovery hint using ChaCha20-Poly1305 under `secret` per SIP-0002 v1.1 §3.6,
-/// returning a `RecoveryHintEnvelope { tag, ciphertext }`.
+/// returning a `RecoveryHintEnvelope { tag, ciphertext }` where
+/// `ciphertext = nonce_12 || aead_ct_56` (exact `68` bytes).
 pub fn encrypt_recovery_hint(
     secret: &Hash32,
     amount: u64,
@@ -151,31 +181,45 @@ pub fn encrypt_recovery_hint(
     .to_bytes()?;
     let key_bytes = derive_hint_key(secret);
     let tag = derive_hint_tag(secret);
-    let nonce_bytes = derive_hint_nonce(secret);
+    let nonce_bytes = derive_hint_nonce_for_payload(secret, amount, lock_hash);
 
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes.as_ref()));
-    let ciphertext = cipher
+    let aead_ct = cipher
         .encrypt(Nonce::from_slice(&nonce_bytes), pt.as_ref())
         .map_err(|_| CoreError::HintEncryptionFailed)?;
 
+    let mut ciphertext = Vec::with_capacity(HINT_CIPHERTEXT_LEN);
+    ciphertext.extend_from_slice(&nonce_bytes);
+    ciphertext.extend_from_slice(&aead_ct);
     Ok(RecoveryHintEnvelope { tag, ciphertext })
 }
 
-/// Decrypt a recovery hint ciphertext using the derived `secret` per SIP-0002 v1.1 §3.6.
+/// Decrypt a recovery hint ciphertext using the derived `secret`:
+///
+/// - Current `68`-byte format (`nonce_12 || aead_ct_56`): extracts `nonce_12 = &ciphertext[..12]`
+///   and decrypts `&ciphertext[12..]`.
+/// - Legacy `56`-byte format (`aead_ct_56`): falls back to `derive_hint_nonce(secret)` for
+///   backward compatibility with pre-v2 hints.
 pub fn decrypt_recovery_hint(
     secret: &Hash32,
     ciphertext: &[u8],
 ) -> CoreResult<RecoveryHintPlaintext> {
-    if ciphertext.len() != HINT_CIPHERTEXT_LEN {
-        return Err(CoreError::HintDecryptionFailed);
-    }
     let key_bytes = derive_hint_key(secret);
-    let nonce_bytes = derive_hint_nonce(secret);
-
     let cipher = ChaCha20Poly1305::new(Key::from_slice(key_bytes.as_ref()));
-    let pt = cipher
-        .decrypt(Nonce::from_slice(&nonce_bytes), ciphertext)
-        .map_err(|_| CoreError::HintDecryptionFailed)?;
+
+    let pt = if ciphertext.len() == HINT_CIPHERTEXT_LEN {
+        let (nonce_slice, aead_ct) = ciphertext.split_at(HINT_NONCE_LEN);
+        cipher
+            .decrypt(Nonce::from_slice(nonce_slice), aead_ct)
+            .map_err(|_| CoreError::HintDecryptionFailed)?
+    } else if ciphertext.len() == HINT_LEGACY_CIPHERTEXT_LEN {
+        let legacy_nonce = derive_hint_nonce(secret);
+        cipher
+            .decrypt(Nonce::from_slice(&legacy_nonce), ciphertext)
+            .map_err(|_| CoreError::HintDecryptionFailed)?
+    } else {
+        return Err(CoreError::HintDecryptionFailed);
+    };
 
     RecoveryHintPlaintext::from_bytes(&pt)
 }
@@ -292,13 +336,85 @@ mod tests {
         // Wrong secret fails decryption.
         assert!(decrypt_recovery_hint(&s1, &env.ciphertext).is_err());
 
-        // Tampered ciphertext fails Poly1305 authentication.
-        let mut tampered = env.ciphertext.clone();
-        tampered[0] ^= 0x01;
-        assert!(decrypt_recovery_hint(&s0, &tampered).is_err());
+        // Tampered nonce OR AEAD ciphertext fails Poly1305 authentication.
+        let mut tampered_nonce = env.ciphertext.clone();
+        tampered_nonce[0] ^= 0x01;
+        assert!(decrypt_recovery_hint(&s0, &tampered_nonce).is_err());
+
+        let mut tampered_ct = env.ciphertext.clone();
+        tampered_ct[HINT_NONCE_LEN] ^= 0x01;
+        assert!(decrypt_recovery_hint(&s0, &tampered_ct).is_err());
 
         // Zero amount rejected when encrypting hint.
         assert!(encrypt_recovery_hint(&s0, 0, &BEARER_LOCK_HASH).is_err());
+    }
+
+    #[test]
+    fn secret_reuse_across_distinct_notes_produces_distinct_nonces_and_decrypts_both() {
+        let reused_secret = [0x7Au8; 32];
+        let lock_a = BEARER_LOCK_HASH;
+        let lock_b = [0x99u8; 32];
+
+        let hint_a = encrypt_recovery_hint(&reused_secret, 10_000, &lock_a).unwrap();
+        let hint_b = encrypt_recovery_hint(&reused_secret, 25_000, &lock_b).unwrap();
+        let hint_c = encrypt_recovery_hint(&reused_secret, 10_000, &lock_b).unwrap();
+
+        assert_eq!(hint_a.ciphertext.len(), HINT_CIPHERTEXT_LEN);
+        assert_eq!(hint_b.ciphertext.len(), HINT_CIPHERTEXT_LEN);
+        assert_eq!(hint_c.ciphertext.len(), HINT_CIPHERTEXT_LEN);
+
+        // Same secret with different (amount, lock_hash) MUST yield distinct 12-byte nonces.
+        let nonce_a = &hint_a.ciphertext[..HINT_NONCE_LEN];
+        let nonce_b = &hint_b.ciphertext[..HINT_NONCE_LEN];
+        let nonce_c = &hint_c.ciphertext[..HINT_NONCE_LEN];
+        assert_ne!(nonce_a, nonce_b);
+        assert_ne!(nonce_a, nonce_c);
+        assert_ne!(nonce_b, nonce_c);
+
+        // All three decrypt accurately to their exact (amount, lock_hash).
+        assert_eq!(
+            decrypt_recovery_hint(&reused_secret, &hint_a.ciphertext).unwrap(),
+            RecoveryHintPlaintext {
+                amount: 10_000,
+                lock_hash: lock_a
+            }
+        );
+        assert_eq!(
+            decrypt_recovery_hint(&reused_secret, &hint_b.ciphertext).unwrap(),
+            RecoveryHintPlaintext {
+                amount: 25_000,
+                lock_hash: lock_b
+            }
+        );
+        assert_eq!(
+            decrypt_recovery_hint(&reused_secret, &hint_c.ciphertext).unwrap(),
+            RecoveryHintPlaintext {
+                amount: 10_000,
+                lock_hash: lock_b
+            }
+        );
+
+        // Legacy 56-byte ciphertext backward-compatibility fallback still decrypts cleanly.
+        let legacy_pt = RecoveryHintPlaintext {
+            amount: 42_000,
+            lock_hash: lock_a,
+        }
+        .to_bytes()
+        .unwrap();
+        let key = derive_hint_key(&reused_secret);
+        let legacy_nonce = derive_hint_nonce(&reused_secret);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(key.as_ref()));
+        let legacy_ct = cipher
+            .encrypt(Nonce::from_slice(&legacy_nonce), legacy_pt.as_ref())
+            .unwrap();
+        assert_eq!(legacy_ct.len(), HINT_LEGACY_CIPHERTEXT_LEN);
+        assert_eq!(
+            decrypt_recovery_hint(&reused_secret, &legacy_ct).unwrap(),
+            RecoveryHintPlaintext {
+                amount: 42_000,
+                lock_hash: lock_a
+            }
+        );
     }
 
     #[test]

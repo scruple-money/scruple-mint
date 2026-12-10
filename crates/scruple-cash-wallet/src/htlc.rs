@@ -11,6 +11,11 @@ use scruple_cash_core::{
 use crate::error::{WalletError, WalletResult};
 use crate::wallet::{HtlcInvoice, Wallet};
 
+/// Minimum required locktime safety margin (seconds) between Federation A's incoming HTLC expiry
+/// and Federation B's outgoing HTLC expiry so Router always has ample time to claim leg A after
+/// Bob reveals the preimage on leg B.
+pub const MIN_HTLC_LOCKTIME_MARGIN_SECS: u64 = 300;
+
 /// Outcome of a trustless post-quantum cross-federation HTLC swap across two federations.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CrossFedHtlcSwapResult {
@@ -24,13 +29,35 @@ pub struct CrossFedHtlcSwapResult {
     pub router_claimed_grains: u64,
 }
 
+/// Verify that an incoming Federation A HTLC lock's absolute `locktime` satisfies the strict
+/// safety margin above Federation A's current BFT `epoch_timestamp` AND above Federation B's
+/// outgoing HTLC timeout (`alice_locktime >= fed_a_epoch_ts + max(min_margin, fed_b_locktime_secs + min_margin)`).
+pub fn verify_htlc_locktime_margin(
+    alice_locktime: u64,
+    fed_a_epoch_timestamp: u64,
+    fed_b_locktime_secs: u64,
+    min_locktime_margin_secs: u64,
+) -> WalletResult<()> {
+    let required_offset = fed_b_locktime_secs
+        .saturating_add(min_locktime_margin_secs)
+        .max(min_locktime_margin_secs);
+    let min_alice_locktime = fed_a_epoch_timestamp.saturating_add(required_offset);
+    if alice_locktime < min_alice_locktime {
+        return Err(WalletError::Htlc(format!(
+            "Fed A HTLC locktime {alice_locktime} is too tight/expired relative to Fed A epoch_timestamp {fed_a_epoch_timestamp} and Fed B timeout {fed_b_locktime_secs}s (require >= {min_alice_locktime}, safety margin {min_locktime_margin_secs}s)"
+        )));
+    }
+    Ok(())
+}
+
 /// Execute a complete 100% post-quantum cross-federation atomic HTLC swap (SIP-0002 §7.1):
 ///
 /// 1. Bob generates a fresh random 32-byte preimage `P` and invoice `(htlc_digest, bob_pk)`.
 /// 2. Alice locks `amount_grains + routing_fee_grains` on **Federation A** to `(htlc_digest, router_pk, locktime_a, alice_pk)`.
-/// 3. Router verifies Alice's HTLC note on Federation A (`checkstate == UNSPENT`, lock descriptor matches
-///    `htlc_digest` and `router_pk`, sufficient locktime margin), then locks `amount_grains` on
-///    **Federation B** to `(htlc_digest, bob_pk, locktime_b, router_pk)` with `locktime_b < locktime_a`.
+/// 3. Router fetches Federation A's `/v1/info` (`epoch_timestamp`), verifies Alice's HTLC note
+///    (`checkstate == UNSPENT`, lock descriptor matches `htlc_digest` and `router_pk`, AND strict
+///    locktime margin `alice_locktime >= fed_a_epoch_ts + fed_b_locktime_secs + 300s`), then locks
+///    `amount_grains` on **Federation B** to `(htlc_digest, bob_pk, locktime_b, router_pk)`.
 /// 4. Bob claims Federation B's HTLC note via STARK `/v1/swap` by revealing `P` + SQIsign signature.
 /// 5. Router learns `P` and claims Alice's Federation A HTLC note via STARK `/v1/swap` + SQIsign signature.
 #[allow(clippy::too_many_arguments)]
@@ -50,9 +77,9 @@ pub async fn cross_fed_htlc_swap(
             "cross-federation HTLC swap requires two distinct federations".into(),
         ));
     }
-    if fed_a_locktime_secs <= fed_b_locktime_secs {
+    if fed_a_locktime_secs < fed_b_locktime_secs.saturating_add(MIN_HTLC_LOCKTIME_MARGIN_SECS) {
         return Err(WalletError::Htlc(format!(
-            "Fed A locktime ({fed_a_locktime_secs}s) must strictly exceed Fed B locktime ({fed_b_locktime_secs}s)"
+            "Fed A locktime ({fed_a_locktime_secs}s) must exceed Fed B locktime ({fed_b_locktime_secs}s) by at least {MIN_HTLC_LOCKTIME_MARGIN_SECS}s"
         )));
     }
 
@@ -77,8 +104,10 @@ pub async fn cross_fed_htlc_swap(
         )
         .await?;
 
-    // 3. Router independently verifies Alice's HTLC token on Federation A (checksum, lock terms,
-    //    Merkle subtree inclusion, and padded `/v1/checkstate == UNSPENT`).
+    // 3. Router independently fetches Fed A's `/v1/info` (`epoch_timestamp`) and verifies Alice's
+    //    HTLC token (checksum, lock terms, strict locktime safety margin, Merkle subtree inclusion,
+    //    and padded `/v1/checkstate == UNSPENT`) BEFORE locking funds on Fed B!
+    let fed_a_info = router.sync_federation(fed_a_id).await?;
     let decoded_a = TokenV1::decode_string(&alice_send.token)?;
     if decoded_a.fed_id != *fed_a_id || decoded_a.notes.len() != 1 {
         return Err(WalletError::Htlc(
@@ -96,14 +125,22 @@ pub async fn cross_fed_htlc_swap(
             .as_deref()
             .ok_or_else(|| WalletError::Htlc("Alice HTLC token missing lock_desc".into()))?,
     )?;
-    match &lock_desc_a {
-        LockDescriptor::Htlc(h) if h.htlc_digest == htlc_digest && h.receiver_pk == router_pk => {}
+    let decoded_htlc_lock = match &lock_desc_a {
+        LockDescriptor::Htlc(h) if h.htlc_digest == htlc_digest && h.receiver_pk == router_pk => h,
         _ => {
             return Err(WalletError::Htlc(
                 "Alice HTLC lock_desc does not match expected htlc_digest/router_pk".into(),
             ));
         }
-    }
+    };
+    // H3: Strictly enforce absolute locktime margin against Fed A's consensus `epoch_timestamp`!
+    verify_htlc_locktime_margin(
+        decoded_htlc_lock.locktime,
+        fed_a_info.epoch_timestamp,
+        fed_b_locktime_secs,
+        MIN_HTLC_LOCKTIME_MARGIN_SECS,
+    )?;
+
     let cm_a = compute_commitment(
         fed_a_id,
         cn_a.tree_id,
@@ -152,4 +189,31 @@ pub async fn cross_fed_htlc_swap(
         bob_received_grains: bob_note.amount,
         router_claimed_grains: router_note.amount,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn htlc_locktime_margin_rejects_expired_and_tight_locktimes() {
+        let now = 1_800_000_000;
+        // Expired locktime rejected.
+        assert!(
+            verify_htlc_locktime_margin(now - 10, now, 180, MIN_HTLC_LOCKTIME_MARGIN_SECS).is_err()
+        );
+        // Tight margin (now + 400 < now + 180 + 300 = now + 480) rejected.
+        assert!(
+            verify_htlc_locktime_margin(now + 400, now, 180, MIN_HTLC_LOCKTIME_MARGIN_SECS)
+                .is_err()
+        );
+        // Exact boundary (now + 480) accepted.
+        assert!(
+            verify_htlc_locktime_margin(now + 480, now, 180, MIN_HTLC_LOCKTIME_MARGIN_SECS).is_ok()
+        );
+        // Comfortable margin (now + 600) accepted.
+        assert!(
+            verify_htlc_locktime_margin(now + 600, now, 180, MIN_HTLC_LOCKTIME_MARGIN_SECS).is_ok()
+        );
+    }
 }

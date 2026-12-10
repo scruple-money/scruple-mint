@@ -37,6 +37,8 @@ pub struct InitFederationParams {
     pub hot_hourly_rate_limit_grains: u64,
     pub hot_daily_rate_limit_grains: u64,
     pub cold_pool_size: u32,
+    /// When `false`, refuse to overwrite an existing `federation.json` or `guardian_keys.json`.
+    pub force: bool,
 }
 
 /// Public federation configuration persisted in `<data-dir>/federation.json`.
@@ -53,6 +55,21 @@ pub struct FederationFileConfig {
     pub l1_policy: L1Policy,
     pub hot_signer_policy: HotSignerPolicy,
     pub initial_epoch_timestamp: u64,
+    /// Optional persisted tuning fields (M3; backward-compatible defaults for older JSON files).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint_quote_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub melt_quote_ttl_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbf_retry_interval_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rbf_fee_step_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tree_sunset_secs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_tree_age_epochs: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_clock_step_secs: Option<u64>,
     /// Pre-derived air-gapped Cold Reserve SQIsign pubkey batches (`index -> hex(pk83)[]`).
     pub cold_pubkey_batches: BTreeMap<u32, Vec<String>>,
 }
@@ -61,7 +78,9 @@ pub struct FederationFileConfig {
 pub struct StoredBftKey {
     pub guardian_id: u8,
     pub mldsa65_pk_hex: String,
-    pub mldsa65_sk_hex: String,
+    /// 32-byte deterministic ML-DSA-65 seed (or legacy raw secret key bytes).
+    #[serde(alias = "mldsa65_sk_hex")]
+    pub mldsa65_seed_hex: String,
 }
 
 /// Online guardian signing keys persisted in `<data-dir>/guardian_keys.json` (mode `0600`).
@@ -121,6 +140,15 @@ pub fn init_federation_dir(
     params: InitFederationParams,
 ) -> FedResult<InitFederationOutput> {
     validate_federation_quorum(params.mode, params.threshold, params.guardians_total)?;
+    // M4: Refuse to clobber existing federation keys/config unless `--force` is explicitly set.
+    let cfg_path = data_dir.join(FEDERATION_CONFIG_FILE);
+    let keys_path = data_dir.join(GUARDIAN_KEYS_FILE);
+    if !params.force && (cfg_path.exists() || keys_path.exists()) {
+        return Err(FedError::Conflict(format!(
+            "refusing to overwrite existing federation files in {} (pass --force to re-initialize)",
+            data_dir.display()
+        )));
+    }
     fs::create_dir_all(data_dir).map_err(|e| FedError::Storage(e.to_string()))?;
 
     let mut descriptors = Vec::with_capacity(params.guardians_total as usize);
@@ -163,7 +191,7 @@ pub fn init_federation_dir(
             guardian_id: gid,
             mldsa65_pk_hex: hex::encode(kp.public_key),
             // 32-byte deterministic seed used with `GuardianBftKeypair::from_seed`
-            mldsa65_sk_hex: hex::encode(*bft_seed),
+            mldsa65_seed_hex: hex::encode(*bft_seed),
         });
         cold_seeds.push(cold_seed);
         hot_seeds.push(hot_seed);
@@ -215,6 +243,13 @@ pub fn init_federation_dir(
         l1_policy: fed_cfg.l1_policy.clone(),
         hot_signer_policy: fed_cfg.hot_signer_policy.clone(),
         initial_epoch_timestamp: now,
+        mint_quote_ttl_secs: Some(fed_cfg.mint_quote_ttl_secs),
+        melt_quote_ttl_secs: Some(fed_cfg.melt_quote_ttl_secs),
+        rbf_retry_interval_secs: Some(fed_cfg.rbf_retry_interval_secs),
+        rbf_fee_step_grains: Some(fed_cfg.rbf_fee_step_grains),
+        tree_sunset_secs: Some(fed_cfg.tree_sunset_secs),
+        max_tree_age_epochs: fed_cfg.max_tree_age_epochs,
+        max_clock_step_secs: Some(fed_cfg.max_clock_step_secs),
         cold_pubkey_batches,
     };
 
@@ -295,7 +330,7 @@ pub fn load_federation_engine<R: ScrupleL1Rpc>(
 
     let mut local_signers = Vec::with_capacity(keys_file.bft_keys.len());
     for bk in &keys_file.bft_keys {
-        let seed_bytes = hex::decode(&bk.mldsa65_sk_hex)
+        let seed_bytes = hex::decode(&bk.mldsa65_seed_hex)
             .map_err(|e| FedError::Storage(format!("invalid BFT key hex: {e}")))?;
         let kp = if seed_bytes.len() == 32 {
             let seed: Hash32 = seed_bytes.try_into().unwrap();
@@ -357,6 +392,27 @@ pub fn load_federation_engine<R: ScrupleL1Rpc>(
     fed_cfg.limits = file_cfg.limits;
     fed_cfg.l1_policy = file_cfg.l1_policy;
     fed_cfg.hot_signer_policy = file_cfg.hot_signer_policy;
+    if let Some(v) = file_cfg.mint_quote_ttl_secs {
+        fed_cfg.mint_quote_ttl_secs = v;
+    }
+    if let Some(v) = file_cfg.melt_quote_ttl_secs {
+        fed_cfg.melt_quote_ttl_secs = v;
+    }
+    if let Some(v) = file_cfg.rbf_retry_interval_secs {
+        fed_cfg.rbf_retry_interval_secs = v;
+    }
+    if let Some(v) = file_cfg.rbf_fee_step_grains {
+        fed_cfg.rbf_fee_step_grains = v;
+    }
+    if let Some(v) = file_cfg.tree_sunset_secs {
+        fed_cfg.tree_sunset_secs = v;
+    }
+    if file_cfg.max_tree_age_epochs.is_some() {
+        fed_cfg.max_tree_age_epochs = file_cfg.max_tree_age_epochs;
+    }
+    if let Some(v) = file_cfg.max_clock_step_secs {
+        fed_cfg.max_clock_step_secs = v;
+    }
 
     if let Some(ov) = policy_overrides {
         if let Some(cap) = ov.hot_pool_cap_grains {

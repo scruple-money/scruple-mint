@@ -472,6 +472,7 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
             refund_note_id: None,
             refund_lock_hash: None,
             recovery_hints: vec![],
+            refund_recovery_hint: None,
         })
         .send()
         .await
@@ -677,6 +678,7 @@ fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
             hot_hourly_rate_limit_grains: 5_000_000_000,
             hot_daily_rate_limit_grains: 25_000_000_000,
             cold_pool_size: 16,
+            force: false,
         },
     )
     .unwrap();
@@ -684,16 +686,54 @@ fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
     assert!(out.hot_pool_address.starts_with("txsl1z"));
     assert_eq!(out.cold_master_seeds_once_hex.len(), 4);
 
-    // Ensure none of the air-gapped Cold Reserve master seeds were written to disk!
+    // M4: Re-initializing without `force: true` MUST refuse to overwrite existing keys/config!
+    let overwrite_err = init_federation_dir(
+        dir.path(),
+        InitFederationParams {
+            network: Network::Testnet,
+            mode: CustodyMode::FederatedXsl2Tiered,
+            threshold: 3,
+            guardians_total: 4,
+            base_url: "https://mint.testnet.scruple.money".into(),
+            hot_pool_cap_grains: 50_000_000_000,
+            hot_hourly_rate_limit_grains: 5_000_000_000,
+            hot_daily_rate_limit_grains: 25_000_000_000,
+            cold_pool_size: 16,
+            force: false,
+        },
+    )
+    .unwrap_err();
+    assert!(
+        overwrite_err.to_string().contains("refusing to overwrite"),
+        "unexpected overwrite error: {overwrite_err}"
+    );
+
+    // M14: guardian_keys.json uses `mldsa65_seed_hex` (and never writes Cold seeds), and legacy
+    // `mldsa65_sk_hex` alias still loads cleanly.
     let keys_text = std::fs::read_to_string(dir.path().join("guardian_keys.json")).unwrap();
+    assert!(keys_text.contains("mldsa65_seed_hex"));
     for cold_seed_hex in &out.cold_master_seeds_once_hex {
         assert!(!keys_text.contains(cold_seed_hex));
     }
+
+    // M3: Verify extended FederationConfig fields were persisted in federation.json.
+    let cfg_text = std::fs::read_to_string(dir.path().join("federation.json")).unwrap();
+    assert!(cfg_text.contains("tree_sunset_secs"));
+    assert!(cfg_text.contains("rbf_fee_step_grains"));
+    assert!(cfg_text.contains("max_clock_step_secs"));
 
     let rpc = MockScrupleL1Rpc::new(Network::Testnet);
     let engine = load_federation_engine(dir.path(), rpc, Some(Network::Testnet), None).unwrap();
     assert_eq!(hex::encode(engine.federation_id()), out.federation_id);
     assert_eq!(engine.network(), Network::Testnet);
+    drop(engine);
+
+    // M14 backward-compat check: rename `mldsa65_seed_hex` -> legacy `mldsa65_sk_hex` and reload.
+    let legacy_keys = keys_text.replace("mldsa65_seed_hex", "mldsa65_sk_hex");
+    std::fs::write(dir.path().join("guardian_keys.json"), legacy_keys).unwrap();
+    let rpc2 = MockScrupleL1Rpc::new(Network::Testnet);
+    let engine2 = load_federation_engine(dir.path(), rpc2, Some(Network::Testnet), None).unwrap();
+    assert_eq!(hex::encode(engine2.federation_id()), out.federation_id);
 }
 
 #[test]
@@ -720,6 +760,7 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
                 hot_hourly_rate_limit_grains: 5_000_000_000,
                 hot_daily_rate_limit_grains: 25_000_000_000,
                 cold_pool_size: 4,
+                force: false,
             },
         );
         assert!(res.is_err(), "expected {mode:?} {m}-of-{n} to be rejected");
@@ -740,6 +781,7 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
             hot_hourly_rate_limit_grains: 5_000_000_000,
             hot_daily_rate_limit_grains: 25_000_000_000,
             cold_pool_size: 4,
+            force: false,
         },
     )
     .unwrap();

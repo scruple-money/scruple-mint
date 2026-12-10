@@ -19,7 +19,7 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use scruple_cash_core::{
-    compute_melt_bind_digest, compute_swap_bind_digest, parse_bech32m_for_network,
+    compute_melt_bind_digest_with_refund, compute_swap_bind_digest, parse_bech32m_for_network,
     CheckStateRequest, CheckStateResponse, FederationInfo, MeltQuote, MeltQuoteRequest,
     MeltRequest, MeltResponse, MeltState, MerklePathResponse, MerkleRootResponse,
     MerkleSubtreeResponse, MintQuote, MintQuoteRequest, MintRequest, MintResponse, RestoreRequest,
@@ -457,6 +457,19 @@ where
             "in_lock_hashes length must equal nullifiers length",
         ));
     }
+
+    // Fast-path idempotency check BEFORE running expensive off-lock STARK verification
+    // (prevents retry DoS amplification and returns cached receipt immediately on identical retry).
+    let engine_cache = Arc::clone(&state.engine);
+    let req_for_cache = req.clone();
+    if let Some(cached) =
+        tokio::task::spawn_blocking(move || engine_cache.cached_swap_response(&req_for_cache))
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+    {
+        return Ok(Json(cached));
+    }
+
     let proof_bytes =
         decode_and_cap_stark_proof(&req.stark_proof_b64, state.config.max_stark_proof_bytes)?;
     let expected_bind = compute_swap_bind_digest(&req.request_id, &req.recovery_hints);
@@ -582,7 +595,7 @@ where
                 })?;
             let refund_note_id = req.refund_note_id.unwrap_or([0u8; 32]);
             let refund_lock_hash = req.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
-            let expected_bind = compute_melt_bind_digest(
+            let expected_bind = compute_melt_bind_digest_with_refund(
                 &req.request_id,
                 &req.quote_id,
                 addr_ver,
@@ -591,6 +604,7 @@ where
                 &refund_note_id,
                 &refund_lock_hash,
                 &req.recovery_hints,
+                req.refund_recovery_hint.as_ref(),
             );
             if req.bind_digest != expected_bind {
                 return Err(ApiError::bad_request(

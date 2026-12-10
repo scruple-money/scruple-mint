@@ -125,12 +125,25 @@ impl IpRateLimiter {
         }
 
         let mut map = self.buckets.lock().unwrap();
-        if map.len() >= self.config.max_tracked_entries {
+        let key = (ip, class);
+        if !map.contains_key(&key) && map.len() >= self.config.max_tracked_entries {
             let ttl = self.config.idle_ttl;
             map.retain(|_, b| now.saturating_duration_since(b.last_refill) < ttl);
+            // M1: Enforce hard cap even under an active IP flood by evicting the oldest/LRU entry.
+            while map.len() >= self.config.max_tracked_entries {
+                if let Some(oldest_key) = map
+                    .iter()
+                    .min_by_key(|(_, b)| b.last_refill)
+                    .map(|(k, _)| *k)
+                {
+                    map.remove(&oldest_key);
+                } else {
+                    break;
+                }
+            }
         }
 
-        let entry = map.entry((ip, class)).or_insert_with(|| TokenBucket {
+        let entry = map.entry(key).or_insert_with(|| TokenBucket {
             tokens: policy.burst,
             last_refill: now,
         });
@@ -199,5 +212,26 @@ mod tests {
         assert!(limiter
             .check_and_consume_at(ip1, RateLimitClass::SwapOrMelt, t0 + Duration::from_secs(1))
             .is_ok());
+    }
+
+    #[test]
+    fn rate_limiter_enforces_hard_max_tracked_entries_under_active_ip_flood() {
+        let cfg = RateLimitConfig {
+            max_tracked_entries: 4,
+            idle_ttl: Duration::from_secs(3_600),
+            ..RateLimitConfig::default()
+        };
+        let limiter = IpRateLimiter::new(cfg);
+        let t0 = Instant::now();
+        for i in 1u8..=20 {
+            let ip = IpAddr::V4(Ipv4Addr::new(10, 0, 0, i));
+            let _ = limiter.check_and_consume_at(
+                ip,
+                RateLimitClass::Quote,
+                t0 + Duration::from_millis(u64::from(i)),
+            );
+            assert!(limiter.buckets.lock().unwrap().len() <= 4);
+        }
+        assert_eq!(limiter.buckets.lock().unwrap().len(), 4);
     }
 }

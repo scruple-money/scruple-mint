@@ -16,15 +16,18 @@ pub use attest::{
 };
 pub use client::FederationClient;
 pub use error::{WalletError, WalletResult};
-pub use htlc::{cross_fed_htlc_swap, CrossFedHtlcSwapResult};
+pub use htlc::{
+    cross_fed_htlc_swap, verify_htlc_locktime_margin, CrossFedHtlcSwapResult,
+    MIN_HTLC_LOCKTIME_MARGIN_SECS,
+};
 pub use storage::{
     FederationRecord, HtlcSecretRecord, PendingMeltRecord, PendingMintQuoteRecord,
-    PendingOutputNote, PendingReceiveRecord, WalletData, WalletNote, WalletNoteState, WalletStore,
-    DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
+    PendingOutputNote, PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote,
+    WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS, WALLET_STATE_FILE,
 };
 pub use wallet::{
     build_padded_checkstate_batch, build_padded_restore_batch, FederationBalance, HtlcInvoice,
-    MeltSubmission, RestoreSummary, SendResult, Wallet, CHECKSTATE_PADDING_MULTIPLE,
-    RESTORE_PADDING_MULTIPLE, SUBTREE_BUCKET_HEIGHT, SUBTREE_BUCKET_SIZE,
-    USER_LOCK_SQISIGN_ACCOUNT,
+    MeltSubmission, RecoverySummary, RestoreSummary, SendResult, Wallet,
+    CHECKSTATE_PADDING_MULTIPLE, RESTORE_PADDING_MULTIPLE, SUBTREE_BUCKET_HEIGHT,
+    SUBTREE_BUCKET_SIZE, USER_LOCK_SQISIGN_ACCOUNT,
 };

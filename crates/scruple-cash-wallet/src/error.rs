@@ -31,6 +31,9 @@ pub enum WalletError {
     #[error("ML-DSA-65 quorum attestation verification failed: {0}")]
     InvalidAttestation(String),
 
+    #[error("invalid gateway response: {0}")]
+    InvalidResponse(String),
+
     #[error("Merkle subtree verification failed: {0}")]
     InvalidSubtree(String),
 

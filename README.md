@@ -15,6 +15,8 @@
 > `scruple-mint` is an early experimental reference implementation of SIP-0002. Its STARK AIR circuit, BFT state machine, `xsl2:` vault management, and wallet have **NOT** undergone independent cryptographic or security audits.
 >
 > **DO NOT deposit, custody, or risk real Mainnet `XSL` with this software.** Use **ONLY** on Scruple `devnet` or `testnet` until extensive real-world testing and independent cryptographic & security audits are completed.
+>
+> **v0.1 Single-Host Coordinator Note:** The current `v0.1` implementation runs a single `FederationEngine` process holding the configured `M` local signing keys (`BftVotePayload` is reserved for future multi-host consensus). True distributed multi-host BFT state replication and guardian-to-guardian vote exchange across independent operators are planned before any Mainnet deployment.
 
 ---
 

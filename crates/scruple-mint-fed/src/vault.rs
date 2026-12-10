@@ -660,53 +660,94 @@ impl IsolatedHotSigner {
     }
 
     /// Build and sign a mandatory anti-zombie Hot Pool self-spend consuming at least one input
-    /// of an abandoned melt transaction and sweeping 100% (minus fee) back to `sweep_dest`
-    /// (another federation Hot Pool `xsl2:` address) before any melt can transition to `REFUNDED`.
+    /// of an abandoned melt transaction (plus optional additional Hot Pool inputs if the first
+    /// abandoned input alone is smaller than `fee + DUST_FLOOR`) and sweeping 100% (minus fee)
+    /// back to `sweep_dest` (another federation Hot Pool `xsl2:` address) before any melt can
+    /// transition to `REFUNDED`.
     pub fn authorize_and_sign_anti_zombie_sweep(
         &mut self,
         abandoned_input: &VaultUtxoRecord,
         sweep_dest: &DerivedVaultAddress,
         vault_keys: &VaultKeyManager,
     ) -> FedResult<Transaction> {
+        self.authorize_and_sign_anti_zombie_sweep_multi(
+            std::slice::from_ref(abandoned_input),
+            sweep_dest,
+            vault_keys,
+        )
+    }
+
+    /// Multi-input variant of [`Self::authorize_and_sign_anti_zombie_sweep`] allowing additional
+    /// available Hot Pool UTXOs to be included when the abandoned input alone cannot cover
+    /// `sweep_fee + DUST_FLOOR`.
+    pub fn authorize_and_sign_anti_zombie_sweep_multi(
+        &mut self,
+        sweep_inputs: &[VaultUtxoRecord],
+        sweep_dest: &DerivedVaultAddress,
+        vault_keys: &VaultKeyManager,
+    ) -> FedResult<Transaction> {
         if let Some(reason) = &self.circuit_breaker_reason {
             return Err(FedError::CircuitBreakerTripped(reason.clone()));
         }
-        if abandoned_input.tier != VaultTier::HotPayoutPool
-            || sweep_dest.tier != VaultTier::HotPayoutPool
+        if sweep_inputs.is_empty() {
+            return Err(FedError::InvalidRequest(
+                "anti-zombie sweep requires at least one input".into(),
+            ));
+        }
+        if sweep_dest.tier != VaultTier::HotPayoutPool
+            || sweep_inputs
+                .iter()
+                .any(|u| u.tier != VaultTier::HotPayoutPool)
         {
             return Err(self.trip("anti-zombie sweep must operate strictly within Hot Payout Pool"));
         }
-        let in_desc = vault_keys
-            .lookup_by_hash(&abandoned_input.utxo.output.addr_hash)
-            .ok_or_else(|| {
-                FedError::InvalidRequest("missing descriptor for abandoned hot input".into())
-            })?;
+
         let fee = estimate_multisig_tx_fee(
-            1,
+            sweep_inputs.len(),
             1,
             vault_keys.threshold,
             vault_keys.guardians_total,
             &self.policy,
         )
         .max(self.policy.min_tx_fee_grains);
-        let in_amount = abandoned_input.utxo.output.amount;
-        if in_amount < fee.saturating_add(DUST_FLOOR) {
+
+        let total_in: u64 = sweep_inputs
+            .iter()
+            .try_fold(0u64, |acc, u| acc.checked_add(u.utxo.output.amount))
+            .ok_or_else(|| FedError::InvalidRequest("anti-zombie input sum overflow".into()))?;
+        if total_in < fee.saturating_add(DUST_FLOOR) {
             return Err(FedError::PolicyViolation(format!(
-                "abandoned input ({in_amount} grains) too small to cover anti-zombie sweep fee ({fee}) + DUST_FLOOR"
+                "anti-zombie sweep inputs ({total_in} grains) too small to cover fee ({fee}) + DUST_FLOOR"
             )));
         }
-        let sweep_out = Output::new_v2(sweep_dest.addr_hash, in_amount - fee);
-        let spent = PartialInput {
-            outpoint: abandoned_input.outpoint,
-            utxo: abandoned_input.utxo.clone(),
-        };
+
+        let sweep_out = Output::new_v2(sweep_dest.addr_hash, total_in - fee);
+        let mut spent_inputs = Vec::with_capacity(sweep_inputs.len());
+        let mut descriptors_map = BTreeMap::new();
+        let mut indices = BTreeSet::new();
+        for rec in sweep_inputs {
+            let derived = vault_keys
+                .lookup_by_hash(&rec.utxo.output.addr_hash)
+                .ok_or_else(|| {
+                    FedError::InvalidRequest("missing descriptor for anti-zombie hot input".into())
+                })?;
+            descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
+            indices.insert(derived.index);
+            spent_inputs.push(PartialInput {
+                outpoint: rec.outpoint,
+                utxo: rec.utxo.clone(),
+            });
+        }
+
         let mut ptx = PartialTx::propose(
-            vec![spent],
+            spent_inputs,
             vec![sweep_out],
-            vec![in_desc.descriptor.clone()],
+            descriptors_map.into_values().collect(),
         )?;
-        for (pk, sk) in vault_keys.hot_signing_keys_for_index(in_desc.index) {
-            ptx.add_partial_sig(&pk, &sk)?;
+        for idx in indices {
+            for (pk, sk) in vault_keys.hot_signing_keys_for_index(idx) {
+                ptx.add_partial_sig(&pk, &sk)?;
+            }
         }
         ptx.finalize()
     }
@@ -741,7 +782,12 @@ impl IsolatedHotSigner {
             vault_keys.guardians_total,
             &self.policy,
         );
-        let total_in: u64 = hot_inputs.iter().map(|u| u.utxo.output.amount).sum();
+        let total_in: u64 = hot_inputs
+            .iter()
+            .try_fold(0u64, |acc, u| acc.checked_add(u.utxo.output.amount))
+            .ok_or_else(|| {
+                FedError::InvalidRequest("hot surplus sweep input sum overflow".into())
+            })?;
         if total_in < sweep_amount_grains.saturating_add(fee) {
             return Err(FedError::InsufficientHotLiquidity {
                 required: sweep_amount_grains.saturating_add(fee),

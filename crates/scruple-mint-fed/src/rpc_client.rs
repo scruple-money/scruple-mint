@@ -255,15 +255,54 @@ impl HttpScrupleL1Rpc {
             .map_err(|e| FedError::Rpc(e.to_string()))?;
         stream.flush().map_err(|e| FedError::Rpc(e.to_string()))?;
 
-        let mut raw = String::new();
+        let mut raw_bytes = Vec::new();
         stream
-            .read_to_string(&mut raw)
+            .read_to_end(&mut raw_bytes)
             .map_err(|e| FedError::Rpc(e.to_string()))?;
-        let (headers, json_body) = raw
-            .split_once("\r\n\r\n")
+        let header_end = raw_bytes
+            .windows(4)
+            .position(|w| w == b"\r\n\r\n")
             .ok_or_else(|| FedError::Rpc("malformed HTTP response".into()))?;
+        let headers = std::str::from_utf8(&raw_bytes[..header_end])
+            .map_err(|e| FedError::Rpc(format!("non-UTF8 HTTP headers: {e}")))?;
+        let raw_body = &raw_bytes[header_end + 4..];
+
         let status_line = headers.lines().next().unwrap_or("");
-        let resp: RpcResponse = serde_json::from_str(json_body)
+        let status_code: u16 = status_line
+            .split_whitespace()
+            .nth(1)
+            .and_then(|s| s.parse().ok())
+            .ok_or_else(|| FedError::Rpc(format!("malformed HTTP status line: {status_line:?}")))?;
+
+        let is_chunked = headers.lines().skip(1).any(|line| {
+            line.split_once(':')
+                .map(|(k, v)| {
+                    k.trim().eq_ignore_ascii_case("transfer-encoding")
+                        && v.to_ascii_lowercase().contains("chunked")
+                })
+                .unwrap_or(false)
+        });
+
+        let decoded_body = if is_chunked {
+            decode_chunked_body(raw_body)?
+        } else {
+            raw_body.to_vec()
+        };
+
+        if !(200..=299).contains(&status_code) {
+            let preview = String::from_utf8_lossy(&decoded_body);
+            let trimmed = preview.trim();
+            let snippet = if trimmed.len() > 256 {
+                &trimmed[..256]
+            } else {
+                trimmed
+            };
+            return Err(FedError::Rpc(format!(
+                "HTTP {status_code} ({status_line}): {snippet}"
+            )));
+        }
+
+        let resp: RpcResponse = serde_json::from_slice(&decoded_body)
             .map_err(|e| FedError::Rpc(format!("bad RPC JSON ({status_line}): {e}")))?;
         if resp.ok {
             Ok(resp.result.unwrap_or(serde_json::Value::Null))
@@ -274,6 +313,38 @@ impl HttpScrupleL1Rpc {
             ))
         }
     }
+}
+
+/// Decode an HTTP/1.1 `Transfer-Encoding: chunked` body (RFC 9112 §7.1).
+fn decode_chunked_body(mut input: &[u8]) -> FedResult<Vec<u8>> {
+    let mut out = Vec::new();
+    loop {
+        let crlf = input
+            .windows(2)
+            .position(|w| w == b"\r\n")
+            .ok_or_else(|| FedError::Rpc("truncated chunked transfer-encoding size line".into()))?;
+        let size_line = std::str::from_utf8(&input[..crlf])
+            .map_err(|e| FedError::Rpc(format!("invalid chunk size line: {e}")))?;
+        // Strip optional chunk extensions (`;...`).
+        let hex_size = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_len = usize::from_str_radix(hex_size, 16)
+            .map_err(|e| FedError::Rpc(format!("invalid chunk size {hex_size:?}: {e}")))?;
+        input = &input[crlf + 2..];
+        if chunk_len == 0 {
+            break;
+        }
+        if input.len() < chunk_len + 2 {
+            return Err(FedError::Rpc(
+                "truncated chunked transfer-encoding body".into(),
+            ));
+        }
+        out.extend_from_slice(&input[..chunk_len]);
+        if &input[chunk_len..chunk_len + 2] != b"\r\n" {
+            return Err(FedError::Rpc("missing CRLF after HTTP chunk".into()));
+        }
+        input = &input[chunk_len + 2..];
+    }
+    Ok(out)
 }
 
 impl ScrupleL1Rpc for HttpScrupleL1Rpc {
@@ -1105,5 +1176,64 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
             bytes,
             replaced_txids,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+    use std::thread;
+
+    #[test]
+    fn http_rpc_decodes_chunked_responses_and_rejects_non_2xx() {
+        // 1. Chunked 200 OK JSON response with chunk extension.
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp = concat!(
+                "HTTP/1.1 200 OK\r\n",
+                "Content-Type: application/json\r\n",
+                "Transfer-Encoding: chunked\r\n",
+                "Connection: close\r\n\r\n",
+                "b;ext=1\r\n",
+                "{\"ok\":true,\r\n",
+                "16\r\n",
+                "\"result\":{\"count\":0,\"b\r\n",
+                "12\r\n",
+                "ytes\":0,\"txs\":[]}}\r\n",
+                "0\r\n\r\n"
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let client = HttpScrupleL1Rpc::new(addr.to_string(), None);
+        let mp = client.mempool().unwrap();
+        assert_eq!(mp.count, 0);
+        assert_eq!(mp.bytes, 0);
+        server.join().unwrap();
+
+        // 2. Non-2xx status code (HTTP 401 Unauthorized) returns clean FedError::Rpc.
+        let listener2 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let server2 = thread::spawn(move || {
+            let (mut stream, _) = listener2.accept().unwrap();
+            let mut buf = [0u8; 2048];
+            let _ = stream.read(&mut buf);
+            let resp = "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\n\r\nunauthorized";
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+        let client2 = HttpScrupleL1Rpc::new(addr2.to_string(), None);
+        let err = client2.mempool().unwrap_err();
+        match err {
+            FedError::Rpc(msg) => {
+                assert!(msg.contains("401"), "expected 401 in error: {msg}");
+                assert!(msg.contains("unauthorized"), "expected body preview: {msg}");
+            }
+            other => panic!("expected FedError::Rpc, got {other:?}"),
+        }
+        server2.join().unwrap();
     }
 }

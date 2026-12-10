@@ -9,6 +9,7 @@ description = "Multi-federation wallet SDK and CLI for SIP-0002 Scruple eCash"
 [dependencies]
 scruple-cash-core.workspace = true
 scruple-cash-zk.workspace = true
+argon2 = "0.5"
 base64.workspace = true
 bip39.workspace = true
 blake3.workspace = true

@@ -11,7 +11,9 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use scruple_cash_core::{min_bft_threshold, validate_federation_quorum, CustodyMode, Network};
+use scruple_cash_core::{
+    min_bft_threshold, validate_federation_quorum, CustodyMode, Hash32, Network,
+};
 use scruple_mint_api::{
     build_router, init_federation_dir, load_federation_engine, serve_listener,
     spawn_background_tasks, ApiConfig, ApiState, BackgroundTaskConfig, InitFederationParams,
@@ -116,6 +118,9 @@ enum Commands {
         /// Number of pre-derived Cold Reserve deposit pubkey slots to generate.
         #[arg(long, default_value_t = 64)]
         cold_pool_size: u32,
+        /// Explicitly allow overwriting an existing federation.json / guardian_keys.json.
+        #[arg(long, default_value_t = false)]
+        force: bool,
     },
     /// Export an air-gapped Cold Reserve -> Hot Payout Pool refill PartialTx (JSON + xslms1:p: QR).
     ExportRefill {
@@ -149,6 +154,31 @@ enum Commands {
     },
     /// Print local federation info and solvency snapshot from --data-dir.
     Status,
+    /// Reset a tripped Isolated Hot Signer circuit breaker after operator investigation.
+    ResetCircuitBreaker,
+    /// Resume fast-confirmations after investigating a double-spend or L1 reorg pause.
+    ResetFastConfs,
+    /// Prune retired Merkle trees past their sunset_unix (or a specific --tree-id).
+    PruneTrees {
+        /// Optional specific retired tree_id to prune; if omitted, prunes all expired retired trees.
+        #[arg(long)]
+        tree_id: Option<u32>,
+    },
+    /// Check 75% capacity / max-age rotation trigger (or force immediate tree rotation).
+    RotateTree {
+        /// Force immediate rotation even if below 75% capacity.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Transition the federation into MIGRATING mode for guardian rotation.
+    EnterMigrating {
+        /// 64-hex successor federation_id.
+        #[arg(long)]
+        target_fed_id: String,
+        /// Migration grace deadline (Unix timestamp seconds; >= 90 days on Mainnet).
+        #[arg(long)]
+        deadline_unix: u64,
+    },
 }
 
 fn resolve_rpc_url(cli: &Cli, network: Network) -> String {
@@ -217,6 +247,7 @@ async fn run(cli: Cli) -> Result<(), String> {
         Commands::InitFederation {
             public_url,
             cold_pool_size,
+            force,
         } => {
             let (threshold, guardians_total) =
                 resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
@@ -235,6 +266,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                     hot_hourly_rate_limit_grains: cli.hourly_limit,
                     hot_daily_rate_limit_grains: cli.daily_limit,
                     cold_pool_size: *cold_pool_size,
+                    force: *force,
                 },
             )
             .map_err(|e| e.to_string())?;
@@ -288,6 +320,88 @@ async fn run(cli: Cli) -> Result<(), String> {
             );
             Ok(())
         }
+        Commands::ResetCircuitBreaker => {
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            engine.reset_circuit_breaker().map_err(|e| e.to_string())?;
+            println!("{{\"circuit_breaker_tripped\": false}}");
+            Ok(())
+        }
+        Commands::ResetFastConfs => {
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            engine
+                .reset_fast_confirmations_pause()
+                .map_err(|e| e.to_string())?;
+            println!("{{\"fast_confirmations_paused\": false}}");
+            Ok(())
+        }
+        Commands::PruneTrees { tree_id } => {
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            let mut snapshots = Vec::new();
+            if let Some(tid) = tree_id {
+                snapshots.push(engine.prune_sunset_tree(*tid).map_err(|e| e.to_string())?);
+            } else {
+                let info = engine.info().map_err(|e| e.to_string())?;
+                for rt in info.trees.retired_trees {
+                    if info.epoch_timestamp >= rt.sunset_unix {
+                        match engine.prune_sunset_tree(rt.tree_id) {
+                            Ok(snap) => snapshots.push(snap),
+                            Err(e) => eprintln!("warning: tree {} skipped: {e}", rt.tree_id),
+                        }
+                    }
+                }
+            }
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snapshots).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::RotateTree { force } => {
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            let rotated = engine
+                .maybe_rotate_active_tree(*force)
+                .map_err(|e| e.to_string())?;
+            let out = serde_json::json!({ "new_active_tree_id": rotated });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::EnterMigrating {
+            target_fed_id,
+            deadline_unix,
+        } => {
+            let raw = hex::decode(target_fed_id.trim())
+                .map_err(|e| format!("invalid target_fed_id hex: {e}"))?;
+            let target: Hash32 = raw
+                .try_into()
+                .map_err(|_| "target_fed_id must be 32 bytes (64 hex chars)".to_string())?;
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            engine
+                .enter_migrating_mode(target, *deadline_unix)
+                .map_err(|e| e.to_string())?;
+            let out = serde_json::json!({
+                "status": "MIGRATING",
+                "migration_target_fed_id": target_fed_id.trim().to_ascii_lowercase(),
+                "migration_deadline_unix": deadline_unix,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&out).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
         Commands::Serve {
             l1_sync_interval_secs,
             melt_batch_interval_secs,
@@ -310,6 +424,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                         hot_hourly_rate_limit_grains: cli.hourly_limit,
                         hot_daily_rate_limit_grains: cli.daily_limit,
                         cold_pool_size: 64,
+                        force: false,
                     },
                 )
                 .map_err(|e| e.to_string())?;

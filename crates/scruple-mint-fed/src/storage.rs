@@ -218,6 +218,10 @@ pub struct StoredMeltRecord {
     /// Optional Path B BFT refund-note commitment bound inside `bind_digest`.
     pub refund_note_id: Option<Hash32>,
     pub refund_lock_hash: Option<Hash32>,
+    /// Optional encrypted recovery hint for the Path B refund note (written to `RECOVERY_HINTS_TABLE`
+    /// keyed to `(out_tree_id, refund_leaf_index)` on Path B refund).
+    #[serde(default)]
+    pub refund_recovery_hint: Option<RecoveryHintEnvelope>,
     /// Batch ID and L1 txid once broadcast.
     pub batch_id: Option<String>,
     pub l1_txid: Option<Hash32>,
@@ -237,9 +241,11 @@ pub struct StoredMeltRecord {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "SCREAMING_SNAKE_CASE")]
 pub enum MeltBatchState {
+    /// WAL durable intent persisted BEFORE calling `submit_tx`; reconciled via `get_tx` on restart.
+    Broadcasting,
     Broadcast,
     Confirmed,
-    /// Timeout reached; anti-zombie Hot Pool self-spend has been broadcast and must confirm
+    /// Timeout reached; anti-zombie Hot Pool self-spend persisted (and broadcast) and must confirm
     /// `>= standard_confirmations` before melts transition to `REFUNDED`.
     Invalidating,
     Refunded,
@@ -259,13 +265,66 @@ pub struct StoredMeltBatch {
     pub change_descriptor: MultisigDescriptor,
     pub change_derivation_index: u32,
     pub change_amount_grains: u64,
+    /// Index of the Hot Pool change output inside `raw_tx_bytes` (`None` once dropped as dust).
+    #[serde(default)]
+    pub change_out_index: Option<u32>,
     pub fee_grains: u64,
     pub rbf_count: u32,
     pub broadcast_epoch_ts: u64,
     pub last_retry_epoch_ts: u64,
-    /// Anti-zombie self-spend txid & raw bytes once timeout triggers invalidation.
+    /// WAL pending FSS-RBF replacement persisted BEFORE calling `bump_tx`.
+    #[serde(default)]
+    pub pending_rbf_txid: Option<Hash32>,
+    #[serde(default)]
+    pub pending_rbf_raw_tx_bytes: Option<Vec<u8>>,
+    #[serde(default)]
+    pub pending_rbf_fee_grains: Option<u64>,
+    #[serde(default)]
+    pub pending_rbf_change_amount_grains: Option<u64>,
+    #[serde(default)]
+    pub pending_rbf_change_out_index: Option<u32>,
+    /// Anti-zombie self-spend txid & raw bytes persisted BEFORE calling `submit_tx`.
     pub invalidation_txid: Option<Hash32>,
     pub invalidation_raw_tx_bytes: Option<Vec<u8>>,
+    /// Any additional Hot Pool UTXOs reserved specifically to fund the anti-zombie sweep fee.
+    #[serde(default)]
+    pub invalidation_reserved_outpoints: Vec<OutPoint>,
+}
+
+/// Kind of internal vault custody transfer reserving UTXOs in `VAULT_UTXOS_TABLE`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VaultTransferKind {
+    ColdToHotRefill,
+    HotToColdSurplusSweep,
+}
+
+/// Lifecycle state of a persisted internal vault transfer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum VaultTransferState {
+    /// Exported for offline air-gapped Cold cosigning; Cold UTXOs are reserved until confirmed or expired.
+    PendingExport,
+    /// WAL durable intent persisted BEFORE `submit_tx` for automated Hot -> Cold surplus sweep.
+    Broadcasting,
+    Broadcast,
+    Confirmed,
+    Expired,
+}
+
+/// Persisted Cold -> Hot refill or Hot -> Cold surplus sweep tracking reserved UTXOs.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StoredVaultTransfer {
+    pub transfer_id: String,
+    pub kind: VaultTransferKind,
+    pub state: VaultTransferState,
+    pub l1_txid: Option<Hash32>,
+    pub raw_tx_bytes: Option<Vec<u8>>,
+    pub reserved_outpoints: Vec<OutPoint>,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    pub created_epoch_ts: u64,
+    pub expiry_epoch_ts: u64,
 }
 
 impl StoredMeltBatch {
@@ -1389,6 +1448,48 @@ impl FedStorage {
         tbl.insert(Self::batch_key(&batch.batch_id).as_str(), bytes.as_slice())
             .map_err(|e| FedError::Storage(e.to_string()))?;
         Ok(())
+    }
+
+    fn transfer_key(transfer_id: &str) -> String {
+        format!("transfer:{transfer_id}")
+    }
+
+    pub fn write_vault_transfer_in_wtx(
+        wtx: &WriteTransaction,
+        transfer: &StoredVaultTransfer,
+    ) -> FedResult<()> {
+        let bytes = serde_json::to_vec(transfer)
+            .map_err(|e| FedError::Storage(format!("encode vault transfer: {e}")))?;
+        let mut tbl = wtx
+            .open_table(VAULT_UTXOS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        tbl.insert(
+            Self::transfer_key(&transfer.transfer_id).as_str(),
+            bytes.as_slice(),
+        )
+        .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    pub fn list_vault_transfers(&self) -> FedResult<Vec<StoredVaultTransfer>> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(VAULT_UTXOS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut out = Vec::new();
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            if k.value().starts_with("transfer:") {
+                let t: StoredVaultTransfer = serde_json::from_slice(v.value())
+                    .map_err(|e| FedError::Storage(format!("decode vault transfer: {e}")))?;
+                out.push(t);
+            }
+        }
+        out.sort_by(|a, b| a.transfer_id.cmp(&b.transfer_id));
+        Ok(out)
     }
 
     pub fn list_melt_batches(&self) -> FedResult<Vec<StoredMeltBatch>> {

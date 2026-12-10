@@ -24,18 +24,20 @@ pub use address::{
 pub use codec::{Decoder, Encoder};
 pub use crypto::{
     blake3_domain, compute_commitment, compute_federation_id, compute_hints_hash,
-    compute_melt_bind_digest, compute_note_id, compute_nullifier, compute_spend_digest,
-    compute_swap_bind_digest, merkle_leaf_hash, merkle_node_hash,
-    validate_and_compute_mint_commitments, Hash32, HintTag, Note, BEARER_LOCK_HASH,
-    BIND_CONTEXT_MELT, BIND_CONTEXT_SWAP, DOMAIN_BIND, DOMAIN_COMMITMENT, DOMAIN_FEDERATION,
-    DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE, DOMAIN_NOTE_ID,
-    DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN, HASH_LEN,
+    compute_hints_hash_with_refund, compute_melt_bind_digest, compute_melt_bind_digest_with_refund,
+    compute_note_id, compute_nullifier, compute_spend_digest, compute_swap_bind_digest,
+    merkle_leaf_hash, merkle_node_hash, validate_and_compute_mint_commitments,
+    validate_guardian_descriptors, Hash32, HintTag, Note, BEARER_LOCK_HASH, BIND_CONTEXT_MELT,
+    BIND_CONTEXT_SWAP, DOMAIN_BIND, DOMAIN_COMMITMENT, DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC,
+    DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE, DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK,
+    DOMAIN_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN, HASH_LEN, REFUND_HINT_SENTINEL,
 };
 pub use error::{CoreError, CoreResult};
 pub use hd::{
-    decrypt_recovery_hint, derive_hint_key, derive_hint_nonce, derive_hint_tag, derive_note_secret,
-    encrypt_recovery_hint, generate_mnemonic_24, mnemonic_to_master_seed, parse_mnemonic_24,
-    MonotonicCounterTracker, RecoveryHintPlaintext, HINT_CIPHERTEXT_LEN, HINT_PLAINTEXT_LEN,
+    decrypt_recovery_hint, derive_hint_key, derive_hint_nonce, derive_hint_nonce_for_payload,
+    derive_hint_tag, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
+    mnemonic_to_master_seed, parse_mnemonic_24, MonotonicCounterTracker, RecoveryHintPlaintext,
+    HINT_CIPHERTEXT_LEN, HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
 };
 pub use locks::{
     compute_htlc_digest, verify_lock_spend, HtlcLock, HtlcWitness, LockAuthorization,
@@ -60,7 +62,7 @@ pub use protocol::{
     FederationStatus, FeePolicy, GuardianDescriptor, GuardianSignature, L1Policy, MeltQuote,
     MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePathResponse,
     MerkleRootResponse, MerkleSubtreeResponse, MintLimits, MintOutputSpec, MintQuote,
-    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, NullifierState,
+    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, NullifierState, RecoveryHint,
     RecoveryHintEnvelope, RestoreHintEntry, RestoreRequest, RestoreResponse, RetiredTreeInfo,
     SwapRequest, SwapResponse, TreeState, TreesInfo,
 };
