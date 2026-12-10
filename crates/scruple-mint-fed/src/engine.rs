@@ -1498,6 +1498,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 }
             }
 
+            let prev_confs = q.confirmations;
+            let prev_txid = q.l1_txid;
+
             if let Some((txid, amount, confs)) = best_confirmed {
                 q.l1_txid = Some(txid);
                 q.confirmations = confs;
@@ -1525,6 +1528,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     report.deposits_seen_mempool += 1;
                     deposit_updates.push(q);
                     continue;
+                } else if matches!(
+                    q.state,
+                    MintQuoteState::SeenMempool | MintQuoteState::Expired
+                ) && (q.state == MintQuoteState::Expired || now <= q.expiry_unix)
+                    && (q.confirmations != prev_confs || q.l1_txid != prev_txid)
+                {
+                    deposit_updates.push(q);
+                    continue;
                 }
             } else if let Some((txid, _amount, has_ds)) = best_mempool {
                 q.l1_txid = Some(txid);
@@ -1540,6 +1551,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 if q.state == MintQuoteState::Unpaid {
                     q.state = MintQuoteState::SeenMempool;
                     report.deposits_seen_mempool += 1;
+                    deposit_updates.push(q);
+                    continue;
+                } else if q.state == MintQuoteState::SeenMempool
+                    && now <= q.expiry_unix
+                    && (q.confirmations != prev_confs || q.l1_txid != prev_txid)
+                {
                     deposit_updates.push(q);
                     continue;
                 }
@@ -4585,5 +4602,65 @@ mod tests {
             assert_eq!(info.custody.threshold, m);
             assert_eq!(info.custody.guardians_total, n);
         }
+    }
+
+    #[test]
+    fn deposit_quote_persists_intermediate_confirmations_before_paid() {
+        let fx = build_fixture(
+            Network::Testnet,
+            3,
+            4,
+            FedStorage::in_memory().unwrap(),
+            TestDigestStarkVerifier,
+            |_| {},
+        );
+        let q = fx
+            .engine
+            .create_mint_quote(MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .unwrap();
+        assert_eq!(q.state, MintQuoteState::Unpaid);
+        assert_eq!(q.confirmations, 0);
+        assert_eq!(q.required_confirmations, 6);
+
+        let (ver, hash) = parse_bech32m_for_network(&q.address, Network::Testnet).unwrap();
+
+        // 0 confirmations in mempool -> SEEN_MEMPOOL with confirmations == 0.
+        let mp_txid = fx
+            .rpc
+            .inject_mempool_deposit(vec![Output::new(ver, hash, 50_000)], 7);
+        fx.engine.tick_l1_sync().unwrap();
+        let q0 = fx.engine.get_mint_quote(&q.quote_id).unwrap();
+        assert_eq!(q0.state, MintQuoteState::SeenMempool);
+        assert_eq!(q0.confirmations, 0);
+        assert_eq!(q0.l1_txid, Some(mp_txid));
+
+        // Confirmed in block (1 confirmation) -> SEEN_MEMPOOL with confirmations == 1.
+        let (conf_txid, _) = fx
+            .rpc
+            .credit_confirmed_outputs(vec![Output::new(ver, hash, 50_000)]);
+        fx.engine.tick_l1_sync().unwrap();
+        let q1 = fx.engine.get_mint_quote(&q.quote_id).unwrap();
+        assert_eq!(q1.state, MintQuoteState::SeenMempool);
+        assert_eq!(q1.confirmations, 1);
+        assert_eq!(q1.l1_txid, Some(conf_txid));
+
+        // 2 more blocks (3 confirmations) -> SEEN_MEMPOOL with confirmations == 3.
+        fx.rpc.mine_empty_blocks(2);
+        fx.engine.tick_l1_sync().unwrap();
+        let q3 = fx.engine.get_mint_quote(&q.quote_id).unwrap();
+        assert_eq!(q3.state, MintQuoteState::SeenMempool);
+        assert_eq!(q3.confirmations, 3);
+        assert_eq!(q3.l1_txid, Some(conf_txid));
+
+        // 3 more blocks (6 confirmations) -> PAID with confirmations == 6 and credited_grains == 50_000.
+        fx.rpc.mine_empty_blocks(3);
+        fx.engine.tick_l1_sync().unwrap();
+        let q6 = fx.engine.get_mint_quote(&q.quote_id).unwrap();
+        assert_eq!(q6.state, MintQuoteState::Paid);
+        assert_eq!(q6.confirmations, 6);
+        assert_eq!(q6.credited_grains, 50_000);
+        assert_eq!(q6.l1_txid, Some(conf_txid));
     }
 }
