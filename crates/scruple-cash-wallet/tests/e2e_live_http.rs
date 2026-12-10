@@ -6,7 +6,7 @@ use tokio::sync::watch;
 
 use scruple_cash_core::{
     derive_multisig_pubkey, format_address_bech32m, parse_bech32m_for_network, CustodyConfig,
-    CustodyMode, FeePolicy, FederationInfo, FederationStatus, GuardianDescriptor, L1Policy,
+    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, L1Policy,
     MeltSpeed, MeltState, MintLimits, MintQuoteState, MonotonicCounterTracker, Network, TokenV1,
     TreesInfo, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
 };
@@ -14,9 +14,7 @@ use scruple_cash_wallet::{
     cross_fed_htlc_swap, epoch_attestation_digest, verify_merkle_root_response,
     verify_quorum_epoch_attestation, Wallet, WalletError,
 };
-use scruple_mint_api::{
-    build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig,
-};
+use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
 use scruple_mint_fed::{
     FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
     MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager, VaultTier,
@@ -64,7 +62,9 @@ async fn spawn_live_federation(network: Network, seed_salt: u8) -> LiveFederatio
     let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
     let mut vault_keys =
         VaultKeyManager::from_seeds_for_setup(network, 3, &cold_seeds, hot_seeds, 16).unwrap();
-    let hot0 = vault_keys.derive_address(VaultTier::HotPayoutPool, 0).unwrap();
+    let hot0 = vault_keys
+        .derive_address(VaultTier::HotPayoutPool, 0)
+        .unwrap();
 
     let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
     cfg.fees.swap_fee_grains = 1;
@@ -110,11 +110,7 @@ async fn spawn_live_federation(network: Network, seed_salt: u8) -> LiveFederatio
     }
 }
 
-async fn fund_wallet_via_mint(
-    fed: &LiveFederation,
-    wallet: &mut Wallet,
-    amount_grains: u64,
-) {
+async fn fund_wallet_via_mint(fed: &LiveFederation, wallet: &mut Wallet, amount_grains: u64) {
     let fed_id = fed.engine.federation_id();
     let quote = wallet.mint_quote(&fed_id, amount_grains).await.unwrap();
     assert_eq!(quote.state, MintQuoteState::Unpaid);
@@ -170,7 +166,8 @@ async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() 
     assert_eq!(decoded.notes[0].amount, 50_000);
 
     // 4. Bob receives via MANDATORY swap-on-receipt (real STARK `/v1/swap` into Bob's HD secret)!
-    let (mut bob, _bob_mnemonic) = Wallet::init(bob_dir.path(), Network::Devnet, None, None).unwrap();
+    let (mut bob, _bob_mnemonic) =
+        Wallet::init(bob_dir.path(), Network::Devnet, None, None).unwrap();
     let (bob_note, _rx_swap) = bob.receive(&send_res.token).await.unwrap();
     assert_eq!(bob_note.amount, 49_999); // 50,000 - 1 grain swap fee
     assert_eq!(bob.balance_for_federation(&fed_id), 49_999);
@@ -182,7 +179,8 @@ async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() 
     // 5. Alice melts 50,000 grains directly to a Scruple Devnet Bech32m L1 address (`dxsl1p...`)!
     //    (fee_reserve = 5,000 => melt_amount = 55,000 => held change = 149,999 - 55,000 = 94,999 grains)
     let l1_dest_hash = [0x77u8; 32];
-    let l1_dest_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &l1_dest_hash);
+    let l1_dest_addr =
+        format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &l1_dest_hash);
     let melt_sub = alice
         .melt(&fed_id, &l1_dest_addr, 50_000, MeltSpeed::Batched, false)
         .await
@@ -268,12 +266,16 @@ async fn failover_soft_cap_network_guard_and_attestation_verification() {
 
     // 3. Soft balance cap enforcement!
     let cap_err = wallet.mint_quote(&fed_id, 150_000).await.unwrap_err();
-    assert!(matches!(cap_err, WalletError::SoftBalanceCapExceeded { .. }));
+    assert!(matches!(
+        cap_err,
+        WalletError::SoftBalanceCapExceeded { .. }
+    ));
     let ok_quote = wallet.mint_quote(&fed_id, 50_000).await.unwrap();
     assert_eq!(ok_quote.amount_grains, 50_000);
 
     // 4. Melt client-side guards: cross-network address & below DUST_FLOOR rejected immediately!
-    let mainnet_addr = format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x11; 32]);
+    let mainnet_addr =
+        format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x11; 32]);
     assert!(wallet
         .melt(&fed_id, &mainnet_addr, 10_000, MeltSpeed::Batched, false)
         .await
@@ -490,4 +492,3 @@ async fn wallet_refuses_to_join_or_trust_unsafe_bft_quorum_federations() {
         let _ = server_task.join();
     }
 }
-

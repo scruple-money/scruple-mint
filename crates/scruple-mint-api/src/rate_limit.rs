@@ -197,11 +197,7 @@ mod tests {
             .is_ok());
         // After 1 second, 1 token has refilled.
         assert!(limiter
-            .check_and_consume_at(
-                ip1,
-                RateLimitClass::SwapOrMelt,
-                t0 + Duration::from_secs(1)
-            )
+            .check_and_consume_at(ip1, RateLimitClass::SwapOrMelt, t0 + Duration::from_secs(1))
             .is_ok());
     }
 }

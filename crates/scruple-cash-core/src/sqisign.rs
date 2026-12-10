@@ -90,8 +90,7 @@ pub fn derive_multisig_pubkey(master_seed: &[u8; 64], account: u32, index: u32) 
 
 /// Sign a message using a serialized SQIsign Level 1 secret key, returning a 176-byte compressed sig.
 pub fn sign_message(sk_bytes: &[u8], msg: &[u8]) -> CoreResult<[u8; SIG_LEN]> {
-    let sk =
-        SigningKey::<Level1>::from_bytes(sk_bytes).map_err(|_| CoreError::InvalidSecretKey)?;
+    let sk = SigningKey::<Level1>::from_bytes(sk_bytes).map_err(|_| CoreError::InvalidSecretKey)?;
     let mut rng = OsRng;
     for _ in 0..MAX_SIGN_ATTEMPTS {
         if let Ok(sig) = sk.sign(msg, &mut rng) {
@@ -110,8 +109,7 @@ pub fn check_signature_hints_fast(
     pk_bytes: &[u8; PK_LEN],
     sig_bytes: &[u8; SIG_LEN],
 ) -> CoreResult<()> {
-    let pk =
-        PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CoreError::InvalidPublicKey)?;
+    let pk = PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CoreError::InvalidPublicKey)?;
     let sig = CompressedSignature::<Level1>::from_bytes(sig_bytes)
         .map_err(|_| CoreError::InvalidSignatureEncoding)?;
 
@@ -183,8 +181,7 @@ pub fn verify_signature(
     msg: &[u8],
     sig_bytes: &[u8; SIG_LEN],
 ) -> CoreResult<()> {
-    let pk =
-        PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CoreError::InvalidPublicKey)?;
+    let pk = PublicKey::<Level1>::from_bytes(pk_bytes).map_err(|_| CoreError::InvalidPublicKey)?;
     let sig = CompressedSignature::<Level1>::from_bytes(sig_bytes)
         .map_err(|_| CoreError::InvalidSignatureEncoding)?;
     pk.verify_compressed(msg, &sig)

@@ -140,7 +140,8 @@ pub struct AirPublicInputs {
 impl ToElements<BaseElement> for AirPublicInputs {
     fn to_elements(&self) -> Vec<BaseElement> {
         let p = &self.inner;
-        let mut elems = Vec::with_capacity(64 + 8 * (p.nullifiers.len() * 2 + p.out_commitments.len()));
+        let mut elems =
+            Vec::with_capacity(64 + 8 * (p.nullifiers.len() * 2 + p.out_commitments.len()));
         // Domain tag version + structural counts
         elems.push(BaseElement::new(0x5349_5032)); // "SIP2"
         elems.push(BaseElement::new(p.in_tree_id as u64));
@@ -246,17 +247,29 @@ impl SwapMeltAir {
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // in_sum_lo
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // in_sum_hi
         let out_sum_deg = if has_outputs { 2 } else { 1 };
-        d.push(TransitionConstraintDegree::with_cycles(out_sum_deg, vec![SLOT_LEN])); // out_sum_lo
-        d.push(TransitionConstraintDegree::with_cycles(out_sum_deg, vec![SLOT_LEN])); // out_sum_hi
+        d.push(TransitionConstraintDegree::with_cycles(
+            out_sum_deg,
+            vec![SLOT_LEN],
+        )); // out_sum_lo
+        d.push(TransitionConstraintDegree::with_cycles(
+            out_sum_deg,
+            vec![SLOT_LEN],
+        )); // out_sum_hi
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // sum_lo_next bits
-        // 135..138: step 235..250 m[k] verification (src_a == a_val, src_z == z_val, m_k == packed)
+                                                                            // 135..138: step 235..250 m[k] verification (src_a == a_val, src_z == z_val, m_k == packed)
         d.push(TransitionConstraintDegree::with_cycles(3, vec![SLOT_LEN]));
         d.push(TransitionConstraintDegree::with_cycles(3, vec![SLOT_LEN]));
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN]));
         // 138..140: step 254 value conservation check (in_sum_lo == out_sum_lo, in_sum_hi == out_sum_hi)
         let cons_deg = if has_outputs { 3 } else { 2 };
-        d.push(TransitionConstraintDegree::with_cycles(cons_deg, vec![SLOT_LEN]));
-        d.push(TransitionConstraintDegree::with_cycles(cons_deg, vec![SLOT_LEN]));
+        d.push(TransitionConstraintDegree::with_cycles(
+            cons_deg,
+            vec![SLOT_LEN],
+        ));
+        d.push(TransitionConstraintDegree::with_cycles(
+            cons_deg,
+            vec![SLOT_LEN],
+        ));
         // 140..149: FSM helper bit gadgets (9 constraints)
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // is_lvl27 * (lvl - 27)
         d.push(TransitionConstraintDegree::with_cycles(3, vec![SLOT_LEN])); // (1 - is_lvl27) * ((lvl-27)*aux - 1)
@@ -267,7 +280,7 @@ impl SwapMeltAir {
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // no_out = no_out_lo*(1-b5) (254 & 255)
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // exit_mnode = s_mnode1 * is_lvl27
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // exit_to_out = exit_mnode * no_in
-        // 149..162/163: FSM state column transitions
+                                                                            // 149..162/163: FSM state column transitions
         d.push(TransitionConstraintDegree::with_cycles(2, vec![SLOT_LEN])); // 149: s_noteid
         d.push(TransitionConstraintDegree::with_cycles(1, vec![SLOT_LEN])); // 150: s_cm0
         d.push(TransitionConstraintDegree::with_cycles(1, vec![SLOT_LEN])); // 151: s_cm1
@@ -474,13 +487,12 @@ impl Air for SwapMeltAir {
         // QG1: vx + vy + vm == a_val + 2^32 * carry
         result[65] = vx + vy + vm - is_qg * (a_val + two32 * aux);
         // QG2: carry in {0, 1, 2} on even steps, {0, 1} on odd steps
-        result[66] = has_msg * aux * (aux - one) * (aux - two)
-            + (is_qg - has_msg) * aux * (aux - one);
+        result[66] =
+            has_msg * aux * (aux - one) * (aux - two) + (is_qg - has_msg) * aux * (aux - one);
         // QG3: bits_z == vz
         result[67] = vz - is_qg * z_val;
         // QG4: v_next[z] == (vz ^ a_val) >>> rot
-        result[68] = vz_nxt
-            - (rot16 * xor_r16 + rot12 * xor_r12 + rot8 * xor_r8 + rot7 * xor_r7);
+        result[68] = vz_nxt - (rot16 * xor_r16 + rot12 * xor_r12 + rot8 * xor_r8 + rot7 * xor_r7);
 
         // 69..72: Finalization constraints (step 224..231)
         let mut fin_lo = E::ZERO;
@@ -506,9 +518,26 @@ impl Air for SwapMeltAir {
         let s_mleaf = cur[COL_S_MLEAF];
         let s_mnode0 = cur[COL_S_MNODE0];
         let s_mnode1 = cur[COL_S_MNODE1];
-        let s_out0 = if has_outputs { cur[COL_S_OUT0] } else { E::ZERO };
-        let s_out1 = if has_outputs { cur[COL_S_OUT1] } else { E::ZERO };
-        let s_active = s_noteid + s_cm0 + s_cm1 + s_nf0 + s_nf1 + s_mleaf + s_mnode0 + s_mnode1 + s_out0 + s_out1;
+        let s_out0 = if has_outputs {
+            cur[COL_S_OUT0]
+        } else {
+            E::ZERO
+        };
+        let s_out1 = if has_outputs {
+            cur[COL_S_OUT1]
+        } else {
+            E::ZERO
+        };
+        let s_active = s_noteid
+            + s_cm0
+            + s_cm1
+            + s_nf0
+            + s_nf1
+            + s_mleaf
+            + s_mnode0
+            + s_mnode1
+            + s_out0
+            + s_out1;
         let s_idle = one - s_active;
 
         let nxt_noteid = nxt[COL_S_NOTEID];
@@ -519,8 +548,16 @@ impl Air for SwapMeltAir {
         let nxt_mleaf = nxt[COL_S_MLEAF];
         let nxt_mnode0 = nxt[COL_S_MNODE0];
         let nxt_mnode1 = nxt[COL_S_MNODE1];
-        let nxt_out0 = if has_outputs { nxt[COL_S_OUT0] } else { E::ZERO };
-        let nxt_out1 = if has_outputs { nxt[COL_S_OUT1] } else { E::ZERO };
+        let nxt_out0 = if has_outputs {
+            nxt[COL_S_OUT0]
+        } else {
+            E::ZERO
+        };
+        let nxt_out1 = if has_outputs {
+            nxt[COL_S_OUT1]
+        } else {
+            E::ZERO
+        };
         let next_is_b1 = nxt_cm1 + nxt_nf1 + nxt_mnode1 + nxt_out1;
 
         // 72..88: v[0..16] persistence across QG, FIN, 232..254, and init at 255
@@ -626,10 +663,8 @@ impl Air for SwapMeltAir {
         // `melt_amount + fee`, ensuring every sum column and difference has full polynomial degree
         // even for small amounts or 0-output melts.
         let not_s234 = one - is_s234;
-        let (bias_lo, out_init_lo_add, out_init_hi_add) = sum_init_deltas(
-            self.pub_inputs.melt_amount,
-            self.pub_inputs.fee,
-        );
+        let (bias_lo, out_init_lo_add, out_init_hi_add) =
+            sum_init_deltas(self.pub_inputs.melt_amount, self.pub_inputs.fee);
         let bias_lo_e = E::from(BaseElement::new(u64::from(bias_lo)));
         let out_lo_add_e = E::from(BaseElement::new(u64::from(out_init_lo_add)));
         let out_hi_add_e = E::from(BaseElement::new(out_init_hi_add));
@@ -640,7 +675,10 @@ impl Air for SwapMeltAir {
             + is_s234
                 * ((one - s_cm0 - is_slot0) * (nxt[COL_IN_SUM_LO] - cur[COL_IN_SUM_LO])
                     + is_slot0 * (nxt[COL_IN_SUM_LO] - cur[COL_IN_SUM_LO] - bias_lo_e)
-                    + s_cm0 * (cur[COL_IN_SUM_LO] + cur[COL_AMT_LO] - nxt[COL_IN_SUM_LO] - two32 * aux));
+                    + s_cm0
+                        * (cur[COL_IN_SUM_LO] + cur[COL_AMT_LO]
+                            - nxt[COL_IN_SUM_LO]
+                            - two32 * aux));
         result[131] = not_s234 * (nxt[COL_IN_SUM_HI] - cur[COL_IN_SUM_HI])
             + is_s234
                 * ((one - s_cm0 - is_slot0) * (nxt[COL_IN_SUM_HI] - cur[COL_IN_SUM_HI])
@@ -650,7 +688,10 @@ impl Air for SwapMeltAir {
             + is_s234
                 * ((one - s_out0 - is_slot0) * (nxt[COL_OUT_SUM_LO] - cur[COL_OUT_SUM_LO])
                     + is_slot0 * (nxt[COL_OUT_SUM_LO] - cur[COL_OUT_SUM_LO] - out_lo_add_e)
-                    + s_out0 * (cur[COL_OUT_SUM_LO] + cur[COL_AMT_LO] - nxt[COL_OUT_SUM_LO] - two32 * aux));
+                    + s_out0
+                        * (cur[COL_OUT_SUM_LO] + cur[COL_AMT_LO]
+                            - nxt[COL_OUT_SUM_LO]
+                            - two32 * aux));
         result[133] = not_s234 * (nxt[COL_OUT_SUM_HI] - cur[COL_OUT_SUM_HI])
             + is_s234
                 * ((one - s_out0 - is_slot0) * (nxt[COL_OUT_SUM_HI] - cur[COL_OUT_SUM_HI])
@@ -697,7 +738,12 @@ impl Air for SwapMeltAir {
             // 2) s_cm0 (in_tree_id, public in_lock_hashes[i][0] in v[8])
             let (cm0_a, cm0_z, cm0_m, cm0_uses_bits) = match k {
                 0..=12 => (E::ZERO, E::ZERO, E::from(self.cm_in_prefix[k]), false),
-                13 => (E::from(self.cm_in_w13_shifted), cur[COL_AMT_LO], packed_sh3, true),
+                13 => (
+                    E::from(self.cm_in_w13_shifted),
+                    cur[COL_AMT_LO],
+                    packed_sh3,
+                    true,
+                ),
                 14 => (cur[COL_AMT_LO], cur[COL_AMT_HI], packed_sh3, true),
                 15 => (cur[COL_AMT_HI], cur[COL_V + 8], packed_sh3, true),
                 _ => unreachable!(),
@@ -760,7 +806,12 @@ impl Air for SwapMeltAir {
             // 9) s_out0 (out_tree_id, private out_lock_hash in reg_a)
             let (out0_a, out0_z, out0_m, out0_uses_bits) = match k {
                 0..=12 => (E::ZERO, E::ZERO, E::from(self.cm_out_prefix[k]), false),
-                13 => (E::from(self.cm_out_w13_shifted), cur[COL_AMT_LO], packed_sh3, true),
+                13 => (
+                    E::from(self.cm_out_w13_shifted),
+                    cur[COL_AMT_LO],
+                    packed_sh3,
+                    true,
+                ),
                 14 => (cur[COL_AMT_LO], cur[COL_AMT_HI], packed_sh3, true),
                 15 => (cur[COL_AMT_HI], cur[COL_A], packed_sh3, true),
                 _ => unreachable!(),
@@ -878,8 +929,8 @@ impl Air for SwapMeltAir {
         result[152] = not_s255 * (nxt_nf0 - s_nf0) + is_s255 * (nxt_nf0 - s_cm1);
         result[153] = not_s255 * (nxt_nf1 - s_nf1) + is_s255 * (nxt_nf1 - s_nf0);
         result[154] = not_s255 * (nxt_mleaf - s_mleaf) + is_s255 * (nxt_mleaf - s_nf1);
-        result[155] = not_s255 * (nxt_mnode0 - s_mnode0)
-            + is_s255 * (nxt_mnode0 - (s_mleaf + stay_mnode));
+        result[155] =
+            not_s255 * (nxt_mnode0 - s_mnode0) + is_s255 * (nxt_mnode0 - (s_mleaf + stay_mnode));
         result[156] = not_s255 * (nxt_mnode1 - s_mnode1) + is_s255 * (nxt_mnode1 - s_mnode0);
         result[157] = not_s255 * (nxt[COL_MERKLE_LVL] - lvl)
             + is_s255 * (nxt[COL_MERKLE_LVL] - (s_mnode0 + stay_mnode) * lvl - stay_mnode);
@@ -887,8 +938,8 @@ impl Air for SwapMeltAir {
             + is_s255 * (nxt[COL_NOTE_REM] - (cur[COL_NOTE_REM] - go_noteid));
         result[159] = not_s255 * (nxt[COL_OUT_REM] - cur[COL_OUT_REM])
             + is_s255 * (nxt[COL_OUT_REM] - (cur[COL_OUT_REM] - go_out0));
-        result[160] = not_s255 * (nxt[COL_IS_SLOT0] - cur[COL_IS_SLOT0])
-            + is_s255 * nxt[COL_IS_SLOT0];
+        result[160] =
+            not_s255 * (nxt[COL_IS_SLOT0] - cur[COL_IS_SLOT0]) + is_s255 * nxt[COL_IS_SLOT0];
         if has_outputs {
             result[161] = not_s255 * (nxt_out0 - s_out0) + is_s255 * (nxt_out0 - go_out0);
             result[162] = not_s255 * (nxt_out1 - s_out1) + is_s255 * (nxt_out1 - s_out0);
@@ -904,7 +955,11 @@ impl Air for SwapMeltAir {
 
         // 1. Row 0 initial state: BLAKE3 IV + note_id params
         for (i, &iv) in IV.iter().enumerate() {
-            a.push(Assertion::single(COL_V + i, 0, BaseElement::new(u64::from(iv))));
+            a.push(Assertion::single(
+                COL_V + i,
+                0,
+                BaseElement::new(u64::from(iv)),
+            ));
         }
         for (i, &iv) in IV.iter().enumerate().take(4) {
             a.push(Assertion::single(
@@ -929,7 +984,11 @@ impl Air for SwapMeltAir {
         // 2. Row 0: pin all 8 words of bind_digest into reg_b[0..8] + bind_acc = 0
         let bind_words = bytes32_to_words(&p.bind_digest);
         for (w, &bw) in bind_words.iter().enumerate() {
-            a.push(Assertion::single(COL_B + w, 0, BaseElement::new(u64::from(bw))));
+            a.push(Assertion::single(
+                COL_B + w,
+                0,
+                BaseElement::new(u64::from(bw)),
+            ));
         }
         a.push(Assertion::single(COL_BIND_ACC, 0, BaseElement::ZERO));
 

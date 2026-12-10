@@ -14,14 +14,14 @@ use scruple_cash_core::{
     blake3_domain, compute_commitment, compute_federation_id, compute_melt_bind_digest,
     compute_spend_digest, compute_swap_bind_digest, parse_bech32m_for_network,
     validate_and_compute_mint_commitments, validate_federation_quorum,
-    validate_non_negative_amount, CheckStateRequest,
-    CheckStateResponse, CustodyConfig, CustodyMode, FeePolicy, FederationInfo, FederationStatus,
-    GuardianDescriptor, Hash32, L1Policy, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse,
-    MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
-    MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, Network,
-    RestoreRequest, RestoreResponse, SwapRequest, SwapResponse, TreeState, TreesInfo,
-    BEARER_LOCK_HASH, DUST_FLOOR, MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH, MAX_STARK_PROOF_BYTES,
-    MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MAX_TREE_LEAVES, MIN_SWAP_INPUTS, SUITE_PQ_STARK_BLAKE3,
+    validate_non_negative_amount, CheckStateRequest, CheckStateResponse, CustodyConfig,
+    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, Hash32, L1Policy,
+    MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState,
+    MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse, MintLimits, MintQuote,
+    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, Network, RestoreRequest,
+    RestoreResponse, SwapRequest, SwapResponse, TreeState, TreesInfo, BEARER_LOCK_HASH, DUST_FLOOR,
+    MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH, MAX_STARK_PROOF_BYTES, MAX_SWAP_INPUTS,
+    MAX_SWAP_OUTPUTS, MAX_TREE_LEAVES, MIN_SWAP_INPUTS, SUITE_PQ_STARK_BLAKE3,
     TREE_ROTATION_THRESHOLD_LEAVES,
 };
 
@@ -248,8 +248,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         verifier: V,
     ) -> FedResult<Self> {
         let federation_id = config.validate()?;
-        if quorum.threshold != config.threshold
-            || quorum.guardians.len() != config.guardians.len()
+        if quorum.threshold != config.threshold || quorum.guardians.len() != config.guardians.len()
         {
             return Err(FedError::Quorum(
                 "GuardianQuorum does not match FederationConfig".into(),
@@ -590,8 +589,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             state.fast_confirmations_paused,
         ) {
             (Some(fast), false)
-                if fast > 0
-                    && req.amount_grains <= self.config.l1_policy.fast_mint_max_grains =>
+                if fast > 0 && req.amount_grains <= self.config.l1_policy.fast_mint_max_grains =>
             {
                 (fast, true)
             }
@@ -772,7 +770,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         // 3. Decode STARK proof off-lock and verify size cap.
-        let proof_bytes = decode_stark_proof(&req.stark_proof_b64, self.config.limits.max_stark_proof_bytes)?;
+        let proof_bytes = decode_stark_proof(
+            &req.stark_proof_b64,
+            self.config.limits.max_stark_proof_bytes,
+        )?;
 
         // 4. Validate trees & anchor_root snapshot.
         let snapshot_state = self.load_state()?;
@@ -1312,10 +1313,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let chain_info = self.rpc.info()?;
         report.l1_height = chain_info.height;
         let dsproofs = self.rpc.dsproofs()?;
-        let ds_txids: BTreeSet<String> = dsproofs
-            .iter()
-            .map(|d| d.original_txid.clone())
-            .collect();
+        let ds_txids: BTreeSet<String> = dsproofs.iter().map(|d| d.original_txid.clone()).collect();
 
         // 1. Sync Cold & Hot vault UTXOs from L1 (preserving existing batch reservations).
         let existing_utxos = self.storage.list_vault_utxos()?;
@@ -1461,12 +1459,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 q.l1_txid = Some(txid);
                 q.confirmations = confs;
                 // Late deposits arriving after expiry require standard_confirmations.
-                let needed = if q.state == MintQuoteState::Expired || state.fast_confirmations_paused
-                {
-                    std_confs
-                } else {
-                    q.required_confirmations
-                };
+                let needed =
+                    if q.state == MintQuoteState::Expired || state.fast_confirmations_paused {
+                        std_confs
+                    } else {
+                        q.required_confirmations
+                    };
                 let within_bounds = amount >= self.config.limits.min_mint_grains
                     && amount <= self.config.limits.max_mint_grains;
                 if confs >= needed && within_bounds {
@@ -1505,8 +1503,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
 
             // Expire unpaid quotes past `expiry_unix` (still monitored until `monitor_until_unix`!).
-            if matches!(q.state, MintQuoteState::Unpaid | MintQuoteState::SeenMempool)
-                && now > q.expiry_unix
+            if matches!(
+                q.state,
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+            ) && now > q.expiry_unix
             {
                 q.state = MintQuoteState::Expired;
                 report.deposits_expired += 1;
@@ -1536,9 +1536,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 MeltBatchState::Broadcast => {
                     let tx_info = self.rpc.get_tx(&batch.l1_txid)?;
                     match tx_info {
-                        Some(info) if info.status == "confirmed" && info.confirmations >= std_confs => {
+                        Some(info)
+                            if info.status == "confirmed" && info.confirmations >= std_confs =>
+                        {
                             // FINALIZE: PENDING -> SPENT + append held change commitments!
-                            self.finalize_confirmed_batch(&mut state, &mut batch, info.confirmations)?;
+                            self.finalize_confirmed_batch(
+                                &mut state,
+                                &mut batch,
+                                info.confirmations,
+                            )?;
                             report.batches_confirmed += 1;
                         }
                         Some(info) => {
@@ -1547,10 +1553,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                                 >= self.config.l1_policy.melt_timeout_secs;
                             if info.status == "mempool" && timed_out {
                                 self.initiate_anti_zombie_invalidation(
-                                    &mut guard,
-                                    &mut state,
-                                    &mut batch,
-                                    true,
+                                    &mut guard, &mut state, &mut batch, true,
                                 )?;
                                 report.batches_invalidating += 1;
                             } else if info.status == "mempool"
@@ -1558,10 +1561,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                                     >= self.config.rbf_retry_interval_secs
                                 && batch.change_amount_grains >= DUST_FLOOR
                             {
-                                if self
-                                    .try_rbf_bump_batch(&mut guard, &mut batch, now)
-                                    .is_ok()
-                                {
+                                if self.try_rbf_bump_batch(&mut guard, &mut batch, now).is_ok() {
                                     report.batches_rbf_bumped += 1;
                                 }
                             } else {
@@ -1574,10 +1574,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                                 >= self.config.l1_policy.melt_timeout_secs;
                             if timed_out {
                                 self.initiate_anti_zombie_invalidation(
-                                    &mut guard,
-                                    &mut state,
-                                    &mut batch,
-                                    false,
+                                    &mut guard, &mut state, &mut batch, false,
                                 )?;
                                 report.batches_invalidating += 1;
                             } else {
@@ -1617,7 +1614,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     if let Some(inv_txid) = batch.invalidation_txid {
                         match self.rpc.get_tx(&inv_txid)? {
                             Some(info)
-                                if info.status == "confirmed" && info.confirmations >= std_confs =>
+                                if info.status == "confirmed"
+                                    && info.confirmations >= std_confs =>
                             {
                                 // Anti-zombie self-spend is confirmed >= standard_confirmations:
                                 // abandoned melt tx can NEVER confirm -> safe to REFUND!
@@ -1725,7 +1723,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 break;
             }
         }
-        let min_needed = total_payout.saturating_add(self.config.hot_signer_policy.min_tx_fee_grains);
+        let min_needed =
+            total_payout.saturating_add(self.config.hot_signer_policy.min_tx_fee_grains);
         if selected_sum < min_needed {
             // Insufficient Hot Pool liquidity: mark queued melts AWAITING_REFILL.
             let wtx = self.storage.begin_write()?;
@@ -1796,7 +1795,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 // Persist tripped circuit breaker state immediately on policy/conservation failure!
                 let wtx = self.storage.begin_write()?;
                 FedStorage::write_hot_signer_in_wtx(&wtx, hot_signer)?;
-                wtx.commit().map_err(|err| FedError::Storage(err.to_string()))?;
+                wtx.commit()
+                    .map_err(|err| FedError::Storage(err.to_string()))?;
                 return Err(e);
             }
         };
@@ -2187,7 +2187,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             let burned = m.payout_amount_grains.saturating_add(m.fee_reserve_grains);
             state.total_confirmed_melted_grains =
                 state.total_confirmed_melted_grains.saturating_add(burned);
-            state.total_swap_fees_grains = state.total_swap_fees_grains.saturating_add(m.fee_grains);
+            state.total_swap_fees_grains =
+                state.total_swap_fees_grains.saturating_add(m.fee_grains);
             total_fee_reserves = total_fee_reserves.saturating_add(m.fee_reserve_grains);
 
             let att = EpochAttestation {
@@ -2795,12 +2796,11 @@ fn hash_melt_request(req: &MeltRequest) -> Hash32 {
 mod tests {
     use super::*;
     use scruple_cash_core::{
-        compute_htlc_digest, compute_note_id, decrypt_recovery_hint,
-        derive_multisig_keypair, derive_multisig_pubkey, encrypt_recovery_hint,
-        format_address_bech32m, generate_keypair_from_seed, parse_bech32m_for_network,
-        sign_message, verify_merkle_path, HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor,
-        LockWitness, MintOutputSpec, Note, NullifierState,
-        ADDR_VERSION_SQISIGN_L1, TREE_DEPTH,
+        compute_htlc_digest, compute_note_id, decrypt_recovery_hint, derive_multisig_keypair,
+        derive_multisig_pubkey, encrypt_recovery_hint, format_address_bech32m,
+        generate_keypair_from_seed, parse_bech32m_for_network, sign_message, verify_merkle_path,
+        HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MintOutputSpec,
+        Note, NullifierState, ADDR_VERSION_SQISIGN_L1, TREE_DEPTH,
     };
 
     use crate::bft::{GuardianBftKeypair, TestDigestStarkVerifier};
@@ -2846,7 +2846,8 @@ mod tests {
             hot_seeds.push(hot_seed);
         }
 
-        let mut cfg = FederationConfig::default_for_network(network, threshold, descs.clone(), 1_800_000_000);
+        let mut cfg =
+            FederationConfig::default_for_network(network, threshold, descs.clone(), 1_800_000_000);
         customize(&mut cfg);
         let quorum = GuardianQuorum::new(threshold, &descs, bft_signers).unwrap();
         let vault_keys =
@@ -2876,13 +2877,21 @@ mod tests {
             })
             .unwrap();
         let (ver, hash) = parse_bech32m_for_network(&q.address, fx.engine.network()).unwrap();
-        fx.rpc.credit_confirmed_outputs(vec![Output::new(ver, hash, amount)]);
+        fx.rpc
+            .credit_confirmed_outputs(vec![Output::new(ver, hash, amount)]);
         let confs = fx.engine.info().unwrap().l1_policy.standard_confirmations;
         fx.rpc.mine_empty_blocks(confs);
         fx.engine.tick_l1_sync().unwrap();
 
         let tree_id = fx.engine.info().unwrap().trees.active_tree_id;
-        let note = Note::new(fx.engine.federation_id(), tree_id, amount, lock_hash, secret).unwrap();
+        let note = Note::new(
+            fx.engine.federation_id(),
+            tree_id,
+            amount,
+            lock_hash,
+            secret,
+        )
+        .unwrap();
         let hint = if with_hint {
             Some(encrypt_recovery_hint(&secret, amount, &lock_hash).unwrap())
         } else {
@@ -3006,7 +3015,8 @@ mod tests {
         let hint2 = encrypt_recovery_hint(&secret2, 99_999, &BEARER_LOCK_HASH).unwrap();
         let nf1 = note1.nullifier().unwrap();
         let cm2 = note2.commitment().unwrap();
-        let bind_digest = compute_swap_bind_digest("req_swap_cross_1", std::slice::from_ref(&hint2));
+        let bind_digest =
+            compute_swap_bind_digest("req_swap_cross_1", std::slice::from_ref(&hint2));
         let stmt = SwapMeltStatement {
             federation_id: fx.engine.federation_id(),
             in_tree_id: 0,
@@ -3051,7 +3061,10 @@ mod tests {
         // Conflicting retry with same nullifier[0] -> 409 Conflict.
         let mut conflict_req = bad_req;
         conflict_req.out_commitments = vec![[0x77; 32]];
-        assert!(matches!(fx.engine.swap(conflict_req), Err(FedError::Conflict(_))));
+        assert!(matches!(
+            fx.engine.swap(conflict_req),
+            Err(FedError::Conflict(_))
+        ));
 
         // Check nullifier state in tree 0 -> SPENT.
         let cs = fx
@@ -3061,7 +3074,10 @@ mod tests {
                 nullifiers: vec![nf1, [0xAA; 32]],
             })
             .unwrap();
-        assert_eq!(cs.states, vec![NullifierState::Spent, NullifierState::Unspent]);
+        assert_eq!(
+            cs.states,
+            vec![NullifierState::Spent, NullifierState::Unspent]
+        );
 
         // 3. Sunset pruning of retired tree 0!
         assert!(fx.engine.prune_sunset_tree(0).is_err()); // Before sunset -> rejected!
@@ -3071,7 +3087,10 @@ mod tests {
         assert_eq!(snap.tree_id, 0);
         assert_eq!(snap.pruned_spent_nullifiers, 1);
         assert_eq!(snap.pruned_recovery_hints, 1);
-        assert!(matches!(fx.engine.merkle_root(0), Err(FedError::PrunedTree(0))));
+        assert!(matches!(
+            fx.engine.merkle_root(0),
+            Err(FedError::PrunedTree(0))
+        ));
         let cs_pruned = fx
             .engine
             .check_state(CheckStateRequest {
@@ -3162,7 +3181,8 @@ mod tests {
         let nf_in = note_in.nullifier().unwrap();
 
         // Cross-network melt address (Mainnet xsl1p... on Testnet) MUST be rejected!
-        let mainnet_addr = format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x88; 32]);
+        let mainnet_addr =
+            format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &[0x88; 32]);
         assert!(fx
             .engine
             .create_melt_quote(MeltQuoteRequest {
@@ -3267,7 +3287,13 @@ mod tests {
         fx.rpc.mine_mempool_block();
         fx.rpc.mine_empty_blocks(2);
         fx.engine.tick_l1_sync().unwrap();
-        assert_eq!(fx.engine.get_melt_quote(&mq.quote_id).unwrap().confirmations, 3);
+        assert_eq!(
+            fx.engine
+                .get_melt_quote(&mq.quote_id)
+                .unwrap()
+                .confirmations,
+            3
+        );
         assert_eq!(
             fx.engine
                 .check_state(CheckStateRequest {
@@ -3292,7 +3318,12 @@ mod tests {
             .unwrap();
         let rbf_rep = fx.engine.tick_l1_sync().unwrap();
         assert_eq!(rbf_rep.batches_rbf_bumped, 1);
-        let bumped_txid = fx.engine.get_melt_quote(&mq.quote_id).unwrap().l1_txid.unwrap();
+        let bumped_txid = fx
+            .engine
+            .get_melt_quote(&mq.quote_id)
+            .unwrap()
+            .l1_txid
+            .unwrap();
         assert_ne!(bumped_txid, orig_txid);
 
         // 6. Mine bumped tx + 5 more blocks (6 confirmations) -> CONFIRMED + SPENT + change appended!
@@ -3394,7 +3425,8 @@ mod tests {
                 in_lock_hashes: vec![BEARER_LOCK_HASH],
                 fee: 0,
                 bind_digest: bd_a,
-                stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt_a)),
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt_a)),
                 lock_witnesses: vec![],
                 refund_note_id: None,
                 refund_lock_hash: None,
@@ -3407,7 +3439,9 @@ mod tests {
         // Evict melt tx from mempool & exceed melt_timeout_secs!
         assert!(fx.rpc.evict_from_mempool(&txid_a));
         let now = fx.engine.info().unwrap().epoch_timestamp;
-        fx.engine.set_consensus_timestamp_for_test(now + 700).unwrap();
+        fx.engine
+            .set_consensus_timestamp_for_test(now + 700)
+            .unwrap();
 
         // First sync triggers mandatory anti-zombie self-spend (NOT refunded yet!).
         let inv_rep = fx.engine.tick_l1_sync().unwrap();
@@ -3488,7 +3522,8 @@ mod tests {
                 in_lock_hashes: vec![BEARER_LOCK_HASH],
                 fee: 0,
                 bind_digest: bd_b,
-                stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt_b)),
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt_b)),
                 lock_witnesses: vec![],
                 refund_note_id: Some(refund_note_id),
                 refund_lock_hash: Some(BEARER_LOCK_HASH),
@@ -3499,7 +3534,9 @@ mod tests {
         let brep_b = fx.engine.tick_melt_batch().unwrap();
         assert!(fx.rpc.evict_from_mempool(&brep_b.l1_txid.unwrap()));
         let now2 = fx.engine.info().unwrap().epoch_timestamp;
-        fx.engine.set_consensus_timestamp_for_test(now2 + 700).unwrap();
+        fx.engine
+            .set_consensus_timestamp_for_test(now2 + 700)
+            .unwrap();
         fx.engine.tick_l1_sync().unwrap();
         fx.rpc.mine_mempool_block();
         fx.rpc.mine_empty_blocks(1);
@@ -3680,8 +3717,7 @@ mod tests {
         };
         let lock_hash = htlc.lock_hash();
 
-        let (note, _, mint_resp) =
-            fund_and_mint_note(&fx, 50_000, [0xD3; 32], lock_hash, false);
+        let (note, _, mint_resp) = fund_and_mint_note(&fx, 50_000, [0xD3; 32], lock_hash, false);
         let nf = note.nullifier().unwrap();
         let cm_out = Note::new_bearer(fx.engine.federation_id(), 0, 49_999, [0xD4; 32])
             .unwrap()
@@ -3953,7 +3989,9 @@ mod tests {
         let brep1 = fx.engine.tick_melt_batch().unwrap();
         assert!(fx.rpc.evict_from_mempool(&brep1.l1_txid.unwrap()));
         let now = fx.engine.info().unwrap().epoch_timestamp;
-        fx.engine.set_consensus_timestamp_for_test(now + 700).unwrap();
+        fx.engine
+            .set_consensus_timestamp_for_test(now + 700)
+            .unwrap();
         fx.engine.tick_l1_sync().unwrap();
         fx.rpc.mine_mempool_block();
         fx.rpc.mine_empty_blocks(1);
@@ -4068,8 +4106,8 @@ mod tests {
             })
             .unwrap();
         let nf1 = note1.nullifier().unwrap();
-        let chg_note = Note::new_bearer(fx.engine.federation_id(), active_id, 95_000, [0xF4; 32])
-            .unwrap();
+        let chg_note =
+            Note::new_bearer(fx.engine.federation_id(), active_id, 95_000, [0xF4; 32]).unwrap();
         let cm_chg = chg_note.commitment().unwrap();
         let bd = compute_melt_bind_digest(
             "req_rot_defer",
@@ -4137,7 +4175,10 @@ mod tests {
         let path = fx.engine.merkle_path(active_id, 0).unwrap();
         let arr: [Hash32; TREE_DEPTH] = path.siblings.try_into().unwrap();
         assert!(verify_merkle_path(&cm_chg, 0, &arr, &path.anchor_root));
-        assert_eq!(fx.engine.info().unwrap().trees.active_tree_id, active_id + 1);
+        assert_eq!(
+            fx.engine.info().unwrap().trees.active_tree_id,
+            active_id + 1
+        );
     }
 
     #[test]
@@ -4210,7 +4251,9 @@ mod tests {
         // Broadcast original melt tx; leave it in mempool and advance clock past melt_timeout_secs!
         fx.engine.tick_melt_batch().unwrap();
         let now = fx.engine.info().unwrap().epoch_timestamp;
-        fx.engine.set_consensus_timestamp_for_test(now + 700).unwrap();
+        fx.engine
+            .set_consensus_timestamp_for_test(now + 700)
+            .unwrap();
 
         // Sync sees timeout while original tx is in mempool -> transitions batch to Invalidating!
         let rep1 = fx.engine.tick_l1_sync().unwrap();
@@ -4261,12 +4304,8 @@ mod tests {
         // 1. Unsafe quorums (2-of-3, 2-of-4, 3-of-5, 4-of-7, 1-of-5) fail config validation & engine init.
         for (m, n) in [(2u8, 3u8), (2, 4), (3, 5), (4, 7), (1, 5)] {
             let descs = make_guardian_descs(n);
-            let cfg = FederationConfig::default_for_network(
-                Network::Testnet,
-                m,
-                descs,
-                1_800_000_000,
-            );
+            let cfg =
+                FederationConfig::default_for_network(Network::Testnet, m, descs, 1_800_000_000);
             assert!(
                 cfg.validate().is_err(),
                 "expected FederationConfig::validate to reject unsafe {m}-of-{n}"
@@ -4304,9 +4343,14 @@ mod tests {
             );
             cfg.custody_mode = CustodyMode::SingleNodeDev;
             let quorum = GuardianQuorum::new(3, &descs, bft_signers).unwrap();
-            let vault =
-                VaultKeyManager::from_seeds_for_setup(Network::Testnet, 3, &cold_seeds, hot_seeds, 1)
-                    .unwrap();
+            let vault = VaultKeyManager::from_seeds_for_setup(
+                Network::Testnet,
+                3,
+                &cold_seeds,
+                hot_seeds,
+                1,
+            )
+            .unwrap();
             let res = FederationEngine::new(
                 cfg,
                 quorum,

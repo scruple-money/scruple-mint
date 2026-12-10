@@ -219,8 +219,12 @@ fn parse_hash32(hex_str: &str, label: &str) -> Result<Hash32, String> {
 
 fn parse_pk83(hex_str: &str, label: &str) -> Result<[u8; PK_LEN], String> {
     let raw = hex::decode(hex_str.trim()).map_err(|e| format!("invalid {label} hex: {e}"))?;
-    raw.try_into()
-        .map_err(|_| format!("{label} must be exactly {PK_LEN} bytes ({} hex chars)", PK_LEN * 2))
+    raw.try_into().map_err(|_| {
+        format!(
+            "{label} must be exactly {PK_LEN} bytes ({} hex chars)",
+            PK_LEN * 2
+        )
+    })
 }
 
 #[tokio::main]

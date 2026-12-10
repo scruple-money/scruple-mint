@@ -202,7 +202,10 @@ fn valid_cross_tree_swap_with_locked_input() {
         0, // retired in_tree_id = 0
         1, // active out_tree_id = 1
         &[(10, 500_000, p2pk_lock)],
-        &[(11, 300_000, BEARER_LOCK_HASH), (12, 199_999, lock_from(99))],
+        &[
+            (11, 300_000, BEARER_LOCK_HASH),
+            (12, 199_999, lock_from(99)),
+        ],
         0,
         1,
         bind_digest,
@@ -292,7 +295,10 @@ fn valid_max_4in_4out_large_amounts_no_overflow() {
     let out1 = big_a - 10_000;
     let out2 = big_b + 5_000;
     let out3 = big_c - 5_000;
-    let out4 = (total_in - u128::from(out1) - u128::from(out2) - u128::from(out3)
+    let out4 = (total_in
+        - u128::from(out1)
+        - u128::from(out2)
+        - u128::from(out3)
         - u128::from(melt)
         - u128::from(fee)) as u64;
     assert!(out4 < MAX_NOTE_AMOUNT_EXCLUSIVE);
@@ -346,7 +352,10 @@ fn secret_reuse_produces_distinct_cm_bound_nullifiers_and_proves_cleanly() {
     let cm2 = compute_commitment(&fed_id, 0, 20_000, &BEARER_LOCK_HASH, &note_id).unwrap();
     let nf1 = compute_nullifier(&fed_id, 0, &cm1, &reused_secret);
     let nf2 = compute_nullifier(&fed_id, 0, &cm2, &reused_secret);
-    assert_ne!(nf1, nf2, "cm-bound nullifiers must never collide on secret reuse");
+    assert_ne!(
+        nf1, nf2,
+        "cm-bound nullifiers must never collide on secret reuse"
+    );
 
     let mut tree = IncrementalMerkleTree::new(0);
     let idx1 = tree.append(&cm1).unwrap();
@@ -572,14 +581,22 @@ fn air_constraints_reject_malicious_prover_forgeries() {
     }
     forged_zero.set(COL_AUX, cm0_s233, BaseElement::ONE);
     let res = eval_row(&forged_zero, cm0_s233);
-    assert_ne!(res[128], BaseElement::ZERO, "AIR must reject zero-amount note");
+    assert_ne!(
+        res[128],
+        BaseElement::ZERO,
+        "AIR must reject zero-amount note"
+    );
 
     // Malicious prover attack 2: attempt amount >= 2^62 (set bit 30 of amt_hi -> 2^62)
     let mut forged_overflow = valid_trace.clone();
     forged_overflow.set(COL_AMT_HI, cm0_s233, BaseElement::new(1u64 << 30));
     forged_overflow.set(COL_BITS_Z + 30, cm0_s233, BaseElement::ONE);
     let res = eval_row(&forged_overflow, cm0_s233);
-    assert_ne!(res[126], BaseElement::ZERO, "AIR must reject amount >= 2^62");
+    assert_ne!(
+        res[126],
+        BaseElement::ZERO,
+        "AIR must reject amount >= 2^62"
+    );
 
     // Malicious prover attack 3: attempt value inflation at final conservation row (step 254 of last s_out1)
     let last_out1_s254 = 63 * SLOT_LEN + 254;

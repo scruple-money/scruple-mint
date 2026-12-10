@@ -536,7 +536,10 @@ mod tests {
             }],
         };
         let swap_json = serde_json::to_string(&swap).unwrap();
-        assert_eq!(serde_json::from_str::<SwapRequest>(&swap_json).unwrap(), swap);
+        assert_eq!(
+            serde_json::from_str::<SwapRequest>(&swap_json).unwrap(),
+            swap
+        );
 
         for state in [
             MeltState::Unpaid,

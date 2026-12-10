@@ -24,9 +24,9 @@ use scruple_cash_core::{
     derive_multisig_pubkey, format_address_bech32m, generate_keypair_from_seed,
     parse_bech32m_for_network, sign_message, CheckStateRequest, CompactNote, Encoder,
     FederationStatus, GuardianDescriptor, Hash32, HtlcLock, HtlcWitness, LockAuthorization,
-    LockDescriptor, LockWitness, MeltQuoteRequest, MeltRequest, MeltSpeed,
-    MintOutputSpec, MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker,
-    Network, NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
+    LockDescriptor, LockWitness, MeltQuoteRequest, MeltRequest, MeltSpeed, MintOutputSpec,
+    MintQuoteRequest, MintQuoteState, MintRequest, MonotonicCounterTracker, Network,
+    NullifierState, P2pkLock, P2pkWitness, RestoreRequest, SwapRequest, TokenV1,
     ADDR_VERSION_SQISIGN_L1, BEARER_LOCK_HASH, MAX_CHECKSTATE_BATCH, MAX_NOTE_AMOUNT_EXCLUSIVE,
     MAX_RESTORE_BATCH, MAX_TREE_LEAVES, SUITE_PQ_STARK_BLAKE3, TOKEN_PREFIX, TOKEN_VERSION_V1,
 };
@@ -554,7 +554,10 @@ fn concurrent_double_spend_swap_melt_opposite_order_and_idempotent_retry_races()
             e.swap(r).unwrap()
         }));
     }
-    let idem_resps: Vec<_> = idem_handles.into_iter().map(|h| h.join().unwrap()).collect();
+    let idem_resps: Vec<_> = idem_handles
+        .into_iter()
+        .map(|h| h.join().unwrap())
+        .collect();
     for r in &idem_resps[1..] {
         assert_eq!(r.leaf_indices, idem_resps[0].leaf_indices);
         assert_eq!(r.new_root, idem_resps[0].new_root);
@@ -820,7 +823,10 @@ fn expired_melt_quote_failed_swap_and_paid_quote_after_expiry_never_strand_funds
     fix.engine
         .enter_migrating_mode(target_fed, now_ts + 90 * 86_400)
         .unwrap();
-    assert_eq!(fix.engine.info().unwrap().status, FederationStatus::Migrating);
+    assert_eq!(
+        fix.engine.info().unwrap().status,
+        FederationStatus::Migrating
+    );
     assert!(matches!(
         fix.engine.create_mint_quote(MintQuoteRequest {
             amount_grains: 10_000,
@@ -879,17 +885,9 @@ fn p2pk_and_htlc_exact_locktime_boundary_and_adversarial_witnesses() {
         )
         .unwrap();
         let bind_digest = compute_swap_bind_digest(req_id, &[]);
-        let spend_digest = compute_spend_digest(
-            &fix.fed_id,
-            0,
-            0,
-            &[note.nf],
-            &[out_cm],
-            0,
-            1,
-            &bind_digest,
-        )
-        .unwrap();
+        let spend_digest =
+            compute_spend_digest(&fix.fed_id, 0, 0, &[note.nf], &[out_cm], 0, 1, &bind_digest)
+                .unwrap();
         let auth = LockAuthorization {
             input_index: 0,
             descriptor: desc,
@@ -1002,9 +1000,11 @@ fn p2pk_and_htlc_exact_locktime_boundary_and_adversarial_witnesses() {
             &htlc_note,
             6,
             LockDescriptor::Htlc(htlc),
-            &|sd| LockWitness::Htlc(HtlcWitness::Refund {
-                sig: sign_message(&rf_sk, sd).unwrap(),
-            }),
+            &|sd| {
+                LockWitness::Htlc(HtlcWitness::Refund {
+                    sig: sign_message(&rf_sk, sd).unwrap(),
+                })
+            },
         ))
         .expect("HTLC refund must succeed at exact locktime boundary");
 
@@ -1057,9 +1057,11 @@ fn p2pk_and_htlc_exact_locktime_boundary_and_adversarial_witnesses() {
             &p2pk_note1,
             9,
             LockDescriptor::P2pk(p2pk.clone()),
-            &|sd| LockWitness::P2pk(P2pkWitness::Receiver {
-                sig: sign_message(&rx_sk, sd).unwrap(),
-            }),
+            &|sd| {
+                LockWitness::P2pk(P2pkWitness::Receiver {
+                    sig: sign_message(&rx_sk, sd).unwrap(),
+                })
+            },
         ))
         .expect("P2PK receiver still allowed at locktime");
     fix.engine
@@ -1068,9 +1070,11 @@ fn p2pk_and_htlc_exact_locktime_boundary_and_adversarial_witnesses() {
             &p2pk_note2,
             10,
             LockDescriptor::P2pk(p2pk),
-            &|sd| LockWitness::P2pk(P2pkWitness::Refund {
-                sig: sign_message(&rf_sk, sd).unwrap(),
-            }),
+            &|sd| {
+                LockWitness::P2pk(P2pkWitness::Refund {
+                    sig: sign_message(&rf_sk, sd).unwrap(),
+                })
+            },
         ))
         .expect("P2PK refund allowed at exact locktime");
 }
@@ -1215,7 +1219,7 @@ fn model_bounds_duplicates_and_scasha_adversarial_fuzzing() {
         (MAX_TREE_LEAVES as u64, 100u64, 0u8, None),
         (0u64, 0u64, 0u8, None),
         (0u64, MAX_NOTE_AMOUNT_EXCLUSIVE, 0u8, None),
-        (0u64, 100u64, 0x80u8, None), // reserved flag bit
+        (0u64, 100u64, 0x80u8, None),       // reserved flag bit
         (0u64, 100u64, 0x01u8, Some(0u64)), // has_lock_descriptor=1 but lock_len=0
     ] {
         let mut enc = Encoder::new();
@@ -1327,15 +1331,16 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
         .unwrap();
 
     // Helper: mint an exact note into Alice's wallet on current active tree.
-    let mint_to_alice = |rpc: &MockScrupleL1Rpc,
-                         engine: &Arc<FederationEngine<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
-                         amount: u64,
-                         quote_addr: &str| {
-        let (_v, h) = parse_bech32m_for_network(quote_addr, Network::Devnet).unwrap();
-        rpc.credit_confirmed_outputs(vec![Output::new_v2(h, amount)]);
-        rpc.mine_empty_blocks(3);
-        engine.tick_l1_sync().unwrap();
-    };
+    let mint_to_alice =
+        |rpc: &MockScrupleL1Rpc,
+         engine: &Arc<FederationEngine<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
+         amount: u64,
+         quote_addr: &str| {
+            let (_v, h) = parse_bech32m_for_network(quote_addr, Network::Devnet).unwrap();
+            rpc.credit_confirmed_outputs(vec![Output::new_v2(h, amount)]);
+            rpc.mine_empty_blocks(3);
+            engine.tick_l1_sync().unwrap();
+        };
 
     // Tree 0: mint note A (40,000, counter 0) and note B (30,000, counter 1).
     let qa = alice.mint_quote(&fed_id, 40_000).await.unwrap();
@@ -1393,7 +1398,10 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
 
     // Auto-migrate retired tree 0 notes into active tree 1 via real cross-tree STARK `/v1/swap`!
     let migrated = restored.migrate_retired_notes(&fed_id).await.unwrap();
-    assert_eq!(migrated, 2, "both unspent tree-0 notes should migrate to tree 1");
+    assert_eq!(
+        migrated, 2,
+        "both unspent tree-0 notes should migrate to tree 1"
+    );
     assert_eq!(
         restored.balance_for_federation(&fed_id),
         84_998, // 84,999 - 1 grain swap fee for migrating the 2 tree-0 notes in 1 batch

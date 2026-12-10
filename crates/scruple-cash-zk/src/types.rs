@@ -129,7 +129,8 @@ impl SwapMeltWitness {
             in_sum += u128::from(inp.amount);
         }
 
-        let mut out_sum: u128 = u128::from(public_inputs.melt_amount) + u128::from(public_inputs.fee);
+        let mut out_sum: u128 =
+            u128::from(public_inputs.melt_amount) + u128::from(public_inputs.fee);
         for out in &self.outputs {
             if out.out_amount == 0 || out.out_amount >= MAX_NOTE_AMOUNT_EXCLUSIVE {
                 return Err(ZkError::InvalidNoteAmount(out.out_amount));

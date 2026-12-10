@@ -396,13 +396,32 @@ mod tests {
         }
 
         // Explicit unsafe quorums must be rejected.
-        for (m, n) in [(2, 3), (2, 4), (3, 5), (4, 7), (1, 5), (6, 10), (8, 13), (10, 15)] {
+        for (m, n) in [
+            (2, 3),
+            (2, 4),
+            (3, 5),
+            (4, 7),
+            (1, 5),
+            (6, 10),
+            (8, 13),
+            (10, 15),
+        ] {
             assert!(validate_bft_quorum_numbers(m, n).is_err());
             assert!(validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, m, n).is_err());
         }
 
         // Explicit safe federated quorums must pass.
-        for (m, n) in [(2, 2), (3, 3), (3, 4), (4, 5), (5, 6), (5, 7), (7, 10), (9, 13), (11, 15)] {
+        for (m, n) in [
+            (2, 2),
+            (3, 3),
+            (3, 4),
+            (4, 5),
+            (5, 6),
+            (5, 7),
+            (7, 10),
+            (9, 13),
+            (11, 15),
+        ] {
             assert!(validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, m, n).is_ok());
         }
 

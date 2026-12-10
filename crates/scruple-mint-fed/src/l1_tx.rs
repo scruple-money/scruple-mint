@@ -1169,7 +1169,9 @@ pub fn build_multisig_rbf_bump(
             o.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1 && o.addr_hash == change_hash
         })
         .ok_or_else(|| {
-            FedError::InvalidRequest("old transaction has no matching Hot Pool change output".into())
+            FedError::InvalidRequest(
+                "old transaction has no matching Hot Pool change output".into(),
+            )
         })?;
 
     let current_change = new_outputs[change_pos].amount;

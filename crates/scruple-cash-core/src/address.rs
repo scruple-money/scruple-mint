@@ -210,12 +210,9 @@ pub fn parse_bech32m_address(s: &str) -> CoreResult<(Network, u8, Hash32)> {
 
     let mut values = Vec::with_capacity(data_part.len());
     for b in data_part.bytes() {
-        let pos = BECH32_CHARSET
-            .iter()
-            .position(|&c| c == b)
-            .ok_or_else(|| {
-                CoreError::InvalidAddress(format!("invalid Bech32m character {:?}", b as char))
-            })?;
+        let pos = BECH32_CHARSET.iter().position(|&c| c == b).ok_or_else(|| {
+            CoreError::InvalidAddress(format!("invalid Bech32m character {:?}", b as char))
+        })?;
         values.push(pos as u8);
     }
     if !bech32m_verify_checksum(hrp, &values) {
@@ -282,9 +279,9 @@ fn parse_legacy_hex_address(s: &str) -> CoreResult<(u8, Hash32)> {
     }
     let raw = hex::decode(hex_part)
         .map_err(|e| CoreError::InvalidAddress(format!("invalid hex in address: {e}")))?;
-    let hash: Hash32 = raw.try_into().map_err(|_| {
-        CoreError::InvalidAddress("address hash must be exactly 32 bytes".into())
-    })?;
+    let hash: Hash32 = raw
+        .try_into()
+        .map_err(|_| CoreError::InvalidAddress("address hash must be exactly 32 bytes".into()))?;
     Ok((version, hash))
 }
 
@@ -391,11 +388,7 @@ mod tests {
         for net in [Network::Mainnet, Network::Testnet, Network::Devnet] {
             for ver in [ADDR_VERSION_SQISIGN_L1, ADDR_VERSION_MULTISIG_SQISIGN_L1] {
                 let encoded = format_address_bech32m(net, ver, &hash);
-                let expected_prefix = format!(
-                    "{}1{}",
-                    net.hrp(),
-                    if ver == 1 { 'p' } else { 'z' }
-                );
+                let expected_prefix = format!("{}1{}", net.hrp(), if ver == 1 { 'p' } else { 'z' });
                 assert!(
                     encoded.starts_with(&expected_prefix),
                     "expected {encoded} to start with {expected_prefix}"

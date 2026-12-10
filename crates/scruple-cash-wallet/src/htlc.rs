@@ -97,8 +97,7 @@ pub async fn cross_fed_htlc_swap(
             .ok_or_else(|| WalletError::Htlc("Alice HTLC token missing lock_desc".into()))?,
     )?;
     match &lock_desc_a {
-        LockDescriptor::Htlc(h)
-            if h.htlc_digest == htlc_digest && h.receiver_pk == router_pk => {}
+        LockDescriptor::Htlc(h) if h.htlc_digest == htlc_digest && h.receiver_pk == router_pk => {}
         _ => {
             return Err(WalletError::Htlc(
                 "Alice HTLC lock_desc does not match expected htlc_digest/router_pk".into(),

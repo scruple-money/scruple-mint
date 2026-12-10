@@ -68,7 +68,11 @@ impl ApiError {
     }
 
     pub fn payment_required(detail: impl Into<String>) -> Self {
-        Self::new(StatusCode::PAYMENT_REQUIRED, codes::PAYMENT_REQUIRED, detail)
+        Self::new(
+            StatusCode::PAYMENT_REQUIRED,
+            codes::PAYMENT_REQUIRED,
+            detail,
+        )
     }
 
     pub fn not_found(detail: impl Into<String>) -> Self {
@@ -109,9 +113,7 @@ impl From<FedError> for ApiError {
             FedError::LockVerificationFailed(_) => {
                 Self::bad_request(codes::LOCK_VERIFICATION_FAILED, detail)
             }
-            FedError::InvalidAnchorRoot(_) => {
-                Self::bad_request(codes::INVALID_ANCHOR_ROOT, detail)
-            }
+            FedError::InvalidAnchorRoot(_) => Self::bad_request(codes::INVALID_ANCHOR_ROOT, detail),
             FedError::QuoteExpired => Self::bad_request(codes::QUOTE_EXPIRED, detail),
             FedError::QuoteNotPaid(_) => Self::payment_required(detail),
             FedError::NotFound(_) => Self::not_found(detail),
@@ -141,9 +143,7 @@ impl From<FedError> for ApiError {
                 codes::SERVICE_UNAVAILABLE,
                 detail,
             ),
-            FedError::Storage(_) | FedError::Rpc(_) | FedError::Quorum(_) => {
-                Self::internal(detail)
-            }
+            FedError::Storage(_) | FedError::Rpc(_) | FedError::Quorum(_) => Self::internal(detail),
         }
     }
 }

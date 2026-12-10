@@ -10,9 +10,7 @@ use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
-use scruple_cash_core::{
-    blake3_domain, Hash32, Network, DUST_FLOOR, MAX_STANDARD_TX_OUTPUTS,
-};
+use scruple_cash_core::{blake3_domain, Hash32, Network, DUST_FLOOR, MAX_STANDARD_TX_OUTPUTS};
 
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{rbf_shrink_sighash, OutPoint, Output, Transaction, TxBump, Utxo};
@@ -721,7 +719,12 @@ impl MockScrupleL1Rpc {
     }
 
     /// Inject a double-spend fraud proof for `original_txid`.
-    pub fn inject_dsproof(&self, outpoint: &str, original_txid: &Hash32, conflicting_txid: &Hash32) {
+    pub fn inject_dsproof(
+        &self,
+        outpoint: &str,
+        original_txid: &Hash32,
+        conflicting_txid: &Hash32,
+    ) {
         let mut st = self.state.lock().unwrap();
         st.dsproofs.push(DsProofEntry {
             outpoint: outpoint.to_string(),
@@ -825,7 +828,11 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
                 if !wallet_outputs.is_empty() || !wallet_inputs.is_empty() {
                     entries.push(AddressHistoryEntry {
                         txid: hex::encode(txid),
-                        direction: if net >= 0 { "receive".into() } else { "send".into() },
+                        direction: if net >= 0 {
+                            "receive".into()
+                        } else {
+                            "send".into()
+                        },
                         amount: net,
                         fee: e.fee,
                         block_height: None,
@@ -874,7 +881,11 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
                 if !wallet_outputs.is_empty() || !wallet_inputs.is_empty() {
                     entries.push(AddressHistoryEntry {
                         txid: hex::encode(ctx.tx.txid()),
-                        direction: if net >= 0 { "receive".into() } else { "send".into() },
+                        direction: if net >= 0 {
+                            "receive".into()
+                        } else {
+                            "send".into()
+                        },
                         amount: net,
                         fee: ctx.fee,
                         block_height: Some(blk.height),

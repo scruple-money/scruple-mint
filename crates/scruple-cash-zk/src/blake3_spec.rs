@@ -255,7 +255,8 @@ mod tests {
         assert_eq!(got_note_id, expected_note_id);
 
         // 2. cm
-        let expected_cm = compute_commitment(&fed_id, tree_id, amount, &lock_hash, &expected_note_id).unwrap();
+        let expected_cm =
+            compute_commitment(&fed_id, tree_id, amount, &lock_hash, &expected_note_id).unwrap();
         let (cm_p, cm_w13) = cm_b0_public_prefix(&fed_id, tree_id);
         let amt_lo = amount as u32;
         let amt_hi = (amount >> 32) as u32;

@@ -125,7 +125,8 @@ pub fn init_federation_dir(
 
     let mut descriptors = Vec::with_capacity(params.guardians_total as usize);
     let mut bft_keys = Vec::with_capacity(params.guardians_total as usize);
-    let mut cold_seeds: Vec<Zeroizing<[u8; 64]>> = Vec::with_capacity(params.guardians_total as usize);
+    let mut cold_seeds: Vec<Zeroizing<[u8; 64]>> =
+        Vec::with_capacity(params.guardians_total as usize);
     let mut hot_seeds: Vec<[u8; 64]> = Vec::with_capacity(params.guardians_total as usize);
 
     for gid in 0..params.guardians_total {
@@ -325,8 +326,8 @@ pub fn load_federation_engine<R: ScrupleL1Rpc>(
 
     let mut hot_seeds = Vec::with_capacity(keys_file.hot_master_seeds_hex.len());
     for h in &keys_file.hot_master_seeds_hex {
-        let raw = hex::decode(h)
-            .map_err(|e| FedError::Storage(format!("invalid hot seed hex: {e}")))?;
+        let raw =
+            hex::decode(h).map_err(|e| FedError::Storage(format!("invalid hot seed hex: {e}")))?;
         let seed: [u8; 64] = raw
             .try_into()
             .map_err(|_| FedError::Storage("hot master seed must be 64 bytes".into()))?;

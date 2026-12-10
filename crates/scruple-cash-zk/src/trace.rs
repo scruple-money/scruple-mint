@@ -220,7 +220,12 @@ pub fn build_swap_melt_trace(
         if nf != public_inputs.nullifiers[i] {
             return Err(ZkError::NullifierMismatch(i));
         }
-        if !verify_merkle_path(&cm, inp.leaf_index, &inp.merkle_path, &public_inputs.anchor_root) {
+        if !verify_merkle_path(
+            &cm,
+            inp.leaf_index,
+            &inp.merkle_path,
+            &public_inputs.anchor_root,
+        ) {
             return Err(ZkError::MerklePathMismatch(i));
         }
 
@@ -577,7 +582,11 @@ pub fn build_swap_melt_trace(
             if let Some(col) = s_col {
                 trace.set(col, row, BaseElement::ONE);
             }
-            trace.set(COL_MERKLE_LVL, row, BaseElement::new(u64::from(sc.merkle_lvl)));
+            trace.set(
+                COL_MERKLE_LVL,
+                row,
+                BaseElement::new(u64::from(sc.merkle_lvl)),
+            );
             trace.set(COL_NOTE_REM, row, BaseElement::new(u64::from(sc.note_rem)));
             trace.set(COL_OUT_REM, row, BaseElement::new(u64::from(sc.out_rem)));
             trace.set(
@@ -658,14 +667,8 @@ pub fn build_swap_melt_trace(
                 }
             } else if (235..=250).contains(&step) {
                 let k = step - 235;
-                let (src_a, src_z) = pack_sources_for_slot(
-                    sc,
-                    k,
-                    &v,
-                    cm_in_w13,
-                    cm_out_w13,
-                    nf_w13,
-                );
+                let (src_a, src_z) =
+                    pack_sources_for_slot(sc, k, &v, cm_in_w13, cm_out_w13, nf_w13);
                 if let Some((a, z)) = src_a.zip(src_z) {
                     set_bits(&mut trace, COL_BITS_A, row, a);
                     set_bits(&mut trace, COL_BITS_Z, row, z);
@@ -693,7 +696,11 @@ pub fn build_swap_melt_trace(
                     let b1 = sc.note_rem & 1;
                     let b2 = (sc.note_rem >> 1) & 1;
                     let no_in = (1 - b1) * (1 - b2);
-                    let s_mnode1 = if sc.kind == SlotKind::Mnode1 { 1u32 } else { 0u32 };
+                    let s_mnode1 = if sc.kind == SlotKind::Mnode1 {
+                        1u32
+                    } else {
+                        0u32
+                    };
                     let exit_mnode = s_mnode1 * is_lvl27;
                     let exit_to_out = exit_mnode * no_in;
 
@@ -702,7 +709,11 @@ pub fn build_swap_melt_trace(
                     trace.set(COL_BITS_A + 2, row, BaseElement::new(u64::from(b2)));
                     trace.set(COL_BITS_Z, row, BaseElement::new(u64::from(no_in)));
                     trace.set(COL_BITS_Z + 3, row, BaseElement::new(u64::from(exit_mnode)));
-                    trace.set(COL_BITS_Z + 4, row, BaseElement::new(u64::from(exit_to_out)));
+                    trace.set(
+                        COL_BITS_Z + 4,
+                        row,
+                        BaseElement::new(u64::from(exit_to_out)),
+                    );
                     trace.set(COL_AUX, row, aux_val);
                 }
             }

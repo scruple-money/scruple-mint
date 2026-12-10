@@ -3,9 +3,7 @@ use std::collections::BTreeSet;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, CoreResult};
-use crate::params::{
-    checked_amount_sum, validate_bft_quorum_numbers, validate_note_amount,
-};
+use crate::params::{checked_amount_sum, validate_bft_quorum_numbers, validate_note_amount};
 use crate::protocol::{GuardianDescriptor, MintOutputSpec, RecoveryHintEnvelope};
 
 /// 256-bit hash / digest size in bytes.
@@ -82,12 +80,7 @@ pub fn compute_commitment(
 /// Compute a spend nullifier binding the exact commitment `cm` to prevent secret-reuse collisions:
 ///
 /// `nf = BLAKE3("scruple-ecash-nf-v1" || fed_id_32 || u32_le(tree_id) || cm_32 || secret_32)`
-pub fn compute_nullifier(
-    fed_id: &Hash32,
-    tree_id: u32,
-    cm: &Hash32,
-    secret: &Hash32,
-) -> Hash32 {
+pub fn compute_nullifier(fed_id: &Hash32, tree_id: u32, cm: &Hash32, secret: &Hash32) -> Hash32 {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_NULLIFIER);
     hasher.update(fed_id);
@@ -138,9 +131,7 @@ pub fn compute_federation_id(
         )));
     }
     if suite_id == 0 {
-        return Err(CoreError::InvalidFederation(
-            "suite_id cannot be 0".into(),
-        ));
+        return Err(CoreError::InvalidFederation("suite_id cannot be 0".into()));
     }
 
     let mut sorted: Vec<&GuardianDescriptor> = guardians.iter().collect();
@@ -376,7 +367,12 @@ impl Note {
         })
     }
 
-    pub fn new_bearer(fed_id: Hash32, tree_id: u32, amount: u64, secret: Hash32) -> CoreResult<Self> {
+    pub fn new_bearer(
+        fed_id: Hash32,
+        tree_id: u32,
+        amount: u64,
+        secret: Hash32,
+    ) -> CoreResult<Self> {
         Self::new(fed_id, tree_id, amount, BEARER_LOCK_HASH, secret)
     }
 
@@ -396,7 +392,12 @@ impl Note {
 
     pub fn nullifier(&self) -> CoreResult<Hash32> {
         let cm = self.commitment()?;
-        Ok(compute_nullifier(&self.fed_id, self.tree_id, &cm, &self.secret))
+        Ok(compute_nullifier(
+            &self.fed_id,
+            self.tree_id,
+            &cm,
+            &self.secret,
+        ))
     }
 
     pub fn merkle_leaf(&self) -> CoreResult<Hash32> {
@@ -456,12 +457,16 @@ mod tests {
             hot_master_pk: [0x22; PK_LEN],
         };
 
-        let id1 = compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2.clone()]).unwrap();
-        let id2 = compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g2, g1_rotated_url]).unwrap();
+        let id1 =
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g2.clone()]).unwrap();
+        let id2 =
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g2, g1_rotated_url]).unwrap();
         assert_eq!(id1, id2);
 
         // Duplicate mldsa65_pk rejected.
-        assert!(compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g1.clone()]).is_err());
+        assert!(
+            compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g1.clone()]).is_err()
+        );
 
         // Unsafe BFT quorums (e.g. 2-of-3, 3-of-5) rejected by compute_federation_id.
         let mk_g = |id: u8| GuardianDescriptor {
@@ -560,7 +565,8 @@ mod tests {
             recovery_hint: None,
         };
 
-        let cms = validate_and_compute_mint_commitments(&fed, 0, 5_000, &[o1.clone(), o2.clone()]).unwrap();
+        let cms = validate_and_compute_mint_commitments(&fed, 0, 5_000, &[o1.clone(), o2.clone()])
+            .unwrap();
         assert_eq!(cms.len(), 2);
         assert_ne!(cms[0], cms[1]);
 

@@ -208,7 +208,11 @@ impl IncrementalMerkleTree {
 
     /// Export a contiguous range of leaf hashes `[start_index, start_index + count)` plus the
     /// upper sibling path above the aligned bucket (for privacy-preserving subtree sync).
-    pub fn export_leaf_bucket(&self, bucket_index: u32, bucket_height: u8) -> CoreResult<(Vec<Hash32>, Vec<Hash32>)> {
+    pub fn export_leaf_bucket(
+        &self,
+        bucket_index: u32,
+        bucket_height: u8,
+    ) -> CoreResult<(Vec<Hash32>, Vec<Hash32>)> {
         if (bucket_height as usize) > TREE_DEPTH {
             return Err(CoreError::OutOfBounds(format!(
                 "bucket_height {bucket_height} > TREE_DEPTH {TREE_DEPTH}"

@@ -280,7 +280,8 @@ mod tests {
         // Hint tag does NOT leak key prefix and is unlinkable to nullifier.
         let key = derive_hint_key(&s0);
         assert_ne!(&env.tag[..], &key[..16]);
-        let cm = compute_commitment(&fed_id, 0, 123_456, &lock_hash, &compute_note_id(&s0)).unwrap();
+        let cm =
+            compute_commitment(&fed_id, 0, 123_456, &lock_hash, &compute_note_id(&s0)).unwrap();
         let nf = compute_nullifier(&fed_id, 0, &cm, &s0);
         assert_ne!(&env.tag[..], &nf[..16]);
 

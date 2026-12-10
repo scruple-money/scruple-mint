@@ -75,11 +75,7 @@ impl GuardianBftKeypair {
     }
 
     /// Reconstruct from raw serialized FIPS-204 public & secret key bytes.
-    pub fn from_bytes(
-        guardian_id: u8,
-        pk_bytes: &[u8],
-        sk_bytes: &[u8],
-    ) -> FedResult<Self> {
+    pub fn from_bytes(guardian_id: u8, pk_bytes: &[u8], sk_bytes: &[u8]) -> FedResult<Self> {
         let pk_arr: [u8; MLDSA65_PK_LEN] = pk_bytes
             .try_into()
             .map_err(|_| FedError::Quorum("invalid ML-DSA-65 public key length".into()))?;
@@ -188,8 +184,7 @@ impl GuardianQuorum {
     ) -> FedResult<Self> {
         let n = u8::try_from(descriptors.len())
             .map_err(|_| FedError::Quorum("guardian count exceeds u8::MAX".into()))?;
-        validate_bft_quorum_numbers(threshold, n)
-            .map_err(|e| FedError::Quorum(e.to_string()))?;
+        validate_bft_quorum_numbers(threshold, n).map_err(|e| FedError::Quorum(e.to_string()))?;
         let mut guardians = BTreeMap::new();
         for g in descriptors {
             if g.mldsa65_pk.len() != MLDSA65_PK_LEN {
@@ -244,14 +239,21 @@ impl GuardianQuorum {
     }
 
     /// Produce `>= M` ML-DSA-65 signatures attesting to an `EpochAttestation`.
-    pub fn attest_epoch(&self, attestation: &EpochAttestation) -> FedResult<Vec<GuardianSignature>> {
+    pub fn attest_epoch(
+        &self,
+        attestation: &EpochAttestation,
+    ) -> FedResult<Vec<GuardianSignature>> {
         let digest = attestation.digest();
         self.sign_quorum_digest(&digest)
     }
 
     /// Verify that `sigs` contains at least `threshold` valid ML-DSA-65 signatures from
     /// distinct registered guardians over `digest`.
-    pub fn verify_quorum_digest(&self, digest: &Hash32, sigs: &[GuardianSignature]) -> FedResult<()> {
+    pub fn verify_quorum_digest(
+        &self,
+        digest: &Hash32,
+        sigs: &[GuardianSignature],
+    ) -> FedResult<()> {
         let mut valid_signers = BTreeSet::new();
         for s in sigs {
             if !valid_signers.contains(&s.guardian_id) {
@@ -479,7 +481,10 @@ mod tests {
         let mut clk = ConsensusClock::new(1_800_000_000, 300);
         // 1 Byzantine guardian reports far-future timestamp; median of 4 is 1_800_000_100.
         let ts = clk
-            .advance(&[1_800_000_050, 1_800_000_080, 1_800_000_100, 9_999_999_999], 3)
+            .advance(
+                &[1_800_000_050, 1_800_000_080, 1_800_000_100, 9_999_999_999],
+                3,
+            )
             .unwrap();
         assert_eq!(ts, 1_800_000_100);
 

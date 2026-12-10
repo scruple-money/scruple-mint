@@ -40,7 +40,9 @@ pub enum FedError {
     #[error("nullifier already locked in pending melt")]
     NullifierPending,
 
-    #[error("insufficient hot pool liquidity: required {required} grains, available {available} grains")]
+    #[error(
+        "insufficient hot pool liquidity: required {required} grains, available {available} grains"
+    )]
     InsufficientHotLiquidity { required: u64, available: u64 },
 
     #[error("isolated hot signer circuit breaker tripped: {0}")]

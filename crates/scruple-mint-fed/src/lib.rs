@@ -11,8 +11,8 @@ pub mod storage;
 pub mod vault;
 
 pub use bft::{
-    verify_mldsa65_signature, BftVotePayload, ConsensusClock, EpochAttestation,
-    GuardianBftKeypair, GuardianQuorum, ScrupleCashZkVerifier, StarkVerifier, SwapMeltStatement,
+    verify_mldsa65_signature, BftVotePayload, ConsensusClock, EpochAttestation, GuardianBftKeypair,
+    GuardianQuorum, ScrupleCashZkVerifier, StarkVerifier, SwapMeltStatement,
     TestDigestStarkVerifier, DEFAULT_MAX_CLOCK_STEP_SECS, DOMAIN_BFT_VOTE, DOMAIN_EPOCH_ATTEST,
     MLDSA65_BFT_CONTEXT, MLDSA65_PK_LEN, MLDSA65_SIG_LEN, MLDSA65_SK_LEN,
 };
@@ -38,8 +38,8 @@ pub use storage::{
     StoredFederationState, StoredMeltBatch, StoredMeltIdempotency, StoredMeltRecord,
     StoredRecoveryHint, StoredSwapIdempotency, StoredTreeMeta, EPOCHS_TABLE, FED_DEPOSITS_TABLE,
     FED_META_TABLE, MELTS_TABLE, MELT_IDEMPOTENCY_TABLE, MERKLE_TREES_TABLE,
-    MERKLE_TREE_META_TABLE, PENDING_NULLIFIERS_TABLE, RECOVERY_HINTS_TABLE,
-    SPENT_NULLIFIERS_TABLE, SWAP_IDEMPOTENCY_TABLE, VAULT_UTXOS_TABLE,
+    MERKLE_TREE_META_TABLE, PENDING_NULLIFIERS_TABLE, RECOVERY_HINTS_TABLE, SPENT_NULLIFIERS_TABLE,
+    SWAP_IDEMPOTENCY_TABLE, VAULT_UTXOS_TABLE,
 };
 pub use vault::{
     estimate_multisig_tx_fee, export_cold_to_hot_refill, ApprovedMeltPayout, ColdRefillExport,

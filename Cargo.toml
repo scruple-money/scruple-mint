@@ -15,6 +15,9 @@ authors = ["Scruple Developers"]
 license = "MIT"
 repository = "https://github.com/scruple-money/scruple-mint"
 homepage = "https://scruple.money"
+documentation = "https://github.com/scruple-money/sips/blob/master/sip-0002.md"
+keywords = ["scruple", "ecash", "post-quantum", "stark", "sqisign"]
+categories = ["cryptography::cryptocurrencies", "command-line-utilities"]
 
 [workspace.dependencies]
 base64 = "0.22"

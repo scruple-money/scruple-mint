@@ -20,11 +20,10 @@ use scruple_cash_core::{
     derive_multisig_keypair, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
     mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24, sign_message,
     validate_federation_quorum, CheckStateRequest, CompactNote, FederationInfo, Hash32, HintTag,
-    HtlcLock, HtlcWitness,
-    LockAuthorization, LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest, MeltRequest,
-    MeltResponse, MeltSpeed, MeltState, MerklePath, MerkleSubtreeResponse, MintOutputSpec,
-    MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
-    MonotonicCounterTracker, Network, NullifierState, P2pkWitness,
+    HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuote,
+    MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePath,
+    MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState,
+    MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState, P2pkWitness,
     RestoreRequest, SwapRequest, SwapResponse, TokenV1, BEARER_LOCK_HASH,
     DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR, MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH,
     MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
@@ -748,9 +747,9 @@ impl Wallet {
         let change_grains = total_in - needed;
 
         // Refresh Merkle paths for all selected inputs against one common attested anchor_root.
-        let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) =
-            self.prepare_input_witnesses(fed_id, in_tree_id, &selected)
-                .await?;
+        let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) = self
+            .prepare_input_witnesses(fed_id, in_tree_id, &selected)
+            .await?;
 
         // Build outputs: put sender's HD change note FIRST (index 0) so `recovery_hints[0]`
         // aligns cleanly with `leaf_indices[0]` in `FederationEngine::swap`!
@@ -948,7 +947,10 @@ impl Wallet {
 
     /// Reclaim an expired HTLC (or P2PK) `scashA...` token via the refund path once
     /// `epoch_timestamp >= locktime`.
-    pub async fn htlc_refund(&mut self, token_str: &str) -> WalletResult<(WalletNote, SwapResponse)> {
+    pub async fn htlc_refund(
+        &mut self,
+        token_str: &str,
+    ) -> WalletResult<(WalletNote, SwapResponse)> {
         self.receive_with_htlc_options(token_str, None, true).await
     }
 
@@ -1110,8 +1112,13 @@ impl Wallet {
 
         let rx_secret = derive_note_secret(&self.master_seed, &fed_id, out_tree_id, rx_counter);
         let rx_note_id = compute_note_id(&rx_secret);
-        let rx_cm =
-            compute_commitment(&fed_id, out_tree_id, out_amount, &BEARER_LOCK_HASH, &rx_note_id)?;
+        let rx_cm = compute_commitment(
+            &fed_id,
+            out_tree_id,
+            out_amount,
+            &BEARER_LOCK_HASH,
+            &rx_note_id,
+        )?;
         let rx_hint = encrypt_recovery_hint(&rx_secret, out_amount, &BEARER_LOCK_HASH)?;
 
         let recovery_hints = vec![rx_hint];
@@ -1154,9 +1161,7 @@ impl Wallet {
                                         .map(|r| r.preimage)
                                 })
                                 .ok_or_else(|| {
-                                    WalletError::Htlc(
-                                        "HTLC claim requires 32-byte preimage".into(),
-                                    )
+                                    WalletError::Htlc("HTLC claim requires 32-byte preimage".into())
                                 })?;
                             if compute_htlc_digest(&preimage) != htlc.htlc_digest {
                                 return Err(WalletError::Htlc(
@@ -1286,9 +1291,9 @@ impl Wallet {
         let total_in: u64 = selected.iter().map(|n| n.amount).sum();
         let change_grains = total_in - melt_amount;
 
-        let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) =
-            self.prepare_input_witnesses(fed_id, in_tree_id, &selected)
-                .await?;
+        let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) = self
+            .prepare_input_witnesses(fed_id, in_tree_id, &selected)
+            .await?;
 
         let mut out_commitments = Vec::new();
         let mut out_witnesses = Vec::new();
@@ -1468,7 +1473,12 @@ impl Wallet {
                         &compute_note_id(&pending.secret),
                     )?;
                     let (path, root) = self
-                        .fetch_verified_path_via_subtree(&pending.fed_id, pending.tree_id, leaf_idx, &cm)
+                        .fetch_verified_path_via_subtree(
+                            &pending.fed_id,
+                            pending.tree_id,
+                            leaf_idx,
+                            &cm,
+                        )
                         .await?;
                     let note_id = self.data.allocate_local_id("note");
                     self.data.notes.push(WalletNote {
@@ -1505,7 +1515,12 @@ impl Wallet {
                             &compute_note_id(&rf.secret),
                         )?;
                         let (path, root) = self
-                            .fetch_verified_path_via_subtree(&rf.fed_id, rf.tree_id, refund_leaf, &cm)
+                            .fetch_verified_path_via_subtree(
+                                &rf.fed_id,
+                                rf.tree_id,
+                                refund_leaf,
+                                &cm,
+                            )
                             .await?;
                         let note_id = self.data.allocate_local_id("note");
                         self.data.notes.push(WalletNote {
@@ -1844,7 +1859,8 @@ impl Wallet {
     pub async fn migrate_retired_notes(&mut self, fed_id: &Hash32) -> WalletResult<usize> {
         let info = self.sync_federation(fed_id).await?;
         let active_tree_id = info.trees.active_tree_id;
-        let retired_ids: BTreeSet<u32> = info.trees.retired_trees.iter().map(|t| t.tree_id).collect();
+        let retired_ids: BTreeSet<u32> =
+            info.trees.retired_trees.iter().map(|t| t.tree_id).collect();
         let swap_fee = info.fees.swap_fee_grains;
 
         let mut migrated_count = 0usize;
@@ -1871,8 +1887,9 @@ impl Wallet {
                     break;
                 }
                 let out_amount = total_in - swap_fee;
-                let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) =
-                    self.prepare_input_witnesses(fed_id, in_tree_id, &batch).await?;
+                let (input_witnesses, nullifiers, in_lock_hashes, anchor_root) = self
+                    .prepare_input_witnesses(fed_id, in_tree_id, &batch)
+                    .await?;
 
                 let counter = self.data.counters.allocate_next(fed_id, active_tree_id)?;
                 self.save()?;
@@ -1970,7 +1987,10 @@ impl Wallet {
 
     /// Generate a fresh HTLC invoice `(preimage, htlc_digest, receiver_pk)` and persist the
     /// preimage locally so the wallet can claim incoming HTLC notes.
-    pub fn htlc_create_invoice(&mut self, amount_grains: u64) -> WalletResult<(HtlcInvoice, Hash32)> {
+    pub fn htlc_create_invoice(
+        &mut self,
+        amount_grains: u64,
+    ) -> WalletResult<(HtlcInvoice, Hash32)> {
         if amount_grains == 0 {
             return Err(WalletError::InvalidArgument(
                 "HTLC invoice amount must be >= 1 grain".into(),

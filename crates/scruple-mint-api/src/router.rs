@@ -119,20 +119,14 @@ where
             "/v1/merkle/subtree/{tree_id}/{bucket_index}",
             get(handle_merkle_subtree::<R, V>),
         )
-        .route(
-            "/v1/mint/quote/xsl",
-            post(handle_create_mint_quote::<R, V>),
-        )
+        .route("/v1/mint/quote/xsl", post(handle_create_mint_quote::<R, V>))
         .route(
             "/v1/mint/quote/xsl/{quote_id}",
             get(handle_get_mint_quote::<R, V>),
         )
         .route("/v1/mint/xsl", post(handle_mint::<R, V>))
         .route("/v1/swap", post(handle_swap::<R, V>))
-        .route(
-            "/v1/melt/quote/xsl",
-            post(handle_create_melt_quote::<R, V>),
-        )
+        .route("/v1/melt/quote/xsl", post(handle_create_melt_quote::<R, V>))
         .route(
             "/v1/melt/quote/xsl/{quote_id}",
             get(handle_get_melt_quote::<R, V>),
@@ -230,7 +224,10 @@ fn decode_and_cap_stark_proof(b64: &str, max_bytes: usize) -> Result<Vec<u8>, Ap
         ));
     }
     let decoded = BASE64_STD.decode(trimmed.as_bytes()).map_err(|e| {
-        ApiError::bad_request(codes::INVALID_REQUEST, format!("invalid stark_proof_b64: {e}"))
+        ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!("invalid stark_proof_b64: {e}"),
+        )
     })?;
     if decoded.is_empty() {
         return Err(ApiError::bad_request(
@@ -562,9 +559,11 @@ where
                 bind_digest: req.bind_digest,
             };
             let verifier = Arc::clone(&state.pre_verifier);
-            tokio::task::spawn_blocking(move || verifier.verify_swap_melt(&statement, &proof_bytes))
-                .await
-                .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
+            tokio::task::spawn_blocking(move || {
+                verifier.verify_swap_melt(&statement, &proof_bytes)
+            })
+            .await
+            .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
         }
     }
 
@@ -586,7 +585,12 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::RestoreOrCheck)?;
+    enforce_rate_limit(
+        &state,
+        connect_info,
+        &headers,
+        RateLimitClass::RestoreOrCheck,
+    )?;
     let engine = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || engine.check_state(req))
         .await
@@ -604,7 +608,12 @@ where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
-    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::RestoreOrCheck)?;
+    enforce_rate_limit(
+        &state,
+        connect_info,
+        &headers,
+        RateLimitClass::RestoreOrCheck,
+    )?;
     let engine = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || engine.restore(req))
         .await

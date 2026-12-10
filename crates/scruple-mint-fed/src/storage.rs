@@ -591,7 +591,11 @@ impl FedStorage {
     }
 
     /// Compute the depth-28 authentication path for `(tree_id, leaf_index)` from `MERKLE_TREES_TABLE`.
-    pub fn read_merkle_path(&self, tree_id: u32, leaf_index: u32) -> FedResult<(Vec<Hash32>, StoredTreeMeta)> {
+    pub fn read_merkle_path(
+        &self,
+        tree_id: u32,
+        leaf_index: u32,
+    ) -> FedResult<(Vec<Hash32>, StoredTreeMeta)> {
         let meta = self
             .load_tree_meta(tree_id)?
             .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
@@ -712,7 +716,8 @@ impl FedStorage {
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let count = keys.len();
             for k in keys {
-                tbl.remove(k).map_err(|e| FedError::Storage(e.to_string()))?;
+                tbl.remove(k)
+                    .map_err(|e| FedError::Storage(e.to_string()))?;
             }
             count
         };
@@ -1294,10 +1299,7 @@ impl FedStorage {
         Ok(Some(signer))
     }
 
-    pub fn write_vault_utxo_in_wtx(
-        wtx: &WriteTransaction,
-        rec: &VaultUtxoRecord,
-    ) -> FedResult<()> {
+    pub fn write_vault_utxo_in_wtx(wtx: &WriteTransaction, rec: &VaultUtxoRecord) -> FedResult<()> {
         let bytes = serde_json::to_vec(rec)
             .map_err(|e| FedError::Storage(format!("encode vault utxo: {e}")))?;
         let mut tbl = wtx
@@ -1435,8 +1437,16 @@ mod tests {
         for (i, cm) in cms.iter().enumerate() {
             let (siblings, loaded_meta) = store.read_merkle_path(0, i as u32).unwrap();
             let arr: [Hash32; TREE_DEPTH] = siblings.try_into().unwrap();
-            assert!(verify_merkle_path(cm, i as u32, &arr, &loaded_meta.current_root));
-            assert_eq!(arr.as_slice(), mem_tree.proof(i as u32).unwrap().siblings.as_slice());
+            assert!(verify_merkle_path(
+                cm,
+                i as u32,
+                &arr,
+                &loaded_meta.current_root
+            ));
+            assert_eq!(
+                arr.as_slice(),
+                mem_tree.proof(i as u32).unwrap().siblings.as_slice()
+            );
         }
 
         // Verify bucketed subtree export matches core IncrementalMerkleTree.

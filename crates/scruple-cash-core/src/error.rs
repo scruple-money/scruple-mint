@@ -58,9 +58,13 @@ pub enum CoreError {
     // --- Lock errors ---
     #[error("lock hash mismatch")]
     LockHashMismatch,
-    #[error("locktimelock not yet reached: epoch_timestamp {epoch_timestamp} < locktime {locktime}")]
+    #[error(
+        "locktimelock not yet reached: epoch_timestamp {epoch_timestamp} < locktime {locktime}"
+    )]
     LocktimeNotReached { epoch_timestamp: u64, locktime: u64 },
-    #[error("locktime expired for claim path: epoch_timestamp {epoch_timestamp} >= locktime {locktime}")]
+    #[error(
+        "locktime expired for claim path: epoch_timestamp {epoch_timestamp} >= locktime {locktime}"
+    )]
     LocktimeExpired { epoch_timestamp: u64, locktime: u64 },
     #[error("HTLC preimage mismatch")]
     HtlcPreimageMismatch,

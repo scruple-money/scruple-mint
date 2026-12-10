@@ -269,15 +269,16 @@ impl VaultKeyManager {
         index: u32,
     ) -> FedResult<DerivedVaultAddress> {
         let raw_pks: Vec<[u8; PK_LEN]> = match tier {
-            VaultTier::ColdReserve => self
-                .cold_pubkey_batches
-                .get(&index)
-                .cloned()
-                .ok_or_else(|| {
-                    FedError::InvalidRequest(format!(
-                        "cold reserve pubkey batch not pre-derived for index {index}"
-                    ))
-                })?,
+            VaultTier::ColdReserve => {
+                self.cold_pubkey_batches
+                    .get(&index)
+                    .cloned()
+                    .ok_or_else(|| {
+                        FedError::InvalidRequest(format!(
+                            "cold reserve pubkey batch not pre-derived for index {index}"
+                        ))
+                    })?
+            }
             VaultTier::HotPayoutPool => {
                 if let Some(cached) = self.hot_pubkey_batches.get(&index) {
                     cached.clone()
@@ -472,10 +473,7 @@ impl IsolatedHotSigner {
                 )));
             }
             if m.bind_digest == [0u8; 32] {
-                return Err(self.trip(format!(
-                    "melt {} has zero bind_digest",
-                    m.quote_id
-                )));
+                return Err(self.trip(format!("melt {} has zero bind_digest", m.quote_id)));
             }
             if m.payout_amount_grains < DUST_FLOOR {
                 return Err(self.trip(format!(
@@ -510,9 +508,9 @@ impl IsolatedHotSigner {
         // 4. Verify every input belongs strictly to Tier 2 Hot Payout Pool (never Cold Reserve!).
         for u in hot_inputs {
             if u.tier != VaultTier::HotPayoutPool {
-                return Err(self.trip(
-                    "attempted to spend non-Hot-Pool UTXO in automated hot melt signer",
-                ));
+                return Err(
+                    self.trip("attempted to spend non-Hot-Pool UTXO in automated hot melt signer")
+                );
             }
         }
         if change_address.tier != VaultTier::HotPayoutPool {
@@ -545,7 +543,13 @@ impl IsolatedHotSigner {
 
         let mut outputs: Vec<Output> = approved_melts
             .iter()
-            .map(|m| Output::new(m.recipient_addr_version, m.recipient_addr_hash, m.payout_amount_grains))
+            .map(|m| {
+                Output::new(
+                    m.recipient_addr_version,
+                    m.recipient_addr_hash,
+                    m.payout_amount_grains,
+                )
+            })
             .collect();
         let raw_change = total_in - required;
         let change_amount = if raw_change >= DUST_FLOOR {
@@ -712,7 +716,8 @@ impl IsolatedHotSigner {
             || hot_change_dest.tier != VaultTier::HotPayoutPool
         {
             return Err(FedError::InvalidRequest(
-                "hot surplus sweep requires ColdReserve destination and HotPayoutPool change".into(),
+                "hot surplus sweep requires ColdReserve destination and HotPayoutPool change"
+                    .into(),
             ));
         }
         if sweep_amount_grains < DUST_FLOOR {
@@ -860,7 +865,8 @@ pub fn export_cold_to_hot_refill(
     } else {
         None
     };
-    let actual_fee = total_in - refill_amount_grains - if change >= DUST_FLOOR { change } else { 0 };
+    let actual_fee =
+        total_in - refill_amount_grains - if change >= DUST_FLOOR { change } else { 0 };
 
     let mut spent_inputs = Vec::with_capacity(selected.len());
     let mut descriptors_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
@@ -902,7 +908,8 @@ pub fn estimate_multisig_tx_fee(
     guardians_total: u8,
     policy: &HotSignerPolicy,
 ) -> u64 {
-    let auth_entry_bytes = 4 + (guardians_total as usize) * PK_LEN + (threshold as usize) * (1 + SIG_LEN);
+    let auth_entry_bytes =
+        4 + (guardians_total as usize) * PK_LEN + (threshold as usize) * (1 + SIG_LEN);
     // Conservative upper bound: 1 distinct auth entry per input.
     let est_bytes = 16 + num_inputs * 8 + num_outputs * 38 + num_inputs.max(1) * auth_entry_bytes;
     let fee = (est_bytes as u64).saturating_mul(policy.fee_rate_grains_per_byte);

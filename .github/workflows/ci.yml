@@ -1,0 +1,48 @@
+name: CI
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+    branches: [master]
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  check:
+    name: Format, Clippy, Pure-Rust Audit & Release Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Cache Cargo registry and target
+        uses: Swatinem/rust-cache@v2
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+
+      - name: Audit 100% pure-Rust & zero classical elliptic-curve dependencies
+        run: |
+          set -euo pipefail
+          TREE=$(cargo tree --workspace --edges normal,build)
+          if echo "$TREE" | grep -E '\b(openssl|openssl-sys|ring|aws-lc-sys|secp256k1|k256|p256|p384|curve25519|ed25519|blstrs|ark-ec|ark-bls|libsqlite3-sys|rusqlite|cmake|bindgen)\b'; then
+            echo "ERROR: Forbidden classical EC or native C/C++ dependency detected!"
+            exit 1
+          fi
+          echo "Pure-Rust & zero-EC dependency audit passed."
+
+      - name: Run full workspace test suite (release)
+        run: cargo test --workspace --release

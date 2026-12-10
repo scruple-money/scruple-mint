@@ -167,7 +167,11 @@ fn resolve_rpc_cookie(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn resolve_quorum(mode: CliMode, threshold: Option<u8>, guardians: Option<u8>) -> Result<(u8, u8), String> {
+fn resolve_quorum(
+    mode: CliMode,
+    threshold: Option<u8>,
+    guardians: Option<u8>,
+) -> Result<(u8, u8), String> {
     let custody_mode: CustodyMode = mode.into();
     let (m, n) = match mode {
         CliMode::Single => (threshold.unwrap_or(1), guardians.unwrap_or(1)),
@@ -374,17 +378,13 @@ mod tests {
         // Explicit unsafe federated quorums (3M <= 2N) must be rejected with minimum safe M hint.
         let err_3_of_5 = resolve_quorum(CliMode::Federated, Some(3), Some(5)).unwrap_err();
         assert!(
-            err_3_of_5.contains("3-of-5") && err_3_of_5.contains("M=4") && err_3_of_5.contains(">= 4"),
+            err_3_of_5.contains("3-of-5")
+                && err_3_of_5.contains("M=4")
+                && err_3_of_5.contains(">= 4"),
             "unexpected error for 3-of-5: {err_3_of_5}"
         );
 
-        for (m, n, expected_min) in [
-            (2, 3, 3),
-            (2, 4, 3),
-            (3, 5, 4),
-            (4, 7, 5),
-            (1, 5, 4),
-        ] {
+        for (m, n, expected_min) in [(2, 3, 3), (2, 4, 3), (3, 5, 4), (4, 7, 5), (1, 5, 4)] {
             let err = resolve_quorum(CliMode::Federated, Some(m), Some(n)).unwrap_err();
             assert!(
                 err.contains(&format!("M={expected_min}")),
@@ -399,10 +399,21 @@ mod tests {
 
         // Safe defaults & explicit safe quorums succeed.
         assert_eq!(resolve_quorum(CliMode::Single, None, None).unwrap(), (1, 1));
-        assert_eq!(resolve_quorum(CliMode::Federated, None, None).unwrap(), (3, 4));
-        assert_eq!(resolve_quorum(CliMode::Federated, None, Some(5)).unwrap(), (4, 5));
-        assert_eq!(resolve_quorum(CliMode::Federated, Some(4), Some(5)).unwrap(), (4, 5));
-        assert_eq!(resolve_quorum(CliMode::Federated, Some(5), Some(7)).unwrap(), (5, 7));
+        assert_eq!(
+            resolve_quorum(CliMode::Federated, None, None).unwrap(),
+            (3, 4)
+        );
+        assert_eq!(
+            resolve_quorum(CliMode::Federated, None, Some(5)).unwrap(),
+            (4, 5)
+        );
+        assert_eq!(
+            resolve_quorum(CliMode::Federated, Some(4), Some(5)).unwrap(),
+            (4, 5)
+        );
+        assert_eq!(
+            resolve_quorum(CliMode::Federated, Some(5), Some(7)).unwrap(),
+            (5, 7)
+        );
     }
 }
-

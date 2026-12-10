@@ -64,7 +64,9 @@ async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
     let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
     let mut vault_keys =
         VaultKeyManager::from_seeds_for_setup(network, 3, &cold_seeds, hot_seeds, 16).unwrap();
-    let hot0 = vault_keys.derive_address(VaultTier::HotPayoutPool, 0).unwrap();
+    let hot0 = vault_keys
+        .derive_address(VaultTier::HotPayoutPool, 0)
+        .unwrap();
 
     let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
     cfg.fees.swap_fee_grains = 1;
@@ -77,8 +79,15 @@ async fn spawn_test_server(api_cfg: ApiConfig) -> TestServer {
 
     let storage = FedStorage::in_memory().unwrap();
     let engine = Arc::new(
-        FederationEngine::new(cfg, quorum, vault_keys, storage, rpc.clone(), TestDigestStarkVerifier)
-            .unwrap(),
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            storage,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+        )
+        .unwrap(),
     );
     engine.tick_l1_sync().unwrap();
 
@@ -137,7 +146,10 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
 
     // 2. Unknown quote -> 404 structured JSON error
     let resp404 = client
-        .get(format!("{}/v1/mint/quote/xsl/mq_doesnotexist", srv.base_url))
+        .get(format!(
+            "{}/v1/mint/quote/xsl/mq_doesnotexist",
+            srv.base_url
+        ))
         .send()
         .await
         .unwrap();
@@ -202,7 +214,10 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
     srv.engine.tick_l1_sync().unwrap();
 
     let paid_quote: MintQuote = client
-        .get(format!("{}/v1/mint/quote/xsl/{}", srv.base_url, quote.quote_id))
+        .get(format!(
+            "{}/v1/mint/quote/xsl/{}",
+            srv.base_url, quote.quote_id
+        ))
         .send()
         .await
         .unwrap()
@@ -280,12 +295,26 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
     assert_eq!(subtree_resp.upper_siblings.len(), 18);
 
     // 6. Swap: reject > 64 KB proof early (400 PROOF_TOO_LARGE), reject bad STARK (400), accept valid swap!
-    let cm0 = compute_commitment(&info.federation_id, 0, 200_000, &BEARER_LOCK_HASH, &note_id0).unwrap();
+    let cm0 = compute_commitment(
+        &info.federation_id,
+        0,
+        200_000,
+        &BEARER_LOCK_HASH,
+        &note_id0,
+    )
+    .unwrap();
     let nf0 = compute_nullifier(&info.federation_id, 0, &cm0, &secret0);
 
     let secret1: Hash32 = [0xB2; 32];
     let note_id1 = compute_note_id(&secret1);
-    let cm1 = compute_commitment(&info.federation_id, 0, 199_999, &BEARER_LOCK_HASH, &note_id1).unwrap();
+    let cm1 = compute_commitment(
+        &info.federation_id,
+        0,
+        199_999,
+        &BEARER_LOCK_HASH,
+        &note_id1,
+    )
+    .unwrap();
     let bind = compute_swap_bind_digest("req_swap_1", &[]);
 
     let oversized_proof = BASE64_STD.encode(vec![0xABu8; MAX_STARK_PROOF_BYTES + 1]);
@@ -365,7 +394,10 @@ async fn all_sip0002_endpoints_errors_idempotency_and_offlock_caps() {
         .json()
         .await
         .unwrap();
-    assert_eq!(cs.states, vec![NullifierState::Spent, NullifierState::Unspent]);
+    assert_eq!(
+        cs.states,
+        vec![NullifierState::Spent, NullifierState::Unspent]
+    );
 
     let restore: RestoreResponse = client
         .post(format!("{}/v1/restore", srv.base_url))
@@ -536,7 +568,10 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
     for _ in 0..30 {
         tokio::time::sleep(Duration::from_millis(40)).await;
         let cur: MintQuote = client
-            .get(format!("{}/v1/mint/quote/xsl/{}", srv.base_url, q1.quote_id))
+            .get(format!(
+                "{}/v1/mint/quote/xsl/{}",
+                srv.base_url, q1.quote_id
+            ))
             .send()
             .await
             .unwrap()
@@ -652,4 +687,3 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
         "expected unsafe BFT quorum error on tampered federation.json, got: {err}"
     );
 }
-

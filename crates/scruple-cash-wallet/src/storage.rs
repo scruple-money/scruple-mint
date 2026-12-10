@@ -89,7 +89,12 @@ impl WalletNote {
 
     pub fn nullifier(&self) -> WalletResult<Hash32> {
         let cm = self.commitment()?;
-        Ok(compute_nullifier(&self.fed_id, self.tree_id, &cm, &self.secret))
+        Ok(compute_nullifier(
+            &self.fed_id,
+            self.tree_id,
+            &cm,
+            &self.secret,
+        ))
     }
 }
 
@@ -439,7 +444,11 @@ mod tests {
     fn encrypted_wallet_roundtrip_and_wrong_passphrase_rejected() {
         let dir = tempfile::tempdir().unwrap();
         let mnemonic = generate_mnemonic_24().unwrap().to_string();
-        let mut data = WalletData::new(Network::Devnet, mnemonic.clone(), DEFAULT_SOFT_BALANCE_CAP_GRAINS);
+        let mut data = WalletData::new(
+            Network::Devnet,
+            mnemonic.clone(),
+            DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+        );
         let fed = [0x42u8; 32];
         assert_eq!(data.counters.allocate_next(&fed, 0).unwrap(), 0);
         assert_eq!(data.counters.allocate_next(&fed, 0).unwrap(), 1);

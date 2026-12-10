@@ -15,4 +15,6 @@ pub use config::{
 };
 pub use error::{codes as error_codes, ApiError, ApiJson, ErrorBody};
 pub use rate_limit::{BucketPolicy, IpRateLimiter, RateLimitClass, RateLimitConfig};
-pub use router::{build_router, serve_listener, ApiConfig, ApiState, HealthResponse, DEFAULT_MAX_BODY_BYTES};
+pub use router::{
+    build_router, serve_listener, ApiConfig, ApiState, HealthResponse, DEFAULT_MAX_BODY_BYTES,
+};
