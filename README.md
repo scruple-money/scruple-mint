@@ -75,6 +75,8 @@ Every crate is **100% pure Rust** with **zero C/C++ build dependencies**, **zero
 | [`crates/scruple-mint-api`](crates/scruple-mint-api) | `scruple-mint` | `axum` HTTP/JSON guardian gateway (`/v1/*`), parallel off-lock STARK pre-verification (`<= 64 KB` proof cap), per-IP rate limiting, background L1 sync & batched melt tasks |
 | [`crates/scruple-cash-wallet`](crates/scruple-cash-wallet) | `scruple-cash` | Multi-federation wallet SDK & CLI with guardian failover, ML-DSA-65 root attestation & `3M > 2N` quorum enforcement, per-federation soft caps, mandatory swap-on-receipt, privacy-padded sync/restore, and cross-federation PQ HTLC swaps |
 
+> **Building a wallet or payment app?** See the complete [**Wallet Developer Integration Guide (`docs/WALLET_INTEGRATION.md`)**](docs/WALLET_INTEGRATION.md) for copy-pasteable Rust SDK snippets, full HTTP/JSON payloads, error codes, and privacy/security checklists.
+
 ---
 
 ## STARK Proving & Verification Benchmarks (`suite_id = 0x01`)
@@ -237,8 +239,9 @@ cargo test --workspace --release
 
 ---
 
-## Community & Related Repositories
+## Documentation, Community & Related Repositories
 
+- **Wallet Developer Integration Guide:** [`docs/WALLET_INTEGRATION.md`](docs/WALLET_INTEGRATION.md)
 - **Security & Vulnerability Disclosure:** [`SECURITY.md`](SECURITY.md)
 - **Contributing Guidelines:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - **Code of Conduct:** [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
