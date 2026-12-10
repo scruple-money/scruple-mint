@@ -477,6 +477,16 @@ where
     V: StarkVerifier + 'static,
 {
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    // H4: Fast-path idempotency check BEFORE proposing a new BFT epoch!
+    let engine_cache = Arc::clone(&state.engine);
+    let req_for_cache = req.clone();
+    if let Some(cached) =
+        tokio::task::spawn_blocking(move || engine_cache.cached_mint_response(&req_for_cache))
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+    {
+        return Ok(Json(cached));
+    }
     if let Some(driver) = &state.bft_driver {
         let outcome = driver.execute_action(BftAction::Mint { req }).await?;
         let BftActionOutcome::MintResponse(resp) = outcome else {
@@ -663,6 +673,18 @@ where
             "in_lock_hashes length must equal nullifiers length",
         ));
     }
+
+    // H4: Fast-path idempotency check BEFORE off-lock STARK pre-verify or proposing a BFT epoch!
+    let engine_cache = Arc::clone(&state.engine);
+    let req_for_cache = req.clone();
+    if let Some(cached) =
+        tokio::task::spawn_blocking(move || engine_cache.cached_melt_response(&req_for_cache))
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??
+    {
+        return Ok(Json(cached));
+    }
+
     let proof_bytes =
         decode_and_cap_stark_proof(&req.stark_proof_b64, state.config.max_stark_proof_bytes)?;
 

@@ -2,8 +2,10 @@ use std::collections::BTreeMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use axum::routing::get;
+use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use tokio::net::TcpListener;
@@ -21,12 +23,13 @@ use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, init_guardian_dir,
     load_federation_auto, serve_listener, ApiConfig, ApiState, AssembleFederationParams,
     DistributedBftDriver, ForwardActionRequest, InitGuardianParams, MeltSigRequest,
-    RateLimitConfig, TxObsRequest, LOCAL_GUARDIAN_KEY_FILE,
+    PolicyOverrides, RateLimitConfig, TxObsRequest, ViewChangeResponse, LOCAL_GUARDIAN_KEY_FILE,
 };
 use scruple_mint_fed::{
-    build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction, FedStorage,
-    FederationConfig, FederationEngine, GuardianPublicBundle, LocalGuardianSecretFile,
-    MockScrupleL1Rpc, Output, ScrupleL1Rpc, SwapMeltStatement, TestDigestStarkVerifier, VaultTier,
+    build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction, BftLogEntry,
+    BftProposal, CommitQc, DepositObservation, FedStorage, FederationConfig, FederationEngine,
+    GuardianPublicBundle, LocalGuardianSecretFile, MockScrupleL1Rpc, Output, PrepareQc,
+    ScrupleL1Rpc, SwapMeltStatement, TestDigestStarkVerifier, VaultTier,
 };
 
 struct LiveGuardianNode {
@@ -259,9 +262,9 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
             AssembleFederationParams {
                 network: Network::Testnet,
                 threshold: 3,
-                hot_pool_cap_grains: 50_000_000_000,
-                hot_hourly_rate_limit_grains: 5_000_000_000,
-                hot_daily_rate_limit_grains: 25_000_000_000,
+                hot_pool_cap_grains: 123_456_789_000,
+                hot_hourly_rate_limit_grains: 9_876_543_210,
+                hot_daily_rate_limit_grains: 45_678_901_234,
                 force: false,
             },
         )
@@ -276,10 +279,17 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
         assert_eq!(out.hot_pool_address, outputs[0].hot_pool_address);
     }
 
-    // 4. `load_federation_auto` detects distributed single-key mode on every server.
+    // 4. `load_federation_auto` detects distributed single-key mode on every server AND
+    //    H6: `PolicyOverrides::default()` (omitted CLI flags on `serve`) preserves custom limits!
     let rpc = MockScrupleL1Rpc::new(Network::Testnet);
     for (idx, gdir) in dirs.iter().enumerate() {
-        let loaded = load_federation_auto(gdir, rpc.clone(), Some(Network::Testnet), None).unwrap();
+        let loaded = load_federation_auto(
+            gdir,
+            rpc.clone(),
+            Some(Network::Testnet),
+            Some(PolicyOverrides::default()),
+        )
+        .unwrap();
         assert!(loaded.distributed);
         assert_eq!(loaded.peer_urls.len(), 4);
         assert!(loaded.engine.quorum().is_distributed_single_key());
@@ -289,6 +299,27 @@ fn distributed_ceremony_init_guardian_assemble_and_load_auto() {
         );
         // Deterministic genesis timestamp `0` across all independently assembled servers.
         assert_eq!(loaded.engine.info().unwrap().epoch_timestamp, 0);
+        // H6: Custom policy values from `federation.json` MUST be preserved when overrides are `None`.
+        assert_eq!(
+            loaded.engine.config().hot_signer_policy.hot_pool_cap_grains,
+            123_456_789_000
+        );
+        assert_eq!(
+            loaded
+                .engine
+                .config()
+                .hot_signer_policy
+                .hot_hourly_rate_limit_grains,
+            9_876_543_210
+        );
+        assert_eq!(
+            loaded
+                .engine
+                .config()
+                .hot_signer_policy
+                .hot_daily_rate_limit_grains,
+            45_678_901_234
+        );
     }
 }
 
@@ -314,12 +345,19 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
         .unwrap();
     assert_eq!(pub_peer_check.status(), 404);
 
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
     let forged_fwd = client
         .post(format!("{}/internal/v1/bft/forward", nodes[0].peer_url))
         .json(&ForwardActionRequest {
             federation_id: fed_id,
             from_guardian_id: 2,
             min_view: 0,
+            timestamp_unix: now_ts,
+            nonce: [0x11; 16],
+            view_change_msgs: vec![],
             action: BftAction::ResetCircuitBreaker,
             sig: vec![0xDE; 64],
         })
@@ -333,6 +371,8 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
         .json(&TxObsRequest {
             federation_id: fed_id,
             from_guardian_id: 2,
+            timestamp_unix: now_ts,
+            nonce: [0x22; 16],
             txids: vec![[0x11; 32]],
             sig: vec![0xAD; 64],
         })
@@ -346,7 +386,10 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
         .json(&MeltSigRequest {
             federation_id: fed_id,
             from_guardian_id: 2,
+            timestamp_unix: now_ts,
+            nonce: [0x33; 16],
             batch_id: "batch_fake".into(),
+            is_anti_zombie: false,
             sig: vec![0xBE; 64],
         })
         .send()
@@ -730,6 +773,528 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
             .amount_grains,
         55_000
     );
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}
+
+#[tokio::test]
+async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths: Vec<PathBuf> = (1..=4)
+        .map(|i| dir.path().join(format!("audit_g{i}.redb")))
+        .collect();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes, bundles, secrets, peer_url_map) =
+        spawn_four_server_cluster(rpc.clone(), &db_paths).await;
+    let client = reqwest::Client::new();
+    let fed_id = nodes[0].engine.federation_id();
+
+    // --- 1. C4: Unauthenticated GET peer routes MUST return 401 Unauthorized, and replayed nonces MUST be rejected! ---
+    for path in [
+        "/internal/v1/bft/log?from_seq=1&limit=10",
+        "/internal/v1/bft/deposit-obs",
+        "/internal/v1/bft/clock-sample?epoch_seq=1",
+    ] {
+        let resp = client
+            .get(format!("{}{path}", nodes[0].peer_url))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(
+            resp.status(),
+            401,
+            "unauthenticated GET {path} must return 401"
+        );
+    }
+
+    // Valid signed GET header succeeds ONCE, and exact replay returns 401!
+    let sample_pq = "/internal/v1/bft/clock-sample?epoch_seq=1";
+    let auth_headers = nodes[1]
+        .driver
+        .build_peer_auth_headers(sample_pq)
+        .await
+        .unwrap();
+    let ok_get = client
+        .get(format!("{}{sample_pq}", nodes[0].peer_url))
+        .headers(auth_headers.clone())
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_get.status(), 200);
+    let replay_get = client
+        .get(format!("{}{sample_pq}", nodes[0].peer_url))
+        .headers(auth_headers)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_get.status(),
+        401,
+        "replayed GET peer auth nonce MUST be rejected with 401"
+    );
+
+    // Valid signed POST TxObsRequest succeeds ONCE, and exact replay returns 401!
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let mut tx_req = TxObsRequest {
+        federation_id: fed_id,
+        from_guardian_id: 2,
+        timestamp_unix: now_ts,
+        nonce: [0x5A; 16],
+        txids: vec![[0x01; 32]],
+        sig: Vec::new(),
+    };
+    tx_req.sig = nodes[1]
+        .engine
+        .quorum()
+        .sign_local_digest(&tx_req.digest())
+        .unwrap()
+        .signature;
+    let ok_post = client
+        .post(format!("{}/internal/v1/bft/tx-obs", nodes[0].peer_url))
+        .json(&tx_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(ok_post.status(), 200);
+    let replay_post = client
+        .post(format!("{}/internal/v1/bft/tx-obs", nodes[0].peer_url))
+        .json(&tx_req)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        replay_post.status(),
+        401,
+        "replayed POST TxObsRequest nonce MUST be rejected with 401"
+    );
+
+    // --- 2. C2: Single-peer view-change bomb (`u64::MAX`) rejected, and 1 peer cannot bump view while leader is live! ---
+    let bomb_vc = nodes[1].engine.build_view_change(u64::MAX).unwrap();
+    let bomb_resp = client
+        .post(format!("{}/internal/v1/bft/view-change", nodes[0].peer_url))
+        .json(&bomb_vc)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !bomb_resp.status().is_success(),
+        "unbounded u64::MAX view-change bomb MUST be rejected"
+    );
+
+    let single_vc = nodes[1].engine.build_view_change(1).unwrap();
+    let single_resp: ViewChangeResponse = client
+        .post(format!("{}/internal/v1/bft/view-change", nodes[0].peer_url))
+        .json(&single_vc)
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(
+        single_resp.current_view, 0,
+        "1 single peer MUST NOT advance view while leader is alive and quorum < M"
+    );
+    assert!(!single_resp.accepted);
+
+    // --- 3. C3: Distributed Melt Anti-Zombie Timeout Recovery (`ProposeAntiZombieSweep` -> 3-of-4 sweep -> `RefundMeltBatch`) ---
+    let mq: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[0].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 120_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_v, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 120_000)]);
+    rpc.mine_empty_blocks(3);
+    assert_eq!(
+        nodes[0]
+            .driver
+            .tick_distributed_deposits()
+            .await
+            .unwrap()
+            .quotes_confirmed,
+        1
+    );
+
+    let secret0: Hash32 = [0xD1; 32];
+    let note_id0 = compute_note_id(&secret0);
+    let mint_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes[0].public_url))
+        .json(&MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 120_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: note_id0,
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let rx_hash: Hash32 = [0x88; 32];
+    let rx_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+    let melt_q: MeltQuote = client
+        .post(format!("{}/v1/melt/quote/xsl", nodes[0].public_url))
+        .json(&MeltQuoteRequest {
+            address: rx_addr,
+            amount_grains: 60_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cm0 = compute_commitment(&fed_id, 0, 120_000, &BEARER_LOCK_HASH, &note_id0).unwrap();
+    let nf0 = compute_nullifier(&fed_id, 0, &cm0, &secret0);
+    let cm_chg = compute_commitment(
+        &fed_id,
+        0,
+        55_000,
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&[0xD2; 32]),
+    )
+    .unwrap();
+    let bind = compute_melt_bind_digest_with_refund(
+        "req_az_melt",
+        &melt_q.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &rx_hash,
+        60_000,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+        None,
+    );
+    let mproof = TestDigestStarkVerifier::make_test_proof(&SwapMeltStatement {
+        federation_id: fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf0],
+        out_commitments: vec![cm_chg],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 65_000,
+        fee: 0,
+        bind_digest: bind,
+    });
+    let _mresp: MeltResponse = client
+        .post(format!("{}/v1/melt/xsl", nodes[0].public_url))
+        .json(&MeltRequest {
+            request_id: "req_az_melt".into(),
+            quote_id: melt_q.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf0],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: bind,
+            stark_proof_b64: BASE64_STD.encode(mproof),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // Propose & broadcast melt batch -> then verify H2 (Byzantine forged-log peer fallback) on
+    // pure BFT-committed epochs BEFORE advancing consensus clock out-of-band for C3 timeout test!
+    let rep1 = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    assert_eq!(rep1.batches_proposed, 1);
+    assert_eq!(rep1.batches_broadcast, 1);
+
+    // --- 4. H2: Byzantine peer returning 100 forged log entries MUST NOT break `sync_from_peers()`! ---
+    let bad_log_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let bad_log_url = format!("http://{}", bad_log_listener.local_addr().unwrap());
+    let (bad_tx, bad_rx) = watch::channel(false);
+    let forged_entries: Vec<BftLogEntry> = (1..=100u64)
+        .map(|seq| BftLogEntry {
+            epoch_seq: seq,
+            proposal: BftProposal {
+                federation_id: fed_id,
+                epoch_seq: seq,
+                view: 0,
+                prev_epoch_hash: [0xEE; 32],
+                proposer_id: 1,
+                epoch_timestamp: 1_800_000_000,
+                action: BftAction::ResetCircuitBreaker,
+                proposer_sig: vec![0xFF; 64],
+                high_qc: None,
+                high_qc_action_digest: None,
+            },
+            prepare_qc: PrepareQc {
+                federation_id: fed_id,
+                epoch_seq: seq,
+                view: 0,
+                proposal_hash: [0xAA; 32],
+                votes: vec![],
+            },
+            commit_qc: CommitQc {
+                federation_id: fed_id,
+                epoch_seq: seq,
+                view: 0,
+                proposal_hash: [0xAA; 32],
+                result_epoch_id: seq,
+                result_tree_id: 0,
+                result_leaf_count: 0,
+                result_anchor_root: [0xBB; 32],
+                epoch_timestamp: 1_800_000_000,
+                votes: vec![],
+            },
+            result_epoch_id: seq,
+            result_anchor_root: [0xBB; 32],
+        })
+        .collect();
+    let forged_arc = Arc::new(forged_entries);
+    let bad_router = Router::new().route(
+        "/internal/v1/bft/log",
+        get(move || {
+            let data = Arc::clone(&forged_arc);
+            async move { Json((*data).clone()) }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = serve_listener(bad_log_listener, bad_router, bad_rx).await;
+    });
+
+    // Create a fresh lagging guardian-4 replica pointed at [forged peer (100 entries), honest g1, honest g2].
+    let fresh_db = dir.path().join("lagging_g4.redb");
+    let (desc4, q4, vk4) =
+        build_single_guardian_setup(Network::Devnet, 3, &bundles, &secrets[3]).unwrap();
+    let mut cfg4 = FederationConfig::default_for_network(Network::Devnet, 3, desc4, 1_800_000_000);
+    cfg4.fees.swap_fee_grains = 1;
+    cfg4.fees.min_melt_fee_reserve_grains = 5_000;
+    let lag_engine = Arc::new(
+        FederationEngine::new(
+            cfg4,
+            q4,
+            vk4,
+            FedStorage::open(&fresh_db).unwrap(),
+            rpc.clone(),
+            TestDigestStarkVerifier,
+        )
+        .unwrap(),
+    );
+    let mut mixed_peers = peer_url_map.clone();
+    mixed_peers.insert(3, bad_log_url); // Replace peer 3 with Byzantine forged-log server!
+    let lag_driver = DistributedBftDriver::new(
+        Arc::clone(&lag_engine),
+        mixed_peers,
+        Some(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let replayed = lag_driver.sync_from_peers().await.unwrap();
+    assert_eq!(
+        replayed as u64,
+        nodes[0].engine.bft_replica_state().unwrap().current_epoch_seq,
+        "H2: sync_from_peers MUST skip Byzantine 100-entry forged peer and catch up from honest peers"
+    );
+    let _ = bad_tx.send(true);
+
+    // Continue C3: evict melt tx from L1 mempool and advance consensus clock past melt_timeout_secs!
+    let active_batches = nodes[0].engine.list_active_melt_batches().unwrap();
+    assert_eq!(active_batches.len(), 1);
+    assert!(rpc.evict_from_mempool(&active_batches[0].l1_txid));
+
+    let future_ts = nodes[0].engine.info().unwrap().epoch_timestamp + 90_000;
+    for node in &nodes {
+        node.engine
+            .set_consensus_timestamp_for_test(future_ts)
+            .unwrap();
+    }
+
+    // `tick_distributed_melts` detects timeout -> ProposeAntiZombieSweep -> 3-of-4 partial SQIsign sweep -> submit!
+    let rep_az = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    assert_eq!(rep_az.batches_invalidating, 1);
+    assert_eq!(rep_az.batches_refunded, 0);
+
+    // Mine anti-zombie sweep tx to Devnet standard confirmations (2 blocks) -> RefundMeltBatch!
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(2);
+    let rep_ref = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    assert_eq!(rep_ref.batches_refunded, 1);
+
+    for node in &nodes {
+        let mq_done = node.engine.get_melt_quote(&melt_q.quote_id).unwrap();
+        assert_eq!(mq_done.state, MeltState::Refunded);
+    }
+
+    // --- 5. H3: Byzantine peer returning validly signed `confirmations = 0` DepositObservation MUST NOT block deposits! ---
+    let mq_h3: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[0].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 75_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_v, dep_h3) = parse_bech32m_for_network(&mq_h3.address, Network::Devnet).unwrap();
+    let (dep_txid_h3, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_h3, 75_000)]);
+    rpc.mine_empty_blocks(3);
+
+    // Pick the expected leader for the next epoch as the honest driver, and replace a non-leader
+    // peer with our Byzantine `confirmations = 0` peer so the 3 honest nodes form a 3-of-4 quorum!
+    let h3_next_seq = nodes[0]
+        .engine
+        .bft_replica_state()
+        .unwrap()
+        .current_epoch_seq
+        + 1;
+    let h3_leader_gid = nodes[0].engine.expected_leader(h3_next_seq, 0);
+    let h3_leader_idx = nodes
+        .iter()
+        .position(|n| n.guardian_id == h3_leader_gid)
+        .unwrap();
+    let h3_byz_idx = nodes
+        .iter()
+        .position(|n| n.guardian_id != h3_leader_gid)
+        .unwrap();
+    let h3_byz_gid = nodes[h3_byz_idx].guardian_id;
+
+    // Build a validly ML-DSA-65 signed DepositObservation from `h3_byz_gid` claiming `confirmations = 0`!
+    let mut zero_conf_obs = DepositObservation {
+        federation_id: fed_id,
+        quote_id: mq_h3.quote_id.clone(),
+        l1_txid: dep_txid_h3,
+        confirmed_grains: 75_000,
+        confirmations: 0,
+        guardian_id: h3_byz_gid,
+        sig: Vec::new(),
+    };
+    zero_conf_obs.sig = nodes[h3_byz_idx]
+        .engine
+        .quorum()
+        .sign_local_digest(&zero_conf_obs.digest())
+        .unwrap()
+        .signature;
+
+    let byz_dep_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let byz_dep_url = format!("http://{}", byz_dep_listener.local_addr().unwrap());
+    let (byz_dep_tx, byz_dep_rx) = watch::channel(false);
+    let byz_obs_vec = Arc::new(vec![zero_conf_obs]);
+    let byz_dep_router = Router::new().route(
+        "/internal/v1/bft/deposit-obs",
+        get(move || {
+            let v = Arc::clone(&byz_obs_vec);
+            async move { Json((*v).clone()) }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = serve_listener(byz_dep_listener, byz_dep_router, byz_dep_rx).await;
+    });
+
+    // Driver using `h3_leader_idx` with `h3_byz_gid` pointed at the `confirmations = 0` Byzantine peer.
+    let mut h3_peers = peer_url_map.clone();
+    h3_peers.insert(h3_byz_gid, byz_dep_url);
+    let h3_driver = DistributedBftDriver::new(
+        Arc::clone(&nodes[h3_leader_idx].engine),
+        h3_peers,
+        Some(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let h3_rep = h3_driver.tick_distributed_deposits().await.unwrap();
+    assert_eq!(
+        h3_rep.quotes_confirmed, 1,
+        "H3: Byzantine peer's validly signed confirmations=0 observation MUST be filtered out before grouping"
+    );
+    let _ = byz_dep_tx.send(true);
+    // Catch up the node that was bypassed during H3 so all 4 nodes are at the exact same epoch_seq before M4.
+    let _ = nodes[h3_byz_idx].driver.sync_from_peers().await.unwrap();
+
+    // --- 6. M4: Blackholed peer (accepts TCP, sleeps forever) MUST NOT stall 3-of-4 quorum! ---
+    let blackhole_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let blackhole_url = format!("http://{}", blackhole_listener.local_addr().unwrap());
+    let blackhole_task = tokio::spawn(async move {
+        while let Ok((_sock, _)) = blackhole_listener.accept().await {
+            tokio::spawn(async move {
+                // Hold connection open silently without replying.
+                tokio::time::sleep(Duration::from_secs(30)).await;
+                let _ = _sock;
+            });
+        }
+    });
+
+    // Pick a node that IS the expected leader for the next epoch so it fans out directly to the blackhole peer!
+    let next_seq = nodes[0]
+        .engine
+        .bft_replica_state()
+        .unwrap()
+        .current_epoch_seq
+        + 1;
+    let next_leader_gid = nodes[0].engine.expected_leader(next_seq, 0);
+    let leader_idx = nodes
+        .iter()
+        .position(|n| n.guardian_id == next_leader_gid)
+        .unwrap();
+    let victim_peer_gid = nodes
+        .iter()
+        .find(|n| n.guardian_id != next_leader_gid)
+        .unwrap()
+        .guardian_id;
+
+    let mut m4_peers = peer_url_map.clone();
+    m4_peers.insert(victim_peer_gid, blackhole_url);
+    // Give a long 8-second HTTP timeout; M4 early-break MUST complete well under 2 seconds!
+    let m4_driver = DistributedBftDriver::new(
+        Arc::clone(&nodes[leader_idx].engine),
+        m4_peers,
+        Some(Duration::from_secs(8)),
+    )
+    .unwrap();
+
+    let started = Instant::now();
+    let m4_out = m4_driver
+        .execute_create_mint_quote(&MintQuoteRequest {
+            amount_grains: 33_000,
+        })
+        .await
+        .unwrap();
+    let elapsed = started.elapsed();
+    assert!(matches!(
+        m4_out,
+        scruple_mint_fed::BftActionOutcome::MintQuote(_)
+    ));
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "M4: blackholed peer stalled quorum for {elapsed:?} (expected < 2s with 8s peer timeout)"
+    );
+    blackhole_task.abort();
 
     for node in &nodes {
         let _ = node.shutdown_tx.send(true);

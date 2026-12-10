@@ -15,10 +15,13 @@ pub use background::{
     BackgroundTaskHandles,
 };
 pub use bft_driver::{
-    ClockSampleResponse, CommitRequest, DistributedBftDriver, DistributedDepositReport,
-    DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest, MeltSigRequest,
-    TxObsRequest, ViewChangeResponse, DEFAULT_LOG_SYNC_BATCH, DEFAULT_PEER_TIMEOUT,
-    PEER_TAG_FORWARD, PEER_TAG_MELT_SIG_REQ, PEER_TAG_TX_OBS_REQ,
+    peer_auth_header_digest, ClockSampleResponse, CommitRequest, DistributedBftDriver,
+    DistributedDepositReport, DistributedMeltReport, FinalizeCommitQcRequest, ForwardActionRequest,
+    MeltSigRequest, ReplayCache, TxObsRequest, ViewChangeResponse, DEFAULT_LOG_SYNC_BATCH,
+    DEFAULT_LOG_SYNC_MAX_BYTES, DEFAULT_PEER_CONNECT_TIMEOUT, DEFAULT_PEER_TIMEOUT,
+    HEADER_BFT_GUARDIAN_ID, HEADER_BFT_NONCE, HEADER_BFT_SIG, HEADER_BFT_TIMESTAMP,
+    PEER_REPLAY_WINDOW_SECS, PEER_TAG_AUTH_HEADER, PEER_TAG_FORWARD, PEER_TAG_MELT_SIG_REQ,
+    PEER_TAG_TX_OBS_REQ,
 };
 pub use config::{
     assemble_federation_dir, init_federation_dir, init_guardian_dir, load_federation_auto,
@@ -30,7 +33,8 @@ pub use config::{
 pub use error::{codes as error_codes, ApiError, ApiJson, ErrorBody};
 pub use home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 pub use peer_router::{
-    build_peer_router, LogQuery, PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES, MAX_LOG_PAGE_LIMIT,
+    build_peer_router, ClockSampleQuery, LogQuery, PeerOkResponse, DEFAULT_PEER_MAX_BODY_BYTES,
+    MAX_LOG_PAGE_LIMIT,
 };
 pub use rate_limit::{BucketPolicy, IpRateLimiter, RateLimitClass, RateLimitConfig};
 pub use router::{

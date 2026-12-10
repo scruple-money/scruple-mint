@@ -22,7 +22,13 @@ use scruple_mint_api::{
     InitFederationParams, InitGuardianParams, PolicyOverrides, DEFAULT_EXPLORER_BASE_URL,
     FEDERATION_CONFIG_FILE,
 };
-use scruple_mint_fed::{HttpScrupleL1Rpc, ScrupleCashZkVerifier};
+use scruple_mint_fed::{
+    HttpScrupleL1Rpc, ScrupleCashZkVerifier, DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT,
+};
+
+const DEFAULT_HOT_CAP_GRAINS: u64 = 50_000_000_000;
+const DEFAULT_HOURLY_LIMIT_GRAINS: u64 = 5_000_000_000;
+const DEFAULT_DAILY_LIMIT_GRAINS: u64 = 25_000_000_000;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 enum CliNetwork {
@@ -95,17 +101,17 @@ struct Cli {
     #[arg(long, global = true)]
     threshold: Option<u8>,
 
-    /// Hot Payout Pool target cap in grains (default 500 XSL = 50,000,000,000 grains).
-    #[arg(long, default_value_t = 50_000_000_000, global = true)]
-    hot_cap: u64,
+    /// Hot Payout Pool target cap in grains (defaults to 500 XSL on init/assemble; preserved from federation.json on serve if omitted).
+    #[arg(long, global = true)]
+    hot_cap: Option<u64>,
 
-    /// Isolated Hot Signer rolling 1-hour outflow limit in grains.
-    #[arg(long, default_value_t = 5_000_000_000, global = true)]
-    hourly_limit: u64,
+    /// Isolated Hot Signer rolling 1-hour outflow limit in grains (defaults to 50 XSL on init/assemble; preserved on serve if omitted).
+    #[arg(long, global = true)]
+    hourly_limit: Option<u64>,
 
-    /// Isolated Hot Signer rolling 24-hour outflow limit in grains.
-    #[arg(long, default_value_t = 25_000_000_000, global = true)]
-    daily_limit: u64,
+    /// Isolated Hot Signer rolling 24-hour outflow limit in grains (defaults to 250 XSL on init/assemble; preserved on serve if omitted).
+    #[arg(long, global = true)]
+    daily_limit: Option<u64>,
 
     #[command(subcommand)]
     command: Commands,
@@ -144,10 +150,10 @@ enum Commands {
         #[arg(long)]
         public_out: PathBuf,
         /// Number of pre-derived Cold Reserve deposit pubkey slots to generate.
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = DEFAULT_COLD_HD_COUNT)]
         cold_hd_count: u32,
         /// Number of pre-derived Hot Payout Pool pubkey slots to generate.
-        #[arg(long, default_value_t = 64)]
+        #[arg(long, default_value_t = DEFAULT_HOT_HD_COUNT)]
         hot_hd_count: u32,
         /// Explicitly allow overwriting an existing local_guardian_key.json or --public-out file.
         #[arg(long, default_value_t = false)]
@@ -194,9 +200,13 @@ enum Commands {
         explorer_url: String,
         /// Optional dedicated private bind address for `/internal/v1/bft/*` peer-to-peer BFT traffic
         /// (e.g. WireGuard interface `10.10.0.1:4338`). If omitted in distributed mode, peer routes
-        /// are mounted alongside public routes on `--bind`.
+        /// are mounted alongside public routes on `--bind` (requires loopback `--bind` or `--allow-public-peer-routes`).
         #[arg(long)]
         peer_bind: Option<SocketAddr>,
+        /// Explicitly allow mounting `/internal/v1/bft/*` peer routes on a non-loopback `--bind`
+        /// when `--peer-bind` is omitted (not recommended; prefer a private WireGuard `--peer-bind`).
+        #[arg(long, default_value_t = false)]
+        allow_public_peer_routes: bool,
     },
     /// Print local federation info and solvency snapshot from --data-dir.
     Status,
@@ -308,9 +318,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                     threshold,
                     guardians_total,
                     base_url,
-                    hot_pool_cap_grains: cli.hot_cap,
-                    hot_hourly_rate_limit_grains: cli.hourly_limit,
-                    hot_daily_rate_limit_grains: cli.daily_limit,
+                    hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
+                    hot_hourly_rate_limit_grains: cli
+                        .hourly_limit
+                        .unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
+                    hot_daily_rate_limit_grains: cli
+                        .daily_limit
+                        .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
                     cold_pool_size: *cold_pool_size,
                     force: *force,
                 },
@@ -383,9 +397,13 @@ async fn run(cli: Cli) -> Result<(), String> {
                 AssembleFederationParams {
                     network,
                     threshold,
-                    hot_pool_cap_grains: cli.hot_cap,
-                    hot_hourly_rate_limit_grains: cli.hourly_limit,
-                    hot_daily_rate_limit_grains: cli.daily_limit,
+                    hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
+                    hot_hourly_rate_limit_grains: cli
+                        .hourly_limit
+                        .unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
+                    hot_daily_rate_limit_grains: cli
+                        .daily_limit
+                        .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
                     force: *force,
                 },
             )
@@ -442,17 +460,33 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::ResetCircuitBreaker => {
             let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
-            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
-            engine.reset_circuit_breaker().map_err(|e| e.to_string())?;
+            if loaded.distributed {
+                return Err(
+                    "reset-circuit-breaker cannot mutate local redb directly in distributed BFT mode; execute BftAction::ResetCircuitBreaker through guardian consensus"
+                        .into(),
+                );
+            }
+            loaded
+                .engine
+                .reset_circuit_breaker()
+                .map_err(|e| e.to_string())?;
             println!("{{\"circuit_breaker_tripped\": false}}");
             Ok(())
         }
         Commands::ResetFastConfs => {
             let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
-            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
-            engine
+            if loaded.distributed {
+                return Err(
+                    "reset-fast-confs cannot mutate local redb directly in distributed BFT mode; execute BftAction::ResetFastConfs through guardian consensus"
+                        .into(),
+                );
+            }
+            loaded
+                .engine
                 .reset_fast_confirmations_pause()
                 .map_err(|e| e.to_string())?;
             println!("{{\"fast_confirmations_paused\": false}}");
@@ -460,8 +494,15 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::PruneTrees { tree_id } => {
             let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
-            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
+            if loaded.distributed {
+                return Err(
+                    "prune-trees cannot mutate local redb directly in distributed BFT mode; execute BftAction::PruneTree through guardian consensus"
+                        .into(),
+                );
+            }
+            let engine = loaded.engine;
             let mut snapshots = Vec::new();
             if let Some(tid) = tree_id {
                 snapshots.push(engine.prune_sunset_tree(*tid).map_err(|e| e.to_string())?);
@@ -484,9 +525,16 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
         Commands::RotateTree { force } => {
             let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
-            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
-            let rotated = engine
+            if loaded.distributed {
+                return Err(
+                    "rotate-tree cannot mutate local redb directly in distributed BFT mode; execute BftAction::RotateTree through guardian consensus"
+                        .into(),
+                );
+            }
+            let rotated = loaded
+                .engine
                 .maybe_rotate_active_tree(*force)
                 .map_err(|e| e.to_string())?;
             let out = serde_json::json!({ "new_active_tree_id": rotated });
@@ -506,9 +554,16 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .try_into()
                 .map_err(|_| "target_fed_id must be 32 bytes (64 hex chars)".to_string())?;
             let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
-            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
-            engine
+            if loaded.distributed {
+                return Err(
+                    "enter-migrating cannot mutate local redb directly in distributed BFT mode; execute BftAction::EnterMigrating through guardian consensus"
+                        .into(),
+                );
+            }
+            loaded
+                .engine
                 .enter_migrating_mode(target, *deadline_unix)
                 .map_err(|e| e.to_string())?;
             let out = serde_json::json!({
@@ -529,6 +584,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             auto_init,
             explorer_url,
             peer_bind,
+            allow_public_peer_routes,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
                 let (threshold, guardians_total) =
@@ -541,10 +597,14 @@ async fn run(cli: Cli) -> Result<(), String> {
                         threshold,
                         guardians_total,
                         base_url: format!("http://{}", cli.bind),
-                        hot_pool_cap_grains: cli.hot_cap,
-                        hot_hourly_rate_limit_grains: cli.hourly_limit,
-                        hot_daily_rate_limit_grains: cli.daily_limit,
-                        cold_pool_size: 64,
+                        hot_pool_cap_grains: cli.hot_cap.unwrap_or(DEFAULT_HOT_CAP_GRAINS),
+                        hot_hourly_rate_limit_grains: cli
+                            .hourly_limit
+                            .unwrap_or(DEFAULT_HOURLY_LIMIT_GRAINS),
+                        hot_daily_rate_limit_grains: cli
+                            .daily_limit
+                            .unwrap_or(DEFAULT_DAILY_LIMIT_GRAINS),
+                        cold_pool_size: DEFAULT_COLD_HD_COUNT,
                         force: false,
                     },
                 )
@@ -552,13 +612,27 @@ async fn run(cli: Cli) -> Result<(), String> {
             }
 
             let rpc = HttpScrupleL1Rpc::new(rpc_url.clone(), rpc_cookie);
+            // H6: Pass `Option<u64>` directly so `serve` NEVER overwrites custom limits saved in `federation.json`!
             let overrides = PolicyOverrides {
-                hot_pool_cap_grains: Some(cli.hot_cap),
-                hot_hourly_rate_limit_grains: Some(cli.hourly_limit),
-                hot_daily_rate_limit_grains: Some(cli.daily_limit),
+                hot_pool_cap_grains: cli.hot_cap,
+                hot_hourly_rate_limit_grains: cli.hourly_limit,
+                hot_daily_rate_limit_grains: cli.daily_limit,
             };
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), Some(overrides))
                 .map_err(|e| e.to_string())?;
+
+            // C4: Refuse to merge `/internal/v1/bft/*` onto a non-loopback public `--bind`
+            // unless the operator explicitly sets `--allow-public-peer-routes`!
+            if loaded.distributed
+                && peer_bind.is_none()
+                && !cli.bind.ip().is_loopback()
+                && !*allow_public_peer_routes
+            {
+                return Err(format!(
+                    "refusing to expose `/internal/v1/bft/*` peer routes on non-loopback `--bind {}` without `--peer-bind`; bind peer traffic to a private WireGuard/LAN address with `--peer-bind <IP:PORT>` (or pass `--allow-public-peer-routes` to override)",
+                    cli.bind
+                ));
+            }
             let engine = Arc::new(loaded.engine);
 
             let api_cfg = ApiConfig {

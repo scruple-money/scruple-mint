@@ -1,7 +1,7 @@
 //! Persistent federation initialization and daemon bootstrap helpers for `scruple-mint`.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,10 +17,10 @@ use scruple_cash_core::{
     MintLimits, Network, PK_LEN, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_mint_fed::{
-    build_single_guardian_setup, generate_local_guardian_keys, FedError, FedResult, FedStorage,
-    FederationConfig, FederationEngine, GuardianBftKeypair, GuardianPublicBundle, GuardianQuorum,
-    HotSignerPolicy, LocalGuardianSecretFile, ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager,
-    COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    build_single_guardian_setup, generate_local_guardian_keys, transpose_pubkey_batches, FedError,
+    FedResult, FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair,
+    GuardianPublicBundle, GuardianQuorum, HotSignerPolicy, LocalGuardianSecretFile,
+    ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
 };
 
 pub const FEDERATION_CONFIG_FILE: &str = "federation.json";
@@ -194,10 +194,16 @@ fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> FedResult<()> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| FedError::Storage(e.to_string()))?;
     }
-    let tmp = path.with_extension("tmp");
+    let rand_suffix = OsRng.next_u64();
+    let pid = std::process::id();
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("scruple-mint");
+    let tmp = path.with_file_name(format!(".{file_name}.{pid}.{rand_suffix:016x}.tmp"));
     {
         let mut opts = OpenOptions::new();
-        opts.create(true).write(true).truncate(true);
+        opts.create_new(true).write(true);
         #[cfg(unix)]
         if secret {
             use std::os::unix::fs::OpenOptionsExt;
@@ -221,6 +227,12 @@ fn write_file_atomic(path: &Path, bytes: &[u8], secret: bool) -> FedResult<()> {
             .map_err(|e| FedError::Storage(e.to_string()))?;
     }
     fs::rename(&tmp, path).map_err(|e| FedError::Storage(e.to_string()))?;
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        if let Ok(dir_fd) = File::open(parent) {
+            let _ = dir_fd.sync_all();
+        }
+    }
     Ok(())
 }
 
@@ -535,32 +547,16 @@ pub fn assemble_federation_dir(
 
     let fed_id = compute_federation_id(params.threshold, n, SUITE_PQ_STARK_BLAKE3, &descriptors)?;
 
-    let min_cold = bundles
-        .iter()
-        .map(|b| b.cold_pubkey_batch.len())
-        .min()
-        .unwrap_or(0);
-    let min_hot = bundles
-        .iter()
-        .map(|b| b.hot_pubkey_batch.len())
-        .min()
-        .unwrap_or(0);
-    let mut cold_pubkey_batches = BTreeMap::new();
-    for idx in 0..min_cold {
-        let hex_pks: Vec<String> = bundles
-            .iter()
-            .map(|b| hex::encode(b.cold_pubkey_batch[idx]))
-            .collect();
-        cold_pubkey_batches.insert(idx as u32, hex_pks);
-    }
-    let mut hot_pubkey_batches = BTreeMap::new();
-    for idx in 0..min_hot {
-        let hex_pks: Vec<String> = bundles
-            .iter()
-            .map(|b| hex::encode(b.hot_pubkey_batch[idx]))
-            .collect();
-        hot_pubkey_batches.insert(idx as u32, hex_pks);
-    }
+    // H6: Use shared `transpose_pubkey_batches` (curve-validates EVERY pre-derived Cold & Hot pubkey!).
+    let (raw_cold_batches, raw_hot_batches) = transpose_pubkey_batches(&bundles)?;
+    let cold_pubkey_batches: BTreeMap<u32, Vec<String>> = raw_cold_batches
+        .into_iter()
+        .map(|(idx, pks)| (idx, pks.into_iter().map(hex::encode).collect()))
+        .collect();
+    let hot_pubkey_batches: BTreeMap<u32, Vec<String>> = raw_hot_batches
+        .into_iter()
+        .map(|(idx, pks)| (idx, pks.into_iter().map(hex::encode).collect()))
+        .collect();
     let peer_urls: BTreeMap<u8, String> = bundles
         .iter()
         .map(|b| (b.guardian_id, b.peer_url.trim_end_matches('/').to_string()))
@@ -710,6 +706,7 @@ pub fn load_federation_auto<R: ScrupleL1Rpc>(
             local_secret.guardian_id,
             *local_hot_seed,
         )?;
+        vault_keys.validate_all_pubkey_batches()?;
         (quorum, vault_keys)
     } else {
         let keys_bytes = fs::read(data_dir.join(GUARDIAN_KEYS_FILE))

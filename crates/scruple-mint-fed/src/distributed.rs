@@ -34,6 +34,10 @@ pub const BFT_TAG_TX_CONFIRM_OBS: u8 = 0x06;
 pub const BFT_TAG_MELT_PARTIAL_SIG: u8 = 0x07;
 pub const BFT_TAG_CLOCK_SAMPLE: u8 = 0x08;
 pub const BFT_TAG_EPOCH_CHAIN: u8 = 0x09;
+pub const BFT_TAG_ACTION: u8 = 0x0A;
+
+/// Maximum forward view jump accepted in a single view-change quorum (prevents `u64::MAX` bombs).
+pub const MAX_VIEW_JUMP: u64 = 16;
 
 /// Compute a canonical domain-separated BLAKE3 digest for a distributed BFT protocol message:
 /// `BLAKE3("scruple-ecash-bft-msg-v1" || u8(sub_tag) || payload_bytes)`.
@@ -44,10 +48,18 @@ pub fn bft_msg_digest(sub_tag: u8, payload: &[u8]) -> Hash32 {
     blake3_domain(DOMAIN_BFT_MSG, &buf)
 }
 
-/// Compute the canonical digest for a guardian's signed clock sample in `BftAction::AdvanceClock`.
-pub fn clock_sample_digest(federation_id: &Hash32, guardian_id: u8, timestamp_unix: u64) -> Hash32 {
-    let mut buf = Vec::with_capacity(32 + 1 + 8);
+/// Compute the canonical digest for a guardian's signed clock sample in `BftAction::AdvanceClock`,
+/// bound strictly to `(federation_id, epoch_seq, guardian_id, timestamp_unix)` so old high clock
+/// samples can never be replayed across consecutive epochs.
+pub fn clock_sample_digest(
+    federation_id: &Hash32,
+    epoch_seq: u64,
+    guardian_id: u8,
+    timestamp_unix: u64,
+) -> Hash32 {
+    let mut buf = Vec::with_capacity(32 + 8 + 1 + 8);
     buf.extend_from_slice(federation_id);
+    buf.extend_from_slice(&epoch_seq.to_le_bytes());
     buf.push(guardian_id);
     buf.extend_from_slice(&timestamp_unix.to_le_bytes());
     bft_msg_digest(BFT_TAG_CLOCK_SAMPLE, &buf)
@@ -263,6 +275,16 @@ pub enum BftAction {
         confirmations: u64,
         observations: Vec<TxConfirmObservation>,
     },
+    /// Propose a deterministic anti-zombie Hot Pool self-spend invalidating `batch.spent_inputs[0]`
+    /// before any timed-out melt batch can transition to `RefundMeltBatch`.
+    ProposeAntiZombieSweep {
+        batch_id: String,
+        invalidation_txid: Hash32,
+        inputs: Vec<PartialInput>,
+        outputs: Vec<Output>,
+        fee_grains: u64,
+        unsigned_tx_bytes: Vec<u8>,
+    },
     RefundMeltBatch {
         batch_id: String,
         invalidation_txid: Hash32,
@@ -297,9 +319,20 @@ pub enum BftActionOutcome {
     SwapResponse(SwapResponse),
     MeltQuote(MeltQuote),
     MeltResponse(MeltResponse),
-    MeltBatchProposed { batch_id: String, l1_txid: Hash32 },
-    ClockAdvanced { epoch_timestamp: u64 },
-    TreeRotated { new_active_tree_id: Option<u32> },
+    MeltBatchProposed {
+        batch_id: String,
+        l1_txid: Hash32,
+    },
+    AntiZombieSweepProposed {
+        batch_id: String,
+        invalidation_txid: Hash32,
+    },
+    ClockAdvanced {
+        epoch_timestamp: u64,
+    },
+    TreeRotated {
+        new_active_tree_id: Option<u32>,
+    },
     TreePruned(PrunedTreeSnapshot),
     Applied,
 }
@@ -328,28 +361,83 @@ pub struct BftProposal {
     pub proposer_id: u8,
     pub epoch_timestamp: u64,
     pub action: BftAction,
+    /// Optional highest-view `PrepareQc` justifying a re-proposal after a view change (`view > 0`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_qc: Option<PrepareQc>,
+    /// Canonical `action_digest` committed by `high_qc` (independent of `view` and `proposer_id`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub high_qc_action_digest: Option<Hash32>,
     pub proposer_sig: Vec<u8>,
 }
 
 impl BftProposal {
-    /// Canonical BLAKE3 proposal digest committed by `proposer_sig`, `PrepareVote`, and `CommitVote`.
-    pub fn digest(&self) -> Hash32 {
+    /// Compute `(action_digest, envelope_digest)` in a single canonical serialization pass.
+    ///
+    /// - `action_digest` commits `(federation_id, epoch_seq, prev_epoch_hash, epoch_timestamp, action)`
+    ///   and is **strictly independent of `view`, `proposer_id`, and `high_qc`** so a higher-view
+    ///   leader re-proposing the same locked action matches `locked_action_digest` without deadlocking!
+    /// - `envelope_digest` binds `(action_digest, view, proposer_id, high_qc)` for `proposer_sig`,
+    ///   `PrepareVote`, and `CommitVote`.
+    pub fn digests(&self) -> (Hash32, Hash32) {
         let action_json =
             serde_json::to_vec(&self.action).expect("BftAction serialization is infallible");
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32 + 1 + 8 + 4 + action_json.len());
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
-        buf.extend_from_slice(&self.view.to_le_bytes());
-        buf.extend_from_slice(&self.prev_epoch_hash);
-        buf.push(self.proposer_id);
-        buf.extend_from_slice(&self.epoch_timestamp.to_le_bytes());
-        buf.extend_from_slice(&(action_json.len() as u32).to_le_bytes());
-        buf.extend_from_slice(&action_json);
-        bft_msg_digest(BFT_TAG_PROPOSAL, &buf)
+        let mut action_buf = Vec::with_capacity(32 + 8 + 32 + 8 + 4 + action_json.len());
+        action_buf.extend_from_slice(&self.federation_id);
+        action_buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
+        action_buf.extend_from_slice(&self.prev_epoch_hash);
+        action_buf.extend_from_slice(&self.epoch_timestamp.to_le_bytes());
+        action_buf.extend_from_slice(&(action_json.len() as u32).to_le_bytes());
+        action_buf.extend_from_slice(&action_json);
+        let action_digest = bft_msg_digest(BFT_TAG_ACTION, &action_buf);
+
+        let mut env_buf = Vec::with_capacity(32 + 8 + 1 + 1 + 8 + 32 + 32);
+        env_buf.extend_from_slice(&action_digest);
+        env_buf.extend_from_slice(&self.view.to_le_bytes());
+        env_buf.push(self.proposer_id);
+        match (&self.high_qc, &self.high_qc_action_digest) {
+            (Some(qc), Some(ad)) => {
+                env_buf.push(1);
+                env_buf.extend_from_slice(&qc.view.to_le_bytes());
+                env_buf.extend_from_slice(&qc.proposal_hash);
+                env_buf.extend_from_slice(ad);
+            }
+            (Some(qc), None) => {
+                env_buf.push(2);
+                env_buf.extend_from_slice(&qc.view.to_le_bytes());
+                env_buf.extend_from_slice(&qc.proposal_hash);
+            }
+            _ => env_buf.push(0),
+        }
+        let envelope_digest = bft_msg_digest(BFT_TAG_PROPOSAL, &env_buf);
+        (action_digest, envelope_digest)
+    }
+
+    /// View-independent digest of the proposed state transition for `PrepareLock` safety.
+    pub fn action_digest(&self) -> Hash32 {
+        self.digests().0
+    }
+
+    /// Canonical BLAKE3 proposal envelope digest committed by `proposer_sig`, `PrepareVote`, and `CommitVote`.
+    pub fn envelope_digest(&self) -> Hash32 {
+        self.digests().1
+    }
+
+    /// Alias for [`Self::envelope_digest`].
+    pub fn digest(&self) -> Hash32 {
+        self.envelope_digest()
     }
 
     pub fn verify_proposer_sig(&self, quorum: &GuardianQuorum) -> FedResult<()> {
-        quorum.verify_single_sig(self.proposer_id, &self.digest(), &self.proposer_sig)
+        let env = self.envelope_digest();
+        self.verify_proposer_sig_with_digest(quorum, &env)
+    }
+
+    pub fn verify_proposer_sig_with_digest(
+        &self,
+        quorum: &GuardianQuorum,
+        envelope_digest: &Hash32,
+    ) -> FedResult<()> {
+        quorum.verify_single_sig(self.proposer_id, envelope_digest, &self.proposer_sig)
     }
 }
 
@@ -557,14 +645,18 @@ pub struct ViewChangeMsg {
     pub new_view: u64,
     pub locked_view: u64,
     pub locked_proposal_hash: Option<Hash32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_action_digest: Option<Hash32>,
     pub locked_prepare_qc: Option<PrepareQc>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub locked_proposal: Option<Box<BftProposal>>,
     pub sender_id: u8,
     pub sig: Vec<u8>,
 }
 
 impl ViewChangeMsg {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 8 + 1 + 32);
+        let mut buf = Vec::with_capacity(32 + 8 + 8 + 8 + 1 + 32 + 1 + 32);
         buf.extend_from_slice(&self.federation_id);
         buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
         buf.extend_from_slice(&self.new_view.to_le_bytes());
@@ -576,12 +668,118 @@ impl ViewChangeMsg {
             }
             None => buf.push(0),
         }
+        match &self.locked_action_digest {
+            Some(ad) => {
+                buf.push(1);
+                buf.extend_from_slice(ad);
+            }
+            None => buf.push(0),
+        }
         bft_msg_digest(BFT_TAG_VIEW_CHANGE, &buf)
     }
 
     pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
         quorum.verify_single_sig(self.sender_id, &self.digest(), &self.sig)
     }
+}
+
+/// Highest verified `PrepareQc` extracted from `>= M` valid [`ViewChangeMsg`]s.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VerifiedHighQc {
+    pub prepare_qc: PrepareQc,
+    pub action_digest: Hash32,
+    pub proposal: Option<BftProposal>,
+}
+
+/// Verify `>= M` distinct valid [`ViewChangeMsg`]s for `(expected_epoch_seq, new_view)` with
+/// bounded forward jump (`current_view < new_view <= current_view + MAX_VIEW_JUMP`), returning the
+/// highest-`locked_view` valid `PrepareQc` (if any) that the new leader MUST re-propose!
+pub fn verify_view_change_quorum(
+    quorum: &GuardianQuorum,
+    federation_id: &Hash32,
+    expected_epoch_seq: u64,
+    current_view: u64,
+    new_view: u64,
+    msgs: &[ViewChangeMsg],
+) -> FedResult<Option<VerifiedHighQc>> {
+    if new_view <= current_view || new_view > current_view.saturating_add(MAX_VIEW_JUMP) {
+        return Err(FedError::Quorum(format!(
+            "view-change target {new_view} outside allowed range ({current_view}..={})",
+            current_view.saturating_add(MAX_VIEW_JUMP)
+        )));
+    }
+    let mut valid_senders = BTreeSet::new();
+    let mut best_qc: Option<VerifiedHighQc> = None;
+
+    for msg in msgs {
+        if &msg.federation_id != federation_id
+            || msg.epoch_seq != expected_epoch_seq
+            || msg.new_view != new_view
+            || valid_senders.contains(&msg.sender_id)
+        {
+            continue;
+        }
+        if msg.verify(quorum).is_err() {
+            continue;
+        }
+        valid_senders.insert(msg.sender_id);
+
+        if let (Some(qc), Some(prop_hash), Some(action_digest)) = (
+            &msg.locked_prepare_qc,
+            &msg.locked_proposal_hash,
+            &msg.locked_action_digest,
+        ) {
+            if msg.locked_view < new_view
+                && qc
+                    .verify(
+                        quorum,
+                        federation_id,
+                        expected_epoch_seq,
+                        msg.locked_view,
+                        prop_hash,
+                    )
+                    .is_ok()
+            {
+                let verified_proposal = msg.locked_proposal.as_ref().and_then(|p| {
+                    let (ad, env) = p.digests();
+                    if &ad == action_digest
+                        && &env == prop_hash
+                        && p.epoch_seq == expected_epoch_seq
+                        && p.view == msg.locked_view
+                    {
+                        Some((**p).clone())
+                    } else {
+                        None
+                    }
+                });
+                let take = match &best_qc {
+                    None => true,
+                    Some(cur) => {
+                        qc.view > cur.prepare_qc.view
+                            || (qc.view == cur.prepare_qc.view
+                                && cur.proposal.is_none()
+                                && verified_proposal.is_some())
+                    }
+                };
+                if take {
+                    best_qc = Some(VerifiedHighQc {
+                        prepare_qc: qc.clone(),
+                        action_digest: *action_digest,
+                        proposal: verified_proposal,
+                    });
+                }
+            }
+        }
+    }
+
+    if valid_senders.len() < quorum.threshold as usize {
+        return Err(FedError::Quorum(format!(
+            "view-change quorum requires >= {} valid ViewChangeMsgs, got {}",
+            quorum.threshold,
+            valid_senders.len()
+        )));
+    }
+    Ok(best_qc)
 }
 
 /// Committed BFT consensus log entry stored in `BFT_LOG_TABLE` for deterministic catch-up replay.
@@ -604,8 +802,12 @@ pub struct BftReplicaState {
     pub current_epoch_seq: u64,
     pub current_view: u64,
     pub locked_proposal_hash: Option<Hash32>,
+    #[serde(default)]
+    pub locked_action_digest: Option<Hash32>,
     pub locked_view: u64,
     pub locked_prepare_qc: Option<PrepareQc>,
+    #[serde(default)]
+    pub locked_proposal: Option<Box<BftProposal>>,
     pub last_epoch_hash: Hash32,
     pub voted_prepare: Option<(u64, u64, Hash32)>,
 }
@@ -616,8 +818,10 @@ impl BftReplicaState {
             current_epoch_seq: 0,
             current_view: 0,
             locked_proposal_hash: None,
+            locked_action_digest: None,
             locked_view: 0,
             locked_prepare_qc: None,
+            locked_proposal: None,
             last_epoch_hash: genesis_epoch_hash(federation_id),
             voted_prepare: None,
         }

@@ -13,8 +13,9 @@ use zeroize::Zeroizing;
 use scruple_cash_core::{
     check_signature_hints_fast, derive_multisig_keypair, derive_multisig_pubkey,
     format_address_bech32m, multisig_address_hash, sign_message, validate_bft_quorum_numbers,
-    verify_signature, GuardianDescriptor, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1,
-    DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, PK_LEN, SIG_LEN,
+    validate_public_key_curve, verify_signature, GuardianDescriptor, Hash32, Network,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS,
+    PK_LEN, SIG_LEN,
 };
 
 use crate::bft::{GuardianBftKeypair, GuardianQuorum};
@@ -33,21 +34,18 @@ pub const HOT_POOL_ACCOUNT: u32 = 1;
 /// Maximum melt payout outputs per L1 batch transaction (63 payouts + 1 Hot Pool change = 64).
 pub const MAX_MELTS_PER_BATCH: usize = MAX_STANDARD_TX_OUTPUTS - 1;
 
+/// Recommended default Cold Reserve HD pubkey batch size for distributed guardian ceremonies.
+pub const DEFAULT_COLD_HD_COUNT: u32 = 64;
+
+/// Recommended default Hot Payout Pool HD pubkey batch size for distributed guardian ceremonies.
+pub const DEFAULT_HOT_HD_COUNT: u32 = 512;
+
 /// Vault custody tier.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VaultTier {
     ColdReserve,
     HotPayoutPool,
-}
-
-impl VaultTier {
-    pub const fn hd_account(self) -> u32 {
-        match self {
-            Self::ColdReserve => COLD_VAULT_ACCOUNT,
-            Self::HotPayoutPool => HOT_POOL_ACCOUNT,
-        }
-    }
 }
 
 /// Derived deterministic `xsl2:` vault address slot.
@@ -280,21 +278,33 @@ impl VaultKeyManager {
         self.local_hot_signer.as_ref().map(|(id, _)| *id)
     }
 
-    /// Register an additional pre-derived Hot Payout Pool pubkey batch for `index`.
-    pub fn register_hot_pubkey_batch(
-        &mut self,
-        index: u32,
-        pubkeys: Vec<[u8; PK_LEN]>,
-    ) -> FedResult<DerivedVaultAddress> {
-        if pubkeys.len() != self.guardians_total as usize {
-            return Err(FedError::InvalidRequest(format!(
-                "expected {} hot pubkeys, got {}",
-                self.guardians_total,
-                pubkeys.len()
-            )));
+    /// Curve-validate EVERY pre-derived Cold Reserve and Hot Payout Pool SQIsign public key across
+    /// all indices `0..len` (not just index 0!) and verify each batch has `guardians_total`
+    /// distinct valid keys.
+    pub fn validate_all_pubkey_batches(&self) -> FedResult<()> {
+        for (tier_name, batches) in [
+            ("cold", &self.cold_pubkey_batches),
+            ("hot", &self.hot_pubkey_batches),
+        ] {
+            for (&idx, pks) in batches {
+                if pks.len() != self.guardians_total as usize {
+                    return Err(FedError::InvalidRequest(format!(
+                        "{tier_name} pubkey batch index {idx} has {} keys, expected {}",
+                        pks.len(),
+                        self.guardians_total
+                    )));
+                }
+                for (pos, pk) in pks.iter().enumerate() {
+                    if *pk == [0u8; PK_LEN] || validate_public_key_curve(pk).is_err() {
+                        return Err(FedError::InvalidRequest(format!(
+                            "invalid supersingular SQIsign curve for {tier_name} pubkey at index {idx}, guardian pos {pos}"
+                        )));
+                    }
+                }
+                let _ = MultisigDescriptor::new(self.threshold, pks.clone())?;
+            }
         }
-        self.hot_pubkey_batches.insert(index, pubkeys);
-        self.derive_address(VaultTier::HotPayoutPool, index)
+        Ok(())
     }
 
     /// Produce ONLY this guardian's 176-byte SQIsign partial signature(s) for a canonical unsigned
@@ -761,73 +771,21 @@ impl IsolatedHotSigner {
         change_address: &DerivedVaultAddress,
         vault_keys: &VaultKeyManager,
     ) -> FedResult<SignedMeltBatch> {
-        if let Some(reason) = &self.circuit_breaker_reason {
-            return Err(FedError::CircuitBreakerTripped(reason.clone()));
-        }
-        if approved_melts.is_empty() {
-            return Err(FedError::InvalidRequest("empty melt batch".into()));
-        }
-        if approved_melts.len() > MAX_MELTS_PER_BATCH {
-            return Err(FedError::InvalidRequest(format!(
-                "melt batch size {} exceeds MAX_MELTS_PER_BATCH ({MAX_MELTS_PER_BATCH})",
-                approved_melts.len()
-            )));
-        }
-
-        // 1. Verify global conservation invariant (zero deficit).
-        if !conservation.is_solvent() {
-            return Err(self.trip(format!(
-                "global conservation invariant violated: deficit {} grains (vault={} < liabilities={})",
-                conservation.deficit_grains(),
-                conservation.total_confirmed_vault_grains(),
-                conservation.outstanding_liabilities_grains()
-            )));
-        }
-
-        // 2. Verify every melt payout is STARK-verified with locked nullifiers & >= DUST_FLOOR.
-        let mut total_payout = 0u64;
+        self.prune_outflow_log(now_unix);
+        let total_payout =
+            match self.check_melt_batch_policy(now_unix, conservation, approved_melts, true) {
+                Ok(total) => total,
+                Err(FedError::PolicyViolation(reason)) => return Err(self.trip(reason)),
+                Err(other) => return Err(other),
+            };
         let mut total_fee_reserve = 0u64;
         for m in approved_melts {
-            if !m.nullifiers_locked {
-                return Err(self.trip(format!(
-                    "melt {} missing locked nullifiers in PENDING_NULLIFIERS_TABLE",
-                    m.quote_id
-                )));
-            }
-            if m.bind_digest == [0u8; 32] {
-                return Err(self.trip(format!("melt {} has zero bind_digest", m.quote_id)));
-            }
-            if m.payout_amount_grains < DUST_FLOOR {
-                return Err(self.trip(format!(
-                    "melt {} payout {} below DUST_FLOOR {DUST_FLOOR}",
-                    m.quote_id, m.payout_amount_grains
-                )));
-            }
-            total_payout = total_payout
-                .checked_add(m.payout_amount_grains)
-                .ok_or_else(|| self.trip("melt batch payout overflow"))?;
             total_fee_reserve = total_fee_reserve
                 .checked_add(m.fee_reserve_grains)
                 .ok_or_else(|| self.trip("melt batch fee_reserve overflow"))?;
         }
 
-        // 3. Enforce Hot Pool hourly and daily outflow rate limits.
-        self.prune_outflow_log(now_unix);
-        let (hourly, daily) = self.rolling_outflows(now_unix);
-        if hourly.saturating_add(total_payout) > self.policy.hot_hourly_rate_limit_grains {
-            return Err(self.trip(format!(
-                "hot hourly outflow rate limit exceeded: {} + {} > {}",
-                hourly, total_payout, self.policy.hot_hourly_rate_limit_grains
-            )));
-        }
-        if daily.saturating_add(total_payout) > self.policy.hot_daily_rate_limit_grains {
-            return Err(self.trip(format!(
-                "hot daily outflow rate limit exceeded: {} + {} > {}",
-                daily, total_payout, self.policy.hot_daily_rate_limit_grains
-            )));
-        }
-
-        // 4. Verify every input belongs strictly to Tier 2 Hot Payout Pool (never Cold Reserve!).
+        // Verify every input belongs strictly to Tier 2 Hot Payout Pool (never Cold Reserve!).
         for u in hot_inputs {
             if u.tier != VaultTier::HotPayoutPool {
                 return Err(
@@ -1509,19 +1467,16 @@ pub fn generate_local_guardian_keys_from_seeds(
     Ok((Zeroizing::new(cold_seed), secret_file, bundle))
 }
 
-/// Combine all `N` exchanged `GuardianPublicBundle`s + this server's `LocalGuardianSecretFile`
-/// into `(Vec<GuardianDescriptor>, GuardianQuorum, VaultKeyManager)` ready to construct a
-/// distributed single-key `FederationEngine`.
-pub fn build_single_guardian_setup(
-    network: Network,
-    threshold: u8,
+/// Transpose per-guardian [`GuardianPublicBundle`]s (sorted by `guardian_id`) into per-index
+/// `(cold_pubkey_batches, hot_pubkey_batches)` maps, curve-validating EVERY pre-derived Cold & Hot
+/// SQIsign public key across `0..min_cold` and `0..min_hot` (not just index 0!).
+#[allow(clippy::type_complexity)]
+pub fn transpose_pubkey_batches(
     bundles: &[GuardianPublicBundle],
-    local_secret: &LocalGuardianSecretFile,
-) -> FedResult<(Vec<GuardianDescriptor>, GuardianQuorum, VaultKeyManager)> {
-    let n = u8::try_from(bundles.len())
-        .map_err(|_| FedError::InvalidRequest("guardian bundle count exceeds u8::MAX".into()))?;
-    validate_bft_quorum_numbers(threshold, n)?;
-
+) -> FedResult<(
+    BTreeMap<u32, Vec<[u8; PK_LEN]>>,
+    BTreeMap<u32, Vec<[u8; PK_LEN]>>,
+)> {
     let mut sorted_bundles = bundles.to_vec();
     sorted_bundles.sort_by_key(|b| b.guardian_id);
 
@@ -1544,21 +1499,56 @@ pub fn build_single_guardian_setup(
 
     let mut cold_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>> = BTreeMap::new();
     for idx in 0..min_cold {
-        let pks: Vec<[u8; PK_LEN]> = sorted_bundles
-            .iter()
-            .map(|b| b.cold_pubkey_batch[idx])
-            .collect();
+        let mut pks = Vec::with_capacity(sorted_bundles.len());
+        for b in &sorted_bundles {
+            let pk = b.cold_pubkey_batch[idx];
+            if pk == [0u8; PK_LEN] || validate_public_key_curve(&pk).is_err() {
+                return Err(FedError::InvalidRequest(format!(
+                    "guardian {} has invalid SQIsign curve in cold_pubkey_batch[{idx}]",
+                    b.guardian_id
+                )));
+            }
+            pks.push(pk);
+        }
         cold_batches.insert(idx as u32, pks);
     }
 
     let mut hot_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>> = BTreeMap::new();
     for idx in 0..min_hot {
-        let pks: Vec<[u8; PK_LEN]> = sorted_bundles
-            .iter()
-            .map(|b| b.hot_pubkey_batch[idx])
-            .collect();
+        let mut pks = Vec::with_capacity(sorted_bundles.len());
+        for b in &sorted_bundles {
+            let pk = b.hot_pubkey_batch[idx];
+            if pk == [0u8; PK_LEN] || validate_public_key_curve(&pk).is_err() {
+                return Err(FedError::InvalidRequest(format!(
+                    "guardian {} has invalid SQIsign curve in hot_pubkey_batch[{idx}]",
+                    b.guardian_id
+                )));
+            }
+            pks.push(pk);
+        }
         hot_batches.insert(idx as u32, pks);
     }
+
+    Ok((cold_batches, hot_batches))
+}
+
+/// Combine all `N` exchanged `GuardianPublicBundle`s + this server's `LocalGuardianSecretFile`
+/// into `(Vec<GuardianDescriptor>, GuardianQuorum, VaultKeyManager)` ready to construct a
+/// distributed single-key `FederationEngine`.
+pub fn build_single_guardian_setup(
+    network: Network,
+    threshold: u8,
+    bundles: &[GuardianPublicBundle],
+    local_secret: &LocalGuardianSecretFile,
+) -> FedResult<(Vec<GuardianDescriptor>, GuardianQuorum, VaultKeyManager)> {
+    let n = u8::try_from(bundles.len())
+        .map_err(|_| FedError::InvalidRequest("guardian bundle count exceeds u8::MAX".into()))?;
+    validate_bft_quorum_numbers(threshold, n)?;
+
+    let mut sorted_bundles = bundles.to_vec();
+    sorted_bundles.sort_by_key(|b| b.guardian_id);
+
+    let (cold_batches, hot_batches) = transpose_pubkey_batches(&sorted_bundles)?;
 
     let descriptors: Vec<GuardianDescriptor> = sorted_bundles
         .iter()
@@ -1576,6 +1566,7 @@ pub fn build_single_guardian_setup(
         local_secret.guardian_id,
         *local_hot_seed,
     )?;
+    vault_keys.validate_all_pubkey_batches()?;
 
     Ok((descriptors, quorum, vault_keys))
 }

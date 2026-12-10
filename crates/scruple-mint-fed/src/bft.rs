@@ -28,9 +28,6 @@ pub const MLDSA65_BFT_CONTEXT: &[u8] = b"scruple-ecash-bft-v1";
 /// Domain separation tag for canonical epoch Merkle root attestation messages.
 pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
 
-/// Domain separation tag for guardian BFT vote messages (deposits, melts, tree rotations).
-pub const DOMAIN_BFT_VOTE: &[u8] = b"scruple-ecash-vote-v1";
-
 /// Default maximum forward clock step per BFT epoch (prevents <= f Byzantine guardians from
 /// jumping locktimes far ahead).
 pub const DEFAULT_MAX_CLOCK_STEP_SECS: u64 = 300;
@@ -144,32 +141,6 @@ impl EpochAttestation {
         buf.extend_from_slice(&self.leaf_count.to_le_bytes());
         buf.extend_from_slice(&self.anchor_root);
         blake3_domain(DOMAIN_EPOCH_ATTEST, &buf)
-    }
-}
-
-/// Deterministic BFT vote payload for guardian proposals (deposits, melts, tree rotations).
-///
-/// **v0.1 Note (Reserved for Multi-Host BFT):** The current v0.1 release runs a single
-/// `FederationEngine` holding `M` local keys; `BftVotePayload` defines the canonical wire digest
-/// reserved for future distributed multi-host BFT state replication and guardian-to-guardian vote
-/// exchange prior to Mainnet deployment.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-pub struct BftVotePayload {
-    pub federation_id: Hash32,
-    pub epoch_id: u64,
-    pub proposal_kind: String,
-    pub proposal_digest: Hash32,
-}
-
-impl BftVotePayload {
-    pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 4 + self.proposal_kind.len() + 32);
-        buf.extend_from_slice(&self.federation_id);
-        buf.extend_from_slice(&self.epoch_id.to_le_bytes());
-        buf.extend_from_slice(&(self.proposal_kind.len() as u32).to_le_bytes());
-        buf.extend_from_slice(self.proposal_kind.as_bytes());
-        buf.extend_from_slice(&self.proposal_digest);
-        blake3_domain(DOMAIN_BFT_VOTE, &buf)
     }
 }
 

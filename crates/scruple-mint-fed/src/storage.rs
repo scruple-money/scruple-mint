@@ -541,23 +541,23 @@ impl FedStorage {
         let tbl = rtx
             .open_table(EPOCHS_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        let mut best: Option<StoredEpochHeader> = None;
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+        // Reverse-iterate from the highest epoch_id so the first match is immediately optimal.
+        for item in tbl
+            .iter()
+            .map_err(|e| FedError::Storage(e.to_string()))?
+            .rev()
+        {
             let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
             let hdr: StoredEpochHeader = serde_json::from_slice(val.value())
                 .map_err(|e| FedError::Storage(format!("decode epoch: {e}")))?;
             if hdr.tree_id == tree_id
                 && &hdr.anchor_root == anchor_root
                 && hdr.guardian_sigs.len() >= min_sigs
-                && best
-                    .as_ref()
-                    .map(|b| hdr.epoch_id > b.epoch_id)
-                    .unwrap_or(true)
             {
-                best = Some(hdr);
+                return Ok(Some(hdr));
             }
         }
-        Ok(best)
+        Ok(None)
     }
 
     // --- Distributed BFT Log (`BFT_LOG_TABLE`) & Safety Lock (`BFT_LOCK_TABLE`) ---
@@ -664,7 +664,19 @@ impl FedStorage {
     }
 
     pub fn list_bft_log_from(&self, from_seq: u64, limit: usize) -> FedResult<Vec<BftLogEntry>> {
-        if limit == 0 {
+        self.list_bft_log_from_budget(from_seq, limit, usize::MAX)
+    }
+
+    /// Return up to `max_entries` committed `BftLogEntry` records starting at `from_seq` while
+    /// keeping total serialized JSON byte size within `max_bytes` (always returns at least 1 entry
+    /// when `max_entries > 0` and `from_seq` exists so a single large entry never stalls sync).
+    pub fn list_bft_log_from_budget(
+        &self,
+        from_seq: u64,
+        max_entries: usize,
+        max_bytes: usize,
+    ) -> FedResult<Vec<BftLogEntry>> {
+        if max_entries == 0 || max_bytes == 0 {
             return Ok(Vec::new());
         }
         let rtx = self
@@ -675,16 +687,22 @@ impl FedStorage {
             .open_table(BFT_LOG_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         let mut out = Vec::new();
+        let mut total_bytes = 2usize; // JSON array brackets `[]`
         for item in tbl
             .range(from_seq..=u64::MAX)
             .map_err(|e| FedError::Storage(e.to_string()))?
         {
-            if out.len() >= limit {
+            if out.len() >= max_entries {
                 break;
             }
             let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let entry_len = val.value().len().saturating_add(1); // comma separator
+            if !out.is_empty() && total_bytes.saturating_add(entry_len) > max_bytes {
+                break;
+            }
             let entry: BftLogEntry = serde_json::from_slice(val.value())
                 .map_err(|e| FedError::Storage(format!("decode bft log entry: {e}")))?;
+            total_bytes = total_bytes.saturating_add(entry_len);
             out.push(entry);
         }
         Ok(out)

@@ -12,18 +12,19 @@ pub mod storage;
 pub mod vault;
 
 pub use bft::{
-    verify_mldsa65_signature, BftVotePayload, ConsensusClock, EpochAttestation, GuardianBftKeypair,
-    GuardianQuorum, ScrupleCashZkVerifier, StarkVerifier, SwapMeltStatement,
-    TestDigestStarkVerifier, DEFAULT_MAX_CLOCK_STEP_SECS, DOMAIN_BFT_VOTE, DOMAIN_EPOCH_ATTEST,
-    MLDSA65_BFT_CONTEXT, MLDSA65_PK_LEN, MLDSA65_SIG_LEN, MLDSA65_SK_LEN,
+    verify_mldsa65_signature, ConsensusClock, EpochAttestation, GuardianBftKeypair, GuardianQuorum,
+    ScrupleCashZkVerifier, StarkVerifier, SwapMeltStatement, TestDigestStarkVerifier,
+    DEFAULT_MAX_CLOCK_STEP_SECS, DOMAIN_EPOCH_ATTEST, MLDSA65_BFT_CONTEXT, MLDSA65_PK_LEN,
+    MLDSA65_SIG_LEN, MLDSA65_SK_LEN,
 };
 pub use distributed::{
-    bft_msg_digest, clock_sample_digest, compute_epoch_chain_hash, genesis_epoch_hash, BftAction,
-    BftActionOutcome, BftLogEntry, BftProposal, BftReplicaState, CommitQc, CommitVote,
-    DepositObservation, MeltPartialSig, PrepareQc, PrepareVote, TxConfirmObservation,
-    ViewChangeMsg, BFT_TAG_CLOCK_SAMPLE, BFT_TAG_COMMIT_VOTE, BFT_TAG_DEPOSIT_OBS,
-    BFT_TAG_EPOCH_CHAIN, BFT_TAG_MELT_PARTIAL_SIG, BFT_TAG_PREPARE_VOTE, BFT_TAG_PROPOSAL,
-    BFT_TAG_TX_CONFIRM_OBS, BFT_TAG_VIEW_CHANGE, DOMAIN_BFT_MSG,
+    bft_msg_digest, clock_sample_digest, compute_epoch_chain_hash, genesis_epoch_hash,
+    verify_view_change_quorum, BftAction, BftActionOutcome, BftLogEntry, BftProposal,
+    BftReplicaState, CommitQc, CommitVote, DepositObservation, MeltPartialSig, PrepareQc,
+    PrepareVote, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg, BFT_TAG_ACTION,
+    BFT_TAG_CLOCK_SAMPLE, BFT_TAG_COMMIT_VOTE, BFT_TAG_DEPOSIT_OBS, BFT_TAG_EPOCH_CHAIN,
+    BFT_TAG_MELT_PARTIAL_SIG, BFT_TAG_PREPARE_VOTE, BFT_TAG_PROPOSAL, BFT_TAG_TX_CONFIRM_OBS,
+    BFT_TAG_VIEW_CHANGE, DOMAIN_BFT_MSG, MAX_VIEW_JUMP,
 };
 pub use engine::{
     FederationConfig, FederationEngine, L1SyncReport, MeltBatchReport, SolvencySnapshot,
@@ -54,9 +55,10 @@ pub use storage::{
 };
 pub use vault::{
     build_single_guardian_setup, estimate_multisig_tx_fee, export_cold_to_hot_refill,
-    generate_local_guardian_keys, generate_local_guardian_keys_from_seeds, ApprovedMeltPayout,
-    ColdRefillExport, ConservationInputs, DerivedVaultAddress, GuardianPartialSigs,
-    GuardianPublicBundle, HotSignerPolicy, IsolatedHotSigner, LocalGuardianSecretFile,
-    SignedMeltBatch, VaultKeyManager, VaultTier, VaultUtxoRecord, COLD_VAULT_ACCOUNT,
+    generate_local_guardian_keys, generate_local_guardian_keys_from_seeds,
+    transpose_pubkey_batches, ApprovedMeltPayout, ColdRefillExport, ConservationInputs,
+    DerivedVaultAddress, GuardianPartialSigs, GuardianPublicBundle, HotSignerPolicy,
+    IsolatedHotSigner, LocalGuardianSecretFile, SignedMeltBatch, VaultKeyManager, VaultTier,
+    VaultUtxoRecord, COLD_VAULT_ACCOUNT, DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT,
     HOT_POOL_ACCOUNT, MAX_MELTS_PER_BATCH,
 };
