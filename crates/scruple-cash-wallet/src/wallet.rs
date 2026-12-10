@@ -19,7 +19,8 @@ use scruple_cash_core::{
     compute_nullifier, compute_spend_digest, compute_swap_bind_digest, decrypt_recovery_hint,
     derive_multisig_keypair, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
     mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24, sign_message,
-    CheckStateRequest, CompactNote, FederationInfo, Hash32, HintTag, HtlcLock, HtlcWitness,
+    validate_federation_quorum, CheckStateRequest, CompactNote, FederationInfo, Hash32, HintTag,
+    HtlcLock, HtlcWitness,
     LockAuthorization, LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest, MeltRequest,
     MeltResponse, MeltSpeed, MeltState, MerklePath, MerkleSubtreeResponse, MintOutputSpec,
     MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse,
@@ -351,6 +352,12 @@ impl Wallet {
                 actual: info.network.to_string(),
             });
         }
+        validate_federation_quorum(
+            info.custody.mode,
+            info.custody.threshold,
+            info.custody.guardians_total,
+        )
+        .map_err(|e| WalletError::InvalidFederation(e.to_string()))?;
         verify_federation_info(&info)?;
 
         // Verify M-of-N ML-DSA-65 root attestation on connect!
@@ -411,6 +418,12 @@ impl Wallet {
                 actual: info.network.to_string(),
             });
         }
+        validate_federation_quorum(
+            info.custody.mode,
+            info.custody.threshold,
+            info.custody.guardians_total,
+        )
+        .map_err(|e| WalletError::InvalidFederation(e.to_string()))?;
         verify_federation_info(&info)?;
         if info.federation_id != *fed_id {
             return Err(WalletError::InvalidFederation(

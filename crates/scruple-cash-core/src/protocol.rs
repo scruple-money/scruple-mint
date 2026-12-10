@@ -41,6 +41,7 @@ impl GuardianDescriptor {
 #[serde(rename_all = "snake_case")]
 pub enum CustodyMode {
     FederatedXsl2Tiered,
+    #[serde(alias = "single_xsl1")]
     SingleNodeDev,
 }
 

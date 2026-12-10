@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::protocol::CustodyMode;
 
 /// Human-readable currency name, ticker, Unicode symbol (U+2108), and base unit.
 pub const NAME: &str = "Scruple";
@@ -108,6 +109,78 @@ pub fn checked_amount_sum(amounts: &[u64]) -> CoreResult<u64> {
         total = total.checked_add(a).ok_or(CoreError::AmountOverflow)?;
     }
     Ok(total)
+}
+
+/// Return the minimum BFT-safe threshold `M` satisfying the quorum-intersection invariant
+/// `3M > 2N` (`M >= floor(2N / 3) + 1`) for `1 <= guardians_total <= MAX_MULTISIG_KEYS` (`15`).
+///
+/// Returns `None` if `guardians_total == 0` or `guardians_total > MAX_MULTISIG_KEYS`.
+pub const fn min_bft_threshold(guardians_total: u8) -> Option<u8> {
+    if guardians_total == 0 || (guardians_total as usize) > MAX_MULTISIG_KEYS {
+        return None;
+    }
+    Some(((2 * (guardians_total as usize)) / 3 + 1) as u8)
+}
+
+/// Validate that `(threshold, guardians_total)` satisfies `1 <= threshold <= guardians_total <= 15`
+/// and the strict BFT quorum-intersection invariant **`3M > 2N`**.
+///
+/// Rejects unsafe quorums such as `2-of-3`, `2-of-4`, `3-of-5`, `4-of-7`, and `1-of-5` where
+/// Byzantine faults could otherwise split quorums and double-spend.
+pub fn validate_bft_quorum_numbers(threshold: u8, guardians_total: u8) -> CoreResult<()> {
+    let Some(min_m) = min_bft_threshold(guardians_total) else {
+        return Err(CoreError::InvalidFederation(format!(
+            "guardian count {guardians_total} out of range 1..={MAX_MULTISIG_KEYS}"
+        )));
+    };
+    if threshold == 0 || threshold > guardians_total {
+        return Err(CoreError::InvalidFederation(format!(
+            "threshold {threshold} out of range 1..={guardians_total}"
+        )));
+    }
+    if 3 * (threshold as usize) <= 2 * (guardians_total as usize) {
+        return Err(CoreError::InvalidFederation(format!(
+            "unsafe BFT quorum {threshold}-of-{guardians_total}: requires strict 3M > 2N (minimum safe threshold for N={guardians_total} is M={min_m})"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate a federation's `(mode, threshold, guardians_total)` per SIP-0002 v1.1 §5.1:
+///
+/// - `1 <= guardians_total <= MAX_MULTISIG_KEYS` (`15`)
+/// - `CustodyMode::SingleNodeDev` requires strictly `threshold == 1 && guardians_total == 1`
+/// - `CustodyMode::FederatedXsl2Tiered` requires `guardians_total >= 2`, `threshold <= guardians_total`,
+///   and strictly `3M > 2N` (`threshold >= floor(2N / 3) + 1`).
+pub fn validate_federation_quorum(
+    mode: CustodyMode,
+    threshold: u8,
+    guardians_total: u8,
+) -> CoreResult<()> {
+    if guardians_total == 0 || (guardians_total as usize) > MAX_MULTISIG_KEYS {
+        return Err(CoreError::InvalidFederation(format!(
+            "guardian count {guardians_total} out of range 1..={MAX_MULTISIG_KEYS}"
+        )));
+    }
+    match mode {
+        CustodyMode::SingleNodeDev => {
+            if threshold != 1 || guardians_total != 1 {
+                return Err(CoreError::InvalidFederation(format!(
+                    "single-operator mode requires 1-of-1 quorum, got {threshold}-of-{guardians_total}"
+                )));
+            }
+            Ok(())
+        }
+        CustodyMode::FederatedXsl2Tiered => {
+            if guardians_total < 2 {
+                return Err(CoreError::InvalidFederation(
+                    "federated xsl2: mode requires at least 2 guardians (use single-operator mode for 1-of-1)"
+                        .into(),
+                ));
+            }
+            validate_bft_quorum_numbers(threshold, guardians_total)
+        }
+    }
 }
 
 /// Scruple L1 network identifier (`mainnet`, `testnet`, `devnet`).
@@ -276,5 +349,70 @@ mod tests {
 
         assert_eq!(validate_non_negative_amount(0).unwrap(), 0);
         assert!(validate_non_negative_amount(MAX_NOTE_AMOUNT_EXCLUSIVE).is_err());
+    }
+
+    #[test]
+    fn bft_quorum_validation_enforces_strict_3m_gt_2n_across_all_sizes() {
+        assert_eq!(min_bft_threshold(0), None);
+        assert_eq!(min_bft_threshold(16), None);
+        assert_eq!(min_bft_threshold(u8::MAX), None);
+
+        let expected_min: [(u8, u8); 15] = [
+            (1, 1),
+            (2, 2),
+            (3, 3),
+            (4, 3),
+            (5, 4),
+            (6, 5),
+            (7, 5),
+            (8, 6),
+            (9, 7),
+            (10, 7),
+            (11, 8),
+            (12, 9),
+            (13, 9),
+            (14, 10),
+            (15, 11),
+        ];
+
+        for (n, min_m) in expected_min {
+            assert_eq!(min_bft_threshold(n), Some(min_m));
+            // Exhaustive check for all m in 0..=n+1.
+            for m in 0..=(n + 1) {
+                let expected_ok = m >= min_m && m <= n;
+                assert_eq!(
+                    validate_bft_quorum_numbers(m, n).is_ok(),
+                    expected_ok,
+                    "validate_bft_quorum_numbers({m}, {n})"
+                );
+                if n >= 2 {
+                    assert_eq!(
+                        validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, m, n).is_ok(),
+                        expected_ok,
+                        "FederatedXsl2Tiered({m}, {n})"
+                    );
+                }
+            }
+        }
+
+        // Explicit unsafe quorums must be rejected.
+        for (m, n) in [(2, 3), (2, 4), (3, 5), (4, 7), (1, 5), (6, 10), (8, 13), (10, 15)] {
+            assert!(validate_bft_quorum_numbers(m, n).is_err());
+            assert!(validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, m, n).is_err());
+        }
+
+        // Explicit safe federated quorums must pass.
+        for (m, n) in [(2, 2), (3, 3), (3, 4), (4, 5), (5, 6), (5, 7), (7, 10), (9, 13), (11, 15)] {
+            assert!(validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, m, n).is_ok());
+        }
+
+        // Mode-specific guards: SingleNodeDev requires strictly 1-of-1; FederatedXsl2Tiered forbids N == 1.
+        assert!(validate_federation_quorum(CustodyMode::SingleNodeDev, 1, 1).is_ok());
+        assert!(validate_federation_quorum(CustodyMode::SingleNodeDev, 0, 1).is_err());
+        assert!(validate_federation_quorum(CustodyMode::SingleNodeDev, 2, 2).is_err());
+        assert!(validate_federation_quorum(CustodyMode::SingleNodeDev, 3, 4).is_err());
+        assert!(validate_federation_quorum(CustodyMode::SingleNodeDev, 1, 0).is_err());
+        assert!(validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, 1, 1).is_err());
+        assert!(validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, 11, 16).is_err());
     }
 }

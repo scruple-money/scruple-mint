@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    blake3_domain, GuardianDescriptor, GuardianSignature, Hash32, MAX_STARK_PROOF_BYTES,
+    blake3_domain, validate_bft_quorum_numbers, GuardianDescriptor, GuardianSignature, Hash32,
+    MAX_STARK_PROOF_BYTES,
 };
 
 use crate::error::{FedError, FedResult};
@@ -185,15 +186,10 @@ impl GuardianQuorum {
         descriptors: &[GuardianDescriptor],
         local_signers: Vec<GuardianBftKeypair>,
     ) -> FedResult<Self> {
-        if descriptors.is_empty() {
-            return Err(FedError::Quorum("guardian list cannot be empty".into()));
-        }
-        if threshold == 0 || (threshold as usize) > descriptors.len() {
-            return Err(FedError::Quorum(format!(
-                "invalid threshold {threshold} for {} guardians",
-                descriptors.len()
-            )));
-        }
+        let n = u8::try_from(descriptors.len())
+            .map_err(|_| FedError::Quorum("guardian count exceeds u8::MAX".into()))?;
+        validate_bft_quorum_numbers(threshold, n)
+            .map_err(|e| FedError::Quorum(e.to_string()))?;
         let mut guardians = BTreeMap::new();
         for g in descriptors {
             if g.mldsa65_pk.len() != MLDSA65_PK_LEN {
@@ -498,5 +494,44 @@ mod tests {
             .advance(&[1_800_050_000, 1_800_060_000, 1_800_070_000], 3)
             .unwrap();
         assert_eq!(ts3, 1_800_000_400);
+    }
+
+    #[test]
+    fn guardian_quorum_enforces_bft_intersection_invariant() {
+        let make_guardians = |n: u8| -> (Vec<GuardianDescriptor>, Vec<GuardianBftKeypair>) {
+            let mut descs = Vec::new();
+            let mut signers = Vec::new();
+            for i in 0..n {
+                let kp = GuardianBftKeypair::from_seed(i, &[i + 7; 32]);
+                descs.push(GuardianDescriptor {
+                    guardian_id: i,
+                    name: format!("g{i}"),
+                    url: format!("https://g{i}.example.test"),
+                    mldsa65_pk: kp.public_key.to_vec(),
+                    cold_master_pk: [i + 1; PK_LEN],
+                    hot_master_pk: [i + 2; PK_LEN],
+                });
+                signers.push(kp);
+            }
+            (descs, signers)
+        };
+
+        // Unsafe quorums (3M <= 2N) must be rejected.
+        for (m, n) in [(2u8, 3u8), (2, 4), (3, 5), (4, 7), (1, 5)] {
+            let (descs, signers) = make_guardians(n);
+            let err = GuardianQuorum::new(m, &descs, signers).unwrap_err();
+            assert!(
+                matches!(err, FedError::Quorum(_)),
+                "expected Quorum error for unsafe {m}-of-{n}, got {err:?}"
+            );
+        }
+
+        // Safe quorums (3M > 2N) must succeed.
+        for (m, n) in [(1u8, 1u8), (3, 4), (4, 5), (5, 7)] {
+            let (descs, signers) = make_guardians(n);
+            let q = GuardianQuorum::new(m, &descs, signers).unwrap();
+            assert_eq!(q.threshold, m);
+            assert_eq!(q.guardians.len(), n as usize);
+        }
     }
 }

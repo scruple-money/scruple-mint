@@ -7,9 +7,10 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 
 use scruple_cash_core::{
-    blake3_domain, compute_federation_id, merkle_leaf_hash, merkle_node_hash, FederationInfo,
-    GuardianDescriptor, GuardianSignature, Hash32, MerklePath, MerkleRootResponse,
-    MerkleSubtreeResponse, MintResponse, SwapResponse, TREE_DEPTH,
+    blake3_domain, compute_federation_id, merkle_leaf_hash, merkle_node_hash,
+    validate_bft_quorum_numbers, validate_federation_quorum, FederationInfo, GuardianDescriptor,
+    GuardianSignature, Hash32, MerklePath, MerkleRootResponse, MerkleSubtreeResponse, MintResponse,
+    SwapResponse, TREE_DEPTH,
 };
 
 use crate::error::{WalletError, WalletResult};
@@ -53,9 +54,24 @@ pub fn verify_mldsa65_sig(pk_bytes: &[u8], digest: &[u8], sig_bytes: &[u8]) -> b
     pk.verify(digest, &sig_arr, MLDSA65_BFT_CONTEXT)
 }
 
-/// Verify that `info.federation_id` matches the deterministic BLAKE3 commitment over
-/// `(threshold, guardians_total, suite_id, sorted_guardian_descriptors)` per SIP-0002 §5.1.
+/// Verify that `info` satisfies the normative SIP-0002 v1.1 §5.1 BFT quorum-intersection
+/// invariant (`3M > 2N` in federated mode, `1-of-1` in single-operator mode) and that
+/// `info.federation_id` matches the deterministic BLAKE3 commitment over
+/// `(threshold, guardians_total, suite_id, sorted_guardian_descriptors)`.
 pub fn verify_federation_info(info: &FederationInfo) -> WalletResult<()> {
+    validate_federation_quorum(
+        info.custody.mode,
+        info.custody.threshold,
+        info.custody.guardians_total,
+    )
+    .map_err(|e| WalletError::InvalidFederation(e.to_string()))?;
+    if info.custody.guardians.len() != info.custody.guardians_total as usize {
+        return Err(WalletError::InvalidFederation(format!(
+            "guardian list length {} != guardians_total {}",
+            info.custody.guardians.len(),
+            info.custody.guardians_total
+        )));
+    }
     let computed = compute_federation_id(
         info.custody.threshold,
         info.custody.guardians_total,
@@ -94,6 +110,24 @@ pub fn verify_quorum_epoch_attestation(
     anchor_root: &Hash32,
     sigs: &[GuardianSignature],
 ) -> WalletResult<()> {
+    let n_listed = u8::try_from(info.custody.guardians.len()).map_err(|_| {
+        WalletError::InvalidAttestation("guardian descriptor count overflows u8".into())
+    })?;
+    if n_listed != info.custody.guardians_total {
+        return Err(WalletError::InvalidAttestation(format!(
+            "guardian list length {n_listed} != guardians_total {}",
+            info.custody.guardians_total
+        )));
+    }
+    validate_bft_quorum_numbers(info.custody.threshold, info.custody.guardians_total)
+        .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
+    validate_federation_quorum(
+        info.custody.mode,
+        info.custody.threshold,
+        info.custody.guardians_total,
+    )
+    .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
+
     let digest = epoch_attestation_digest(
         &info.federation_id,
         epoch_id,

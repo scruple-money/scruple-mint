@@ -588,3 +588,68 @@ fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
     assert_eq!(hex::encode(engine.federation_id()), out.federation_id);
     assert_eq!(engine.network(), Network::Testnet);
 }
+
+#[test]
+fn init_and_load_federation_reject_unsafe_bft_quorums() {
+    for (mode, m, n) in [
+        (CustodyMode::FederatedXsl2Tiered, 3, 5),
+        (CustodyMode::FederatedXsl2Tiered, 2, 4),
+        (CustodyMode::FederatedXsl2Tiered, 2, 3),
+        (CustodyMode::FederatedXsl2Tiered, 4, 7),
+        (CustodyMode::FederatedXsl2Tiered, 1, 5),
+        (CustodyMode::FederatedXsl2Tiered, 1, 1),
+        (CustodyMode::SingleNodeDev, 2, 2),
+    ] {
+        let dir = tempfile::tempdir().unwrap();
+        let res = init_federation_dir(
+            dir.path(),
+            InitFederationParams {
+                network: Network::Devnet,
+                mode,
+                threshold: m,
+                guardians_total: n,
+                base_url: "http://127.0.0.1:3338".into(),
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                cold_pool_size: 4,
+            },
+        );
+        assert!(res.is_err(), "expected {mode:?} {m}-of-{n} to be rejected");
+    }
+
+    // Even if a persisted federation.json is hand-edited to an unsafe quorum (2-of-4),
+    // `load_federation_engine` MUST refuse to start!
+    let dir = tempfile::tempdir().unwrap();
+    let _ = init_federation_dir(
+        dir.path(),
+        InitFederationParams {
+            network: Network::Devnet,
+            mode: CustodyMode::FederatedXsl2Tiered,
+            threshold: 3,
+            guardians_total: 4,
+            base_url: "http://127.0.0.1:3338".into(),
+            hot_pool_cap_grains: 50_000_000_000,
+            hot_hourly_rate_limit_grains: 5_000_000_000,
+            hot_daily_rate_limit_grains: 25_000_000_000,
+            cold_pool_size: 4,
+        },
+    )
+    .unwrap();
+    let cfg_path = dir.path().join("federation.json");
+    let mut cfg_val: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    cfg_val["threshold"] = serde_json::json!(2);
+    std::fs::write(&cfg_path, serde_json::to_vec_pretty(&cfg_val).unwrap()).unwrap();
+
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let err = match load_federation_engine(dir.path(), rpc, Some(Network::Devnet), None) {
+        Ok(_) => panic!("expected tampered 2-of-4 federation.json to be rejected"),
+        Err(e) => e,
+    };
+    assert!(
+        err.to_string().contains("unsafe BFT quorum 2-of-4"),
+        "expected unsafe BFT quorum error on tampered federation.json, got: {err}"
+    );
+}
+

@@ -10,8 +10,8 @@ use zeroize::Zeroizing;
 
 use scruple_cash_core::{
     derive_multisig_keypair, derive_multisig_pubkey, format_address_bech32m, multisig_address_hash,
-    Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, MAX_MULTISIG_KEYS,
-    MAX_STANDARD_TX_OUTPUTS, PK_LEN, SIG_LEN,
+    validate_bft_quorum_numbers, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR,
+    MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, PK_LEN, SIG_LEN,
 };
 
 use crate::error::{FedError, FedResult};
@@ -185,16 +185,7 @@ impl VaultKeyManager {
         cold_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
         hot_master_seeds: Vec<[u8; 64]>,
     ) -> FedResult<Self> {
-        if guardians_total == 0 || (guardians_total as usize) > MAX_MULTISIG_KEYS {
-            return Err(FedError::InvalidRequest(format!(
-                "guardians_total {guardians_total} out of range 1..={MAX_MULTISIG_KEYS}"
-            )));
-        }
-        if threshold == 0 || threshold > guardians_total {
-            return Err(FedError::InvalidRequest(format!(
-                "threshold {threshold} out of range 1..={guardians_total}"
-            )));
-        }
+        validate_bft_quorum_numbers(threshold, guardians_total)?;
         if hot_master_seeds.len() != guardians_total as usize {
             return Err(FedError::InvalidRequest(format!(
                 "expected {guardians_total} hot guardian seeds, got {}",
@@ -1035,10 +1026,19 @@ mod tests {
 
     #[test]
     fn cold_to_hot_refill_exports_valid_xslms_qr_and_json() {
-        let cold_seeds = [[0x01u8; 64], [0x02u8; 64], [0x03u8; 64]];
-        let hot_seeds = vec![[0x11u8; 64], [0x12u8; 64], [0x13u8; 64]];
+        let cold_seeds = [[0x01u8; 64], [0x02u8; 64], [0x03u8; 64], [0x04u8; 64]];
+        let hot_seeds = vec![[0x11u8; 64], [0x12u8; 64], [0x13u8; 64], [0x14u8; 64]];
+        // Unsafe 2-of-4 BFT quorum must be rejected by VaultKeyManager.
+        assert!(VaultKeyManager::from_seeds_for_setup(
+            Network::Mainnet,
+            2,
+            &cold_seeds,
+            hot_seeds.clone(),
+            4
+        )
+        .is_err());
         let mut vault =
-            VaultKeyManager::from_seeds_for_setup(Network::Mainnet, 2, &cold_seeds, hot_seeds, 4)
+            VaultKeyManager::from_seeds_for_setup(Network::Mainnet, 3, &cold_seeds, hot_seeds, 4)
                 .unwrap();
 
         let cold0 = vault.derive_address(VaultTier::ColdReserve, 0).unwrap();

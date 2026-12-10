@@ -11,7 +11,7 @@ use clap::{Parser, Subcommand, ValueEnum};
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 
-use scruple_cash_core::{CustodyMode, Network};
+use scruple_cash_core::{min_bft_threshold, validate_federation_quorum, CustodyMode, Network};
 use scruple_mint_api::{
     build_router, init_federation_dir, load_federation_engine, serve_listener,
     spawn_background_tasks, ApiConfig, ApiState, BackgroundTaskConfig, InitFederationParams,
@@ -167,16 +167,28 @@ fn resolve_rpc_cookie(raw: Option<&str>) -> Option<String> {
     }
 }
 
-fn resolve_quorum(cli: &Cli) -> (u8, u8) {
-    match cli.mode {
-        CliMode::Single => (cli.threshold.unwrap_or(1), cli.guardians.unwrap_or(1)),
+fn resolve_quorum(mode: CliMode, threshold: Option<u8>, guardians: Option<u8>) -> Result<(u8, u8), String> {
+    let custody_mode: CustodyMode = mode.into();
+    let (m, n) = match mode {
+        CliMode::Single => (threshold.unwrap_or(1), guardians.unwrap_or(1)),
         CliMode::Federated => {
-            let n = cli.guardians.unwrap_or(4);
-            let default_m = ((n as usize * 2) / 3 + 1).min(n as usize) as u8;
-            let m = cli.threshold.unwrap_or(default_m);
+            let n = guardians.unwrap_or(4);
+            let default_m = min_bft_threshold(n).unwrap_or(n);
+            let m = threshold.unwrap_or(default_m);
             (m, n)
         }
-    }
+    };
+    validate_federation_quorum(custody_mode, m, n).map_err(|err| {
+        if let Some(min_m) = min_bft_threshold(n) {
+            format!(
+                "{err} (for --mode {:?} with --guardians {n}, use --threshold >= {min_m})",
+                mode
+            )
+        } else {
+            err.to_string()
+        }
+    })?;
+    Ok((m, n))
 }
 
 #[tokio::main]
@@ -199,7 +211,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             public_url,
             cold_pool_size,
         } => {
-            let (threshold, guardians_total) = resolve_quorum(&cli);
+            let (threshold, guardians_total) =
+                resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
             let base_url = public_url
                 .clone()
                 .unwrap_or_else(|| format!("http://{}", cli.bind));
@@ -275,7 +288,8 @@ async fn run(cli: Cli) -> Result<(), String> {
             auto_init,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
-                let (threshold, guardians_total) = resolve_quorum(&cli);
+                let (threshold, guardians_total) =
+                    resolve_quorum(cli.mode, cli.threshold, cli.guardians)?;
                 let _ = init_federation_dir(
                     &cli.data_dir,
                     InitFederationParams {
@@ -350,3 +364,45 @@ async fn run(cli: Cli) -> Result<(), String> {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_resolve_quorum_rejects_unsafe_bft_quorums_with_min_threshold_hint() {
+        // Explicit unsafe federated quorums (3M <= 2N) must be rejected with minimum safe M hint.
+        let err_3_of_5 = resolve_quorum(CliMode::Federated, Some(3), Some(5)).unwrap_err();
+        assert!(
+            err_3_of_5.contains("3-of-5") && err_3_of_5.contains("M=4") && err_3_of_5.contains(">= 4"),
+            "unexpected error for 3-of-5: {err_3_of_5}"
+        );
+
+        for (m, n, expected_min) in [
+            (2, 3, 3),
+            (2, 4, 3),
+            (3, 5, 4),
+            (4, 7, 5),
+            (1, 5, 4),
+        ] {
+            let err = resolve_quorum(CliMode::Federated, Some(m), Some(n)).unwrap_err();
+            assert!(
+                err.contains(&format!("M={expected_min}")),
+                "expected min threshold hint M={expected_min} for {m}-of-{n}, got: {err}"
+            );
+        }
+
+        // Mode mismatches rejected.
+        assert!(resolve_quorum(CliMode::Single, Some(2), Some(2)).is_err());
+        assert!(resolve_quorum(CliMode::Single, Some(1), Some(2)).is_err());
+        assert!(resolve_quorum(CliMode::Federated, Some(1), Some(1)).is_err());
+
+        // Safe defaults & explicit safe quorums succeed.
+        assert_eq!(resolve_quorum(CliMode::Single, None, None).unwrap(), (1, 1));
+        assert_eq!(resolve_quorum(CliMode::Federated, None, None).unwrap(), (3, 4));
+        assert_eq!(resolve_quorum(CliMode::Federated, None, Some(5)).unwrap(), (4, 5));
+        assert_eq!(resolve_quorum(CliMode::Federated, Some(4), Some(5)).unwrap(), (4, 5));
+        assert_eq!(resolve_quorum(CliMode::Federated, Some(5), Some(7)).unwrap(), (5, 7));
+    }
+}
+

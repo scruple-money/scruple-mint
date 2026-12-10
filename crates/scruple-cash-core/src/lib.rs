@@ -45,7 +45,8 @@ pub use merkle::{
     empty_roots, verify_merkle_path, IncrementalMerkleTree, MerklePath, EMPTY_LEAF_HASH,
 };
 pub use params::{
-    checked_amount_sum, is_supported_addr_version, validate_non_negative_amount,
+    checked_amount_sum, is_supported_addr_version, min_bft_threshold,
+    validate_bft_quorum_numbers, validate_federation_quorum, validate_non_negative_amount,
     validate_note_amount, Network, NetworkParams, ADDR_VERSION_MULTISIG_SQISIGN_L1,
     ADDR_VERSION_SQISIGN_L1, BASE_UNIT, DEFAULT_RESTORE_GAP_LIMIT, DEVNET_P2P_MAGIC, DUST_FLOOR,
     GRAINS_PER_SCRUPLE, MAX_CHECKSTATE_BATCH, MAX_MULTISIG_KEYS, MAX_NOTE_AMOUNT_EXCLUSIVE,

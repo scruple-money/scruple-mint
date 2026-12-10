@@ -5,12 +5,14 @@ use tokio::net::TcpListener;
 use tokio::sync::watch;
 
 use scruple_cash_core::{
-    derive_multisig_pubkey, format_address_bech32m, parse_bech32m_for_network,
-    GuardianDescriptor, MeltSpeed, MeltState, MintQuoteState, MonotonicCounterTracker, Network,
-    TokenV1, ADDR_VERSION_SQISIGN_L1,
+    derive_multisig_pubkey, format_address_bech32m, parse_bech32m_for_network, CustodyConfig,
+    CustodyMode, FeePolicy, FederationInfo, FederationStatus, GuardianDescriptor, L1Policy,
+    MeltSpeed, MeltState, MintLimits, MintQuoteState, MonotonicCounterTracker, Network, TokenV1,
+    TreesInfo, ADDR_VERSION_SQISIGN_L1, DUST_FLOOR, MAX_STARK_PROOF_BYTES, SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_cash_wallet::{
-    cross_fed_htlc_swap, verify_merkle_root_response, Wallet, WalletError,
+    cross_fed_htlc_swap, epoch_attestation_digest, verify_merkle_root_response,
+    verify_quorum_epoch_attestation, Wallet, WalletError,
 };
 use scruple_mint_api::{
     build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig,
@@ -355,3 +357,137 @@ async fn cross_federation_post_quantum_htlc_atomic_swap_live_http() {
     let _ = fed_a.shutdown_tx.send(true);
     let _ = fed_b.shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn wallet_refuses_to_join_or_trust_unsafe_bft_quorum_federations() {
+    use std::io::{Read, Write};
+
+    for (threshold, total) in [(3u8, 5u8), (1u8, 5u8), (2u8, 4u8), (2u8, 3u8), (4u8, 7u8)] {
+        let listener = std::net::TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0))).unwrap();
+        let addr = listener.local_addr().unwrap();
+        let base_url = format!("http://{addr}");
+
+        let mut descriptors = Vec::new();
+        let mut signers = Vec::new();
+        for i in 0..total {
+            let kp = GuardianBftKeypair::from_seed(i, &[200u8.wrapping_add(i); 32]);
+            descriptors.push(GuardianDescriptor {
+                guardian_id: i,
+                name: format!("malicious-g{i}"),
+                url: base_url.clone(),
+                mldsa65_pk: kp.public_key.to_vec(),
+                cold_master_pk: [i + 1; 83],
+                hot_master_pk: [i + 2; 83],
+            });
+            signers.push(kp);
+        }
+
+        let malicious_info = FederationInfo {
+            federation_id: [0xAB; 32],
+            network: Network::Devnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: CustodyConfig {
+                mode: CustodyMode::FederatedXsl2Tiered,
+                threshold,
+                guardians_total: total,
+                guardians: descriptors,
+                cold_vault_addrs: vec![],
+                hot_pool_addrs: vec![],
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                hot_refill_threshold_grains: 10_000_000_000,
+            },
+            trees: TreesInfo {
+                active_tree_id: 0,
+                retired_trees: vec![],
+            },
+            fees: FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 5_000,
+            },
+            limits: MintLimits {
+                min_mint_grains: DUST_FLOOR,
+                max_mint_grains: 100_000_000_000,
+                min_melt_grains: DUST_FLOOR,
+                max_melt_grains: 50_000_000_000,
+                max_stark_proof_bytes: MAX_STARK_PROOF_BYTES,
+            },
+            l1_policy: L1Policy {
+                standard_confirmations: 2,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 120,
+                melt_timeout_secs: 86_400,
+                late_deposit_monitor_secs: 2_592_000,
+            },
+            epoch_id: 0,
+            epoch_timestamp: 1_800_000_000,
+        };
+
+        // 1. Direct attestation verifier MUST refuse unsafe quorum even with `threshold` genuine ML-DSA-65 sigs!
+        let digest = epoch_attestation_digest(
+            &malicious_info.federation_id,
+            0,
+            1_800_000_000,
+            0,
+            0,
+            &[0x11; 32],
+        );
+        let sigs: Vec<_> = signers
+            .iter()
+            .take(threshold as usize)
+            .map(|kp| kp.sign(&digest).unwrap())
+            .collect();
+        let att_err = verify_quorum_epoch_attestation(
+            &malicious_info,
+            0,
+            1_800_000_000,
+            0,
+            0,
+            &[0x11; 32],
+            &sigs,
+        )
+        .unwrap_err();
+        assert!(
+            matches!(att_err, WalletError::InvalidAttestation(_)),
+            "expected InvalidAttestation for {threshold}-of-{total}, got {att_err:?}"
+        );
+
+        // 2. Serve malicious `/v1/info` over live HTTP and assert `Wallet::join_federation` refuses!
+        let body = serde_json::to_string(&malicious_info).unwrap();
+        let server_task = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+            }
+        });
+
+        let wdir = tempfile::tempdir().unwrap();
+        let (mut wallet, _) = Wallet::init(wdir.path(), Network::Devnet, None, None).unwrap();
+        let join_err = wallet
+            .join_federation(std::slice::from_ref(&base_url), None)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(join_err, WalletError::InvalidFederation(_)),
+            "expected InvalidFederation when joining malicious {threshold}-of-{total}, got {join_err:?}"
+        );
+        assert!(
+            join_err.to_string().contains("unsafe BFT quorum"),
+            "unexpected join error message: {join_err}"
+        );
+        let _ = server_task.join();
+    }
+}
+

@@ -11,8 +11,9 @@ use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    compute_federation_id, derive_multisig_pubkey, CustodyMode, FeePolicy, GuardianDescriptor,
-    Hash32, L1Policy, MintLimits, Network, PK_LEN, SUITE_PQ_STARK_BLAKE3,
+    compute_federation_id, derive_multisig_pubkey, validate_federation_quorum, CustodyMode,
+    FeePolicy, GuardianDescriptor, Hash32, L1Policy, MintLimits, Network, PK_LEN,
+    SUITE_PQ_STARK_BLAKE3,
 };
 use scruple_mint_fed::{
     FedError, FedResult, FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair,
@@ -119,12 +120,7 @@ pub fn init_federation_dir(
     data_dir: &Path,
     params: InitFederationParams,
 ) -> FedResult<InitFederationOutput> {
-    if params.guardians_total == 0 || params.threshold == 0 || params.threshold > params.guardians_total {
-        return Err(FedError::InvalidRequest(format!(
-            "invalid quorum {}-of-{}",
-            params.threshold, params.guardians_total
-        )));
-    }
+    validate_federation_quorum(params.mode, params.threshold, params.guardians_total)?;
     fs::create_dir_all(data_dir).map_err(|e| FedError::Storage(e.to_string()))?;
 
     let mut descriptors = Vec::with_capacity(params.guardians_total as usize);
@@ -339,6 +335,7 @@ pub fn load_federation_engine<R: ScrupleL1Rpc>(
 
     let n = u8::try_from(file_cfg.guardians.len())
         .map_err(|_| FedError::InvalidRequest("too many guardians".into()))?;
+    validate_federation_quorum(file_cfg.custody_mode, file_cfg.threshold, n)?;
     let vault_keys = VaultKeyManager::from_cold_pubkeys_and_hot_seeds(
         file_cfg.network,
         file_cfg.threshold,

@@ -3,7 +3,9 @@ use std::collections::BTreeSet;
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
 use crate::error::{CoreError, CoreResult};
-use crate::params::{checked_amount_sum, validate_note_amount, MAX_MULTISIG_KEYS};
+use crate::params::{
+    checked_amount_sum, validate_bft_quorum_numbers, validate_note_amount,
+};
 use crate::protocol::{GuardianDescriptor, MintOutputSpec, RecoveryHintEnvelope};
 
 /// 256-bit hash / digest size in bytes.
@@ -128,20 +130,11 @@ pub fn compute_federation_id(
     suite_id: u8,
     guardians: &[GuardianDescriptor],
 ) -> CoreResult<Hash32> {
-    if total == 0 || (total as usize) > MAX_MULTISIG_KEYS {
-        return Err(CoreError::InvalidFederation(format!(
-            "guardian count {total} out of range 1..={MAX_MULTISIG_KEYS}"
-        )));
-    }
+    validate_bft_quorum_numbers(threshold, total)?;
     if guardians.len() != total as usize {
         return Err(CoreError::InvalidFederation(format!(
             "guardian descriptor count {} != total {total}",
             guardians.len()
-        )));
-    }
-    if threshold == 0 || threshold > total {
-        return Err(CoreError::InvalidFederation(format!(
-            "threshold {threshold} out of range 1..={total}"
         )));
     }
     if suite_id == 0 {
@@ -468,7 +461,27 @@ mod tests {
         assert_eq!(id1, id2);
 
         // Duplicate mldsa65_pk rejected.
-        assert!(compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g1]).is_err());
+        assert!(compute_federation_id(2, 2, SUITE_PQ_STARK_BLAKE3, &[g1.clone(), g1.clone()]).is_err());
+
+        // Unsafe BFT quorums (e.g. 2-of-3, 3-of-5) rejected by compute_federation_id.
+        let mk_g = |id: u8| GuardianDescriptor {
+            guardian_id: id,
+            name: format!("g{id}"),
+            url: format!("https://g{id}.example.com"),
+            mldsa65_pk: vec![id + 1; 32],
+            cold_master_pk: [0x10 + id; PK_LEN],
+            hot_master_pk: [0x20 + id; PK_LEN],
+        };
+        let g3_set: Vec<_> = (0..3).map(mk_g).collect();
+        assert!(compute_federation_id(2, 3, SUITE_PQ_STARK_BLAKE3, &g3_set).is_err());
+        assert!(compute_federation_id(3, 3, SUITE_PQ_STARK_BLAKE3, &g3_set).is_ok());
+
+        let g5_set: Vec<_> = (0..5).map(mk_g).collect();
+        assert!(compute_federation_id(3, 5, SUITE_PQ_STARK_BLAKE3, &g5_set).is_err());
+        assert!(compute_federation_id(4, 5, SUITE_PQ_STARK_BLAKE3, &g5_set).is_ok());
+
+        // 1-of-1 passes numeric 3M > 2N check (mode check enforced via validate_federation_quorum).
+        assert!(compute_federation_id(1, 1, SUITE_PQ_STARK_BLAKE3, &[g1]).is_ok());
     }
 
     #[test]

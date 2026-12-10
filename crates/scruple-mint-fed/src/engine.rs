@@ -13,7 +13,8 @@ use serde::{Deserialize, Serialize};
 use scruple_cash_core::{
     blake3_domain, compute_commitment, compute_federation_id, compute_melt_bind_digest,
     compute_spend_digest, compute_swap_bind_digest, parse_bech32m_for_network,
-    validate_and_compute_mint_commitments, validate_non_negative_amount, CheckStateRequest,
+    validate_and_compute_mint_commitments, validate_federation_quorum,
+    validate_non_negative_amount, CheckStateRequest,
     CheckStateResponse, CustodyConfig, CustodyMode, FeePolicy, FederationInfo, FederationStatus,
     GuardianDescriptor, Hash32, L1Policy, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse,
     MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
@@ -138,6 +139,7 @@ impl FederationConfig {
     pub fn validate(&self) -> FedResult<Hash32> {
         let n = u8::try_from(self.guardians.len())
             .map_err(|_| FedError::InvalidRequest("too many guardians".into()))?;
+        validate_federation_quorum(self.custody_mode, self.threshold, n)?;
         let fed_id = compute_federation_id(self.threshold, n, self.suite_id, &self.guardians)?;
         if self.limits.min_mint_grains < DUST_FLOOR || self.limits.min_melt_grains < DUST_FLOOR {
             return Err(FedError::InvalidRequest(format!(
@@ -4236,5 +4238,143 @@ mod tests {
                 .states,
             vec![NullifierState::Spent]
         );
+    }
+
+    #[test]
+    fn federation_engine_rejects_unsafe_quorums_and_custody_mode_mismatches() {
+        let make_guardian_descs = |n: u8| -> Vec<GuardianDescriptor> {
+            (0..n)
+                .map(|i| {
+                    let kp = GuardianBftKeypair::from_seed(i, &[i + 30; 32]);
+                    GuardianDescriptor {
+                        guardian_id: i,
+                        name: format!("g{i}"),
+                        url: format!("https://g{i}.devnet.scruple.test"),
+                        mldsa65_pk: kp.public_key.to_vec(),
+                        cold_master_pk: [i + 40; scruple_cash_core::PK_LEN],
+                        hot_master_pk: [i + 60; scruple_cash_core::PK_LEN],
+                    }
+                })
+                .collect()
+        };
+
+        // 1. Unsafe quorums (2-of-3, 2-of-4, 3-of-5, 4-of-7, 1-of-5) fail config validation & engine init.
+        for (m, n) in [(2u8, 3u8), (2, 4), (3, 5), (4, 7), (1, 5)] {
+            let descs = make_guardian_descs(n);
+            let cfg = FederationConfig::default_for_network(
+                Network::Testnet,
+                m,
+                descs,
+                1_800_000_000,
+            );
+            assert!(
+                cfg.validate().is_err(),
+                "expected FederationConfig::validate to reject unsafe {m}-of-{n}"
+            );
+        }
+
+        // 2. Mode mismatches fail FederationEngine::new:
+        //    - SingleNodeDev with N = 4 (3-of-4) rejected.
+        {
+            let mut bft_signers = Vec::new();
+            let mut descs = Vec::new();
+            let mut cold_seeds = Vec::new();
+            let mut hot_seeds = Vec::new();
+            for i in 0u8..4 {
+                let kp = GuardianBftKeypair::from_seed(i, &[i + 10; 32]);
+                let cs = [i + 50; 64];
+                let hs = [i + 100; 64];
+                descs.push(GuardianDescriptor {
+                    guardian_id: i,
+                    name: format!("g{i}"),
+                    url: format!("https://g{i}.test"),
+                    mldsa65_pk: kp.public_key.to_vec(),
+                    cold_master_pk: derive_multisig_pubkey(&cs, COLD_VAULT_ACCOUNT, 0),
+                    hot_master_pk: derive_multisig_pubkey(&hs, crate::vault::HOT_POOL_ACCOUNT, 0),
+                });
+                bft_signers.push(kp);
+                cold_seeds.push(cs);
+                hot_seeds.push(hs);
+            }
+            let mut cfg = FederationConfig::default_for_network(
+                Network::Testnet,
+                3,
+                descs.clone(),
+                1_800_000_000,
+            );
+            cfg.custody_mode = CustodyMode::SingleNodeDev;
+            let quorum = GuardianQuorum::new(3, &descs, bft_signers).unwrap();
+            let vault =
+                VaultKeyManager::from_seeds_for_setup(Network::Testnet, 3, &cold_seeds, hot_seeds, 1)
+                    .unwrap();
+            let res = FederationEngine::new(
+                cfg,
+                quorum,
+                vault,
+                FedStorage::in_memory().unwrap(),
+                MockScrupleL1Rpc::new(Network::Testnet),
+                TestDigestStarkVerifier,
+            );
+            assert!(res.is_err(), "SingleNodeDev with 3-of-4 must be rejected");
+        }
+
+        //    - FederatedXsl2Tiered with N = 1 (1-of-1) rejected.
+        {
+            let kp = GuardianBftKeypair::from_seed(0, &[10; 32]);
+            let cs = [50u8; 64];
+            let hs = [100u8; 64];
+            let descs = vec![GuardianDescriptor {
+                guardian_id: 0,
+                name: "g0".into(),
+                url: "https://g0.test".into(),
+                mldsa65_pk: kp.public_key.to_vec(),
+                cold_master_pk: derive_multisig_pubkey(&cs, COLD_VAULT_ACCOUNT, 0),
+                hot_master_pk: derive_multisig_pubkey(&hs, crate::vault::HOT_POOL_ACCOUNT, 0),
+            }];
+            let mut cfg = FederationConfig::default_for_network(
+                Network::Devnet,
+                1,
+                descs.clone(),
+                1_800_000_000,
+            );
+            cfg.custody_mode = CustodyMode::FederatedXsl2Tiered;
+            let quorum = GuardianQuorum::new(1, &descs, vec![kp]).unwrap();
+            let vault =
+                VaultKeyManager::from_seeds_for_setup(Network::Devnet, 1, &[cs], vec![hs], 1)
+                    .unwrap();
+            let res = FederationEngine::new(
+                cfg,
+                quorum,
+                vault,
+                FedStorage::in_memory().unwrap(),
+                MockScrupleL1Rpc::new(Network::Devnet),
+                TestDigestStarkVerifier,
+            );
+            assert!(
+                res.is_err(),
+                "FederatedXsl2Tiered with 1-of-1 must be rejected"
+            );
+        }
+
+        // 3. Safe quorums (1-of-1 SingleNodeDev, 3-of-4, 4-of-5, 5-of-7 FederatedXsl2Tiered) succeed!
+        for (m, n, expected_mode) in [
+            (1u8, 1u8, CustodyMode::SingleNodeDev),
+            (3, 4, CustodyMode::FederatedXsl2Tiered),
+            (4, 5, CustodyMode::FederatedXsl2Tiered),
+            (5, 7, CustodyMode::FederatedXsl2Tiered),
+        ] {
+            let fx = build_fixture(
+                Network::Testnet,
+                m,
+                n,
+                FedStorage::in_memory().unwrap(),
+                TestDigestStarkVerifier,
+                |_| {},
+            );
+            let info = fx.engine.info().unwrap();
+            assert_eq!(info.custody.mode, expected_mode);
+            assert_eq!(info.custody.threshold, m);
+            assert_eq!(info.custody.guardians_total, n);
+        }
     }
 }
