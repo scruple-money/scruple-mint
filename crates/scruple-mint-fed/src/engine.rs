@@ -12,8 +12,8 @@ use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{
     blake3_domain, compute_commitment, compute_federation_id, compute_melt_bind_digest,
-    compute_spend_digest, compute_swap_bind_digest, parse_bech32m_for_network,
-    validate_and_compute_mint_commitments, validate_federation_quorum,
+    compute_spend_digest, compute_swap_bind_digest, format_address_bech32m,
+    parse_bech32m_for_network, validate_and_compute_mint_commitments, validate_federation_quorum,
     validate_non_negative_amount, CheckStateRequest, CheckStateResponse, CustodyConfig,
     CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, Hash32, L1Policy,
     MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState,
@@ -218,6 +218,49 @@ pub struct SolvencySnapshot {
     pub circuit_breaker_tripped: bool,
     pub circuit_breaker_reason: Option<String>,
     pub fast_confirmations_paused: bool,
+}
+
+/// Publicly verifiable on-chain UTXO backing a Cold Reserve or Hot Payout Pool vault address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultReserveUtxo {
+    pub tier: VaultTier,
+    pub derivation_index: u32,
+    pub address: String,
+    #[serde(with = "scruple_cash_core::serde_hex::hex32")]
+    pub txid: Hash32,
+    pub height: u64,
+    pub tx_index: u32,
+    pub out_index: u32,
+    pub amount_grains: u64,
+    pub mature: bool,
+    pub reserved: bool,
+}
+
+/// Publicly verifiable balance summary for a tracked Cold Reserve or Hot Payout Pool address.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultAddressSummary {
+    pub tier: VaultTier,
+    pub derivation_index: u32,
+    pub address: String,
+    pub balance_grains: u64,
+    pub utxo_count: usize,
+}
+
+/// Complete public proof-of-reserves & solvency snapshot combining `SolvencySnapshot`,
+/// active Merkle tree metadata, tracked Cold/Hot vault addresses, and confirmed on-chain UTXOs.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VaultReservesSnapshot {
+    pub solvency: SolvencySnapshot,
+    pub active_tree_id: u32,
+    pub active_tree_leaf_count: u32,
+    #[serde(with = "scruple_cash_core::serde_hex::hex32")]
+    pub active_tree_root: Hash32,
+    pub cold_addresses: Vec<VaultAddressSummary>,
+    pub hot_addresses: Vec<VaultAddressSummary>,
+    pub cold_utxos: Vec<VaultReserveUtxo>,
+    pub hot_utxos: Vec<VaultReserveUtxo>,
+    pub hot_hourly_outflow_grains: u64,
+    pub hot_daily_outflow_grains: u64,
 }
 
 struct EngineMutable {
@@ -2042,6 +2085,128 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         let utxos = self.storage.list_vault_utxos()?;
+        Ok(Self::build_solvency_snapshot(&guard, &state, &utxos))
+    }
+
+    /// Return a complete public proof-of-reserves snapshot including solvency accounting,
+    /// active Merkle tree metadata, Cold/Hot vault addresses, and every confirmed vault UTXO.
+    pub fn reserves_snapshot(&self) -> FedResult<VaultReservesSnapshot> {
+        let guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+        let utxos = self.storage.list_vault_utxos()?;
+        let solvency = Self::build_solvency_snapshot(&guard, &state, &utxos);
+
+        let active_meta = self.storage.load_tree_meta(state.active_tree_id)?;
+        let (active_tree_leaf_count, active_tree_root) = match active_meta {
+            Some(meta) => (
+                meta.leaf_count,
+                meta.final_root.unwrap_or(meta.current_root),
+            ),
+            None => (0, [0u8; 32]),
+        };
+
+        let mut cold_totals: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+        let mut hot_totals: BTreeMap<String, (u64, usize)> = BTreeMap::new();
+        let mut cold_utxos = Vec::new();
+        let mut hot_utxos = Vec::new();
+
+        for rec in &utxos {
+            let address = guard
+                .vault_keys
+                .lookup_by_hash(&rec.utxo.output.addr_hash)
+                .map(|d| d.address.clone())
+                .unwrap_or_else(|| {
+                    format_address_bech32m(
+                        self.config.network,
+                        rec.utxo.output.addr_version,
+                        &rec.utxo.output.addr_hash,
+                    )
+                });
+            let entry = VaultReserveUtxo {
+                tier: rec.tier,
+                derivation_index: rec.derivation_index,
+                address: address.clone(),
+                txid: rec.utxo.txid,
+                height: rec.outpoint.height,
+                tx_index: rec.outpoint.tx_index,
+                out_index: rec.outpoint.out_index,
+                amount_grains: rec.utxo.output.amount,
+                mature: rec.mature,
+                reserved: rec.reserved_by_batch.is_some(),
+            };
+            match rec.tier {
+                VaultTier::ColdReserve => {
+                    let agg = cold_totals.entry(address).or_insert((0, 0));
+                    agg.0 = agg.0.saturating_add(rec.utxo.output.amount);
+                    agg.1 += 1;
+                    cold_utxos.push(entry);
+                }
+                VaultTier::HotPayoutPool => {
+                    let agg = hot_totals.entry(address).or_insert((0, 0));
+                    agg.0 = agg.0.saturating_add(rec.utxo.output.amount);
+                    agg.1 += 1;
+                    hot_utxos.push(entry);
+                }
+            }
+        }
+
+        let sort_utxos = |list: &mut Vec<VaultReserveUtxo>| {
+            list.sort_by(|a, b| {
+                b.height
+                    .cmp(&a.height)
+                    .then_with(|| b.amount_grains.cmp(&a.amount_grains))
+                    .then_with(|| a.tx_index.cmp(&b.tx_index))
+                    .then_with(|| a.out_index.cmp(&b.out_index))
+            });
+        };
+        sort_utxos(&mut cold_utxos);
+        sort_utxos(&mut hot_utxos);
+
+        let build_addr_summaries = |tier: VaultTier,
+                                    totals: &BTreeMap<String, (u64, usize)>|
+         -> Vec<VaultAddressSummary> {
+            guard
+                .vault_keys
+                .tracked_derived_addresses(tier)
+                .into_iter()
+                .map(|d| {
+                    let (balance_grains, utxo_count) =
+                        totals.get(&d.address).copied().unwrap_or((0, 0));
+                    VaultAddressSummary {
+                        tier,
+                        derivation_index: d.index,
+                        address: d.address,
+                        balance_grains,
+                        utxo_count,
+                    }
+                })
+                .collect()
+        };
+
+        let cold_addresses = build_addr_summaries(VaultTier::ColdReserve, &cold_totals);
+        let hot_addresses = build_addr_summaries(VaultTier::HotPayoutPool, &hot_totals);
+        let (hot_hourly_outflow_grains, hot_daily_outflow_grains) =
+            guard.hot_signer.rolling_outflows(state.epoch_timestamp);
+
+        Ok(VaultReservesSnapshot {
+            solvency,
+            active_tree_id: state.active_tree_id,
+            active_tree_leaf_count,
+            active_tree_root,
+            cold_addresses,
+            hot_addresses,
+            cold_utxos,
+            hot_utxos,
+            hot_hourly_outflow_grains,
+            hot_daily_outflow_grains,
+        })
+    }
+
+    fn build_solvency_snapshot(
+        guard: &EngineMutable,
+        state: &StoredFederationState,
+        utxos: &[VaultUtxoRecord],
+    ) -> SolvencySnapshot {
         let confirmed_cold_utxos_grains: u64 = utxos
             .iter()
             .filter(|u| u.tier == VaultTier::ColdReserve)
@@ -2059,7 +2224,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             total_confirmed_melted_grains: state.total_confirmed_melted_grains,
             total_swap_fees_grains: state.total_swap_fees_grains,
         };
-        Ok(SolvencySnapshot {
+        SolvencySnapshot {
             confirmed_cold_utxos_grains,
             confirmed_hot_utxos_grains,
             total_minted_grains: state.total_minted_grains,
@@ -2071,7 +2236,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             circuit_breaker_tripped: guard.hot_signer.is_tripped(),
             circuit_breaker_reason: guard.hot_signer.circuit_breaker_reason.clone(),
             fast_confirmations_paused: state.fast_confirmations_paused,
-        })
+        }
     }
 
     /// Operator reset after investigating & resolving a circuit-breaker alert.

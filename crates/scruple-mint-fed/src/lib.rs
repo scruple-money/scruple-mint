@@ -18,6 +18,7 @@ pub use bft::{
 };
 pub use engine::{
     FederationConfig, FederationEngine, L1SyncReport, MeltBatchReport, SolvencySnapshot,
+    VaultAddressSummary, VaultReserveUtxo, VaultReservesSnapshot,
     DEFAULT_LATE_DEPOSIT_MONITOR_SECS, DEFAULT_SUBTREE_BUCKET_HEIGHT, DEFAULT_TREE_SUNSET_SECS,
     MIN_MAINNET_MIGRATION_GRACE_SECS, MIN_MAINNET_TREE_SUNSET_SECS,
 };

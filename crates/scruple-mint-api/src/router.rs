@@ -6,8 +6,10 @@ use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 
 use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::header::{HeaderName, HeaderValue};
 use axum::http::request::Parts;
 use axum::http::HeaderMap;
+use axum::response::Html;
 use axum::routing::{get, post};
 use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
@@ -24,9 +26,12 @@ use scruple_cash_core::{
     RestoreResponse, SwapRequest, SwapResponse, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
     MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
 };
-use scruple_mint_fed::{FederationEngine, ScrupleL1Rpc, StarkVerifier, SwapMeltStatement};
+use scruple_mint_fed::{
+    FederationEngine, ScrupleL1Rpc, StarkVerifier, SwapMeltStatement, VaultReservesSnapshot,
+};
 
 use crate::error::{codes, ApiError, ApiJson};
+use crate::home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 use crate::rate_limit::{IpRateLimiter, RateLimitClass, RateLimitConfig};
 
 /// Default hard HTTP JSON request body cap (`256 KiB`, comfortably above a `64 KiB` base64 STARK).
@@ -40,6 +45,8 @@ pub struct ApiConfig {
     pub rate_limit: RateLimitConfig,
     /// When `true`, extract client IP from `X-Forwarded-For` (only enable behind a trusted proxy).
     pub trust_forwarded_for: bool,
+    /// Base URL of the Scruple block explorer linked from the mint home page.
+    pub explorer_base_url: String,
 }
 
 impl Default for ApiConfig {
@@ -49,6 +56,7 @@ impl Default for ApiConfig {
             max_stark_proof_bytes: MAX_STARK_PROOF_BYTES,
             rate_limit: RateLimitConfig::default(),
             trust_forwarded_for: false,
+            explorer_base_url: DEFAULT_EXPLORER_BASE_URL.to_string(),
         }
     }
 }
@@ -108,8 +116,10 @@ where
 {
     let max_body = state.config.max_body_bytes;
     Router::new()
+        .route("/", get(handle_home::<R, V>))
         .route("/health", get(handle_health))
         .route("/v1/info", get(handle_info::<R, V>))
+        .route("/v1/reserves", get(handle_reserves::<R, V>))
         .route("/v1/merkle/root/{tree_id}", get(handle_merkle_root::<R, V>))
         .route(
             "/v1/merkle/path/{tree_id}/{leaf_index}",
@@ -247,6 +257,41 @@ fn decode_and_cap_stark_proof(b64: &str, max_bytes: usize) -> Result<Vec<u8>, Ap
     Ok(decoded)
 }
 
+async fn handle_home<R, V>(
+    State(state): State<ApiState<R, V>>,
+) -> Result<(HeaderMap, Html<String>), ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let (info, reserves) = tokio::task::spawn_blocking(move || {
+        let info = engine.info()?;
+        let reserves = engine.reserves_snapshot()?;
+        Ok::<_, scruple_mint_fed::FedError>((info, reserves))
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+
+    let html = render_home_page(&info, &reserves, &state.config.explorer_base_url);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        HeaderName::from_static("x-content-type-options"),
+        HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        HeaderName::from_static("referrer-policy"),
+        HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        HeaderName::from_static("content-security-policy"),
+        HeaderValue::from_static(
+            "default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'; img-src 'self' data:; base-uri 'none'; frame-ancestors 'none'",
+        ),
+    );
+    Ok((headers, Html(html)))
+}
+
 async fn handle_health() -> Json<HealthResponse> {
     Json(HealthResponse { status: "ok" })
 }
@@ -263,6 +308,20 @@ where
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
     Ok(Json(info))
+}
+
+async fn handle_reserves<R, V>(
+    State(state): State<ApiState<R, V>>,
+) -> Result<Json<VaultReservesSnapshot>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let reserves = tokio::task::spawn_blocking(move || engine.reserves_snapshot())
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(reserves))
 }
 
 async fn handle_merkle_root<R, V>(

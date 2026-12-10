@@ -15,7 +15,7 @@ use scruple_cash_core::{min_bft_threshold, validate_federation_quorum, CustodyMo
 use scruple_mint_api::{
     build_router, init_federation_dir, load_federation_engine, serve_listener,
     spawn_background_tasks, ApiConfig, ApiState, BackgroundTaskConfig, InitFederationParams,
-    PolicyOverrides, FEDERATION_CONFIG_FILE,
+    PolicyOverrides, DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE,
 };
 use scruple_mint_fed::{HttpScrupleL1Rpc, ScrupleCashZkVerifier};
 
@@ -143,6 +143,9 @@ enum Commands {
         /// Automatically initialize a fresh data-dir if federation.json does not yet exist.
         #[arg(long, default_value_t = false)]
         auto_init: bool,
+        /// Base URL of the Scruple block explorer linked from the mint home page.
+        #[arg(long, default_value = DEFAULT_EXPLORER_BASE_URL)]
+        explorer_url: String,
     },
     /// Print local federation info and solvency snapshot from --data-dir.
     Status,
@@ -290,6 +293,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             melt_batch_interval_secs,
             trust_forwarded_for,
             auto_init,
+            explorer_url,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
                 let (threshold, guardians_total) =
@@ -324,6 +328,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
             let api_cfg = ApiConfig {
                 trust_forwarded_for: *trust_forwarded_for,
+                explorer_base_url: explorer_url.clone(),
                 ..ApiConfig::default()
             };
             let state = ApiState::<HttpScrupleL1Rpc, ScrupleCashZkVerifier>::new(

@@ -4,6 +4,7 @@
 pub mod background;
 pub mod config;
 pub mod error;
+pub mod home;
 pub mod rate_limit;
 pub mod router;
 
@@ -14,6 +15,7 @@ pub use config::{
     GUARDIAN_KEYS_FILE, STATE_DB_FILE,
 };
 pub use error::{codes as error_codes, ApiError, ApiJson, ErrorBody};
+pub use home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
 pub use rate_limit::{BucketPolicy, IpRateLimiter, RateLimitClass, RateLimitConfig};
 pub use router::{
     build_router, serve_listener, ApiConfig, ApiState, HealthResponse, DEFAULT_MAX_BODY_BYTES,

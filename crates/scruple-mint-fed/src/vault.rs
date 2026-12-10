@@ -324,13 +324,22 @@ impl VaultKeyManager {
 
     /// Return public Bech32m addresses for `tier`.
     pub fn tracked_addresses(&self, tier: VaultTier) -> Vec<String> {
-        let mut items: Vec<&DerivedVaultAddress> = self
+        self.tracked_derived_addresses(tier)
+            .into_iter()
+            .map(|d| d.address)
+            .collect()
+    }
+
+    /// Return all derived vault addresses for `tier`, sorted by derivation `index`.
+    pub fn tracked_derived_addresses(&self, tier: VaultTier) -> Vec<DerivedVaultAddress> {
+        let mut items: Vec<DerivedVaultAddress> = self
             .by_addr_hash
             .values()
             .filter(|d| d.tier == tier)
+            .cloned()
             .collect();
         items.sort_by_key(|d| d.index);
-        items.into_iter().map(|d| d.address.clone()).collect()
+        items
     }
 
     /// Derive Hot Pool SQIsign signing keypairs `(pk, sk)` for `index` (only for online Hot Pool!).

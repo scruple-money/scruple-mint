@@ -25,7 +25,7 @@ use scruple_mint_api::{
 use scruple_mint_fed::{
     FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
     MockScrupleL1Rpc, Output, SwapMeltStatement, TestDigestStarkVerifier, VaultKeyManager,
-    VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    VaultReservesSnapshot, VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
 };
 
 struct TestServer {
@@ -758,4 +758,101 @@ fn init_and_load_federation_reject_unsafe_bft_quorums() {
         err.to_string().contains("unsafe BFT quorum 2-of-4"),
         "expected unsafe BFT quorum error on tampered federation.json, got: {err}"
     );
+}
+
+#[tokio::test]
+async fn home_page_and_reserves_endpoint_show_funded_hot_and_cold_wallets_with_explorer_links() {
+    let srv = spawn_test_server(ApiConfig::default()).await;
+    let client = reqwest::Client::new();
+
+    // Fund Cold Reserve vault address #0 as well so both Hot and Cold vaults have confirmed UTXOs.
+    let info: FederationInfo = client
+        .get(format!("{}/v1/info", srv.base_url))
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let cold_addr = info.custody.cold_vault_addrs[0].clone();
+    let hot_addr = info.custody.hot_pool_addrs[0].clone();
+    let (_ver, cold_hash) = parse_bech32m_for_network(&cold_addr, Network::Devnet).unwrap();
+    let (cold_txid, cold_height) = srv
+        .rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(cold_hash, 25_000_000)]);
+    srv.rpc.mine_empty_blocks(3);
+    srv.engine.tick_l1_sync().unwrap();
+
+    // 1. Verify GET /v1/reserves JSON returns both funded Cold and Hot UTXOs + solvency proof.
+    let reserves_resp = client
+        .get(format!("{}/v1/reserves", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(reserves_resp.status(), 200);
+    let reserves: VaultReservesSnapshot = reserves_resp.json().await.unwrap();
+    assert!(reserves.solvency.is_solvent);
+    assert_eq!(reserves.solvency.confirmed_cold_utxos_grains, 25_000_000);
+    assert_eq!(reserves.solvency.confirmed_hot_utxos_grains, 5_000_000);
+    assert_eq!(reserves.cold_utxos.len(), 1);
+    assert_eq!(reserves.hot_utxos.len(), 1);
+    assert_eq!(reserves.cold_utxos[0].txid, cold_txid);
+    assert_eq!(reserves.cold_utxos[0].height, cold_height);
+    let hot_txid = reserves.hot_utxos[0].txid;
+
+    // 2. Verify GET / renders minimal HTML home page with explorer.scruple.money links & /v1/info.
+    let home_resp = client
+        .get(format!("{}/", srv.base_url))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(home_resp.status(), 200);
+    let ct = home_resp
+        .headers()
+        .get("content-type")
+        .unwrap()
+        .to_str()
+        .unwrap();
+    assert!(ct.starts_with("text/html"), "unexpected content-type: {ct}");
+    assert_eq!(
+        home_resp
+            .headers()
+            .get("x-content-type-options")
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        "nosniff"
+    );
+    assert!(home_resp.headers().contains_key("content-security-policy"));
+
+    let html = home_resp.text().await.unwrap();
+    assert!(html.contains("Proof of Reserves"));
+    assert!(html.contains("Cold Reserve Vault"));
+    assert!(html.contains("Hot Payout Pool"));
+    assert!(html.contains(&format!(
+        "https://explorer.scruple.money/address/{cold_addr}"
+    )));
+    assert!(html.contains(&format!(
+        "https://explorer.scruple.money/address/{hot_addr}"
+    )));
+    assert!(html.contains(&format!(
+        "https://explorer.scruple.money/tx/{}",
+        hex::encode(cold_txid)
+    )));
+    assert!(html.contains(&format!(
+        "https://explorer.scruple.money/tx/{}",
+        hex::encode(hot_txid)
+    )));
+    assert!(html.contains(&format!(
+        "https://explorer.scruple.money/block/{}",
+        reserves.cold_utxos[0].height
+    )));
+    assert!(html.contains(&hex::encode(info.federation_id)));
+    assert!(html.contains("3-of-4"));
+    assert!(html.contains("PQ-STARK-BLAKE3"));
+    assert!(html.contains("℈ 0.3 XSL"));
+    assert!(html.contains("℈ 0.25 XSL"));
+    assert!(html.contains("℈ 0.05 XSL"));
+
+    let _ = srv.shutdown_tx.send(true);
 }
