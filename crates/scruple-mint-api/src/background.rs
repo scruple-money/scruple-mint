@@ -9,6 +9,8 @@ use tokio::task::JoinHandle;
 
 use scruple_mint_fed::{FederationEngine, ScrupleL1Rpc, StarkVerifier};
 
+use crate::bft_driver::DistributedBftDriver;
+
 /// Intervals governing background L1 deposit/confirmation sync and batched melt broadcast.
 #[derive(Debug, Clone, Copy)]
 pub struct BackgroundTaskConfig {
@@ -125,6 +127,93 @@ where
                         }
                         Err(e) => {
                             eprintln!("[scruple-mint] background tick_melt_batch join error: {e}");
+                        }
+                    }
+                }
+                changed = melt_shutdown.changed() => {
+                    if changed.is_err() || *melt_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    BackgroundTaskHandles {
+        l1_sync,
+        melt_batch,
+    }
+}
+
+/// Spawn periodic background tasks for a v0.2 distributed single-key guardian:
+/// - `l1_sync`: runs `sync_from_peers()` on every guardian, and on the current expected leader
+///   drives decentralized median consensus clock advancement (`tick_distributed_clock`),
+///   decentralized L1 deposit observation consensus (`tick_distributed_deposits`), and L1 melt
+///   confirmation consensus (`tick_distributed_l1_confirmations`);
+/// - `melt_batch`: runs `sync_from_peers()` and on the current expected leader drives distributed
+///   melt batch proposal, single-key SQIsign partial signature collection/assembly/broadcast, and
+///   confirmation (`tick_distributed_melts`).
+pub fn spawn_distributed_background_tasks<R, V>(
+    driver: Arc<DistributedBftDriver<R, V>>,
+    config: BackgroundTaskConfig,
+    shutdown: watch::Receiver<bool>,
+) -> BackgroundTaskHandles
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let sync_driver = Arc::clone(&driver);
+    let mut sync_shutdown = shutdown.clone();
+    let sync_interval = config.l1_sync_interval.max(Duration::from_millis(50));
+
+    let l1_sync = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(sync_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    if let Err(e) = sync_driver.sync_from_peers().await {
+                        eprintln!("[scruple-mint] distributed sync_from_peers error: {e}");
+                    }
+                    // Always keep local vault UTXO view refreshed for /v1/reserves and leader handoff.
+                    let eng = Arc::clone(sync_driver.engine());
+                    let _ = tokio::task::spawn_blocking(move || eng.sync_vault_utxos_from_l1()).await;
+
+                    if sync_driver.is_current_leader().await {
+                        if let Err(e) = sync_driver.tick_distributed_clock().await {
+                            eprintln!("[scruple-mint] distributed clock sync error: {e}");
+                        }
+                        if let Err(e) = sync_driver.tick_distributed_deposits().await {
+                            eprintln!("[scruple-mint] distributed deposit consensus error: {e}");
+                        }
+                        if let Err(e) = sync_driver.tick_distributed_l1_confirmations().await {
+                            eprintln!("[scruple-mint] distributed L1 confirmation consensus error: {e}");
+                        }
+                    }
+                }
+                changed = sync_shutdown.changed() => {
+                    if changed.is_err() || *sync_shutdown.borrow() {
+                        break;
+                    }
+                }
+            }
+        }
+    });
+
+    let melt_driver = driver;
+    let mut melt_shutdown = shutdown;
+    let melt_interval = config.melt_batch_interval.max(Duration::from_millis(50));
+
+    let melt_batch = tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(melt_interval);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            tokio::select! {
+                _ = ticker.tick() => {
+                    let _ = melt_driver.sync_from_peers().await;
+                    if melt_driver.is_current_leader().await {
+                        if let Err(e) = melt_driver.tick_distributed_melts().await {
+                            eprintln!("[scruple-mint] distributed melt batch error: {e}");
                         }
                     }
                 }

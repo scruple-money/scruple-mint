@@ -15,11 +15,11 @@ use scruple_cash_core::{
     compute_spend_digest, compute_swap_bind_digest, format_address_bech32m,
     parse_bech32m_for_network, validate_and_compute_mint_commitments, validate_federation_quorum,
     validate_non_negative_amount, CheckStateRequest, CheckStateResponse, CustodyConfig,
-    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor, Hash32, L1Policy,
-    MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState,
-    MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse, MintLimits, MintQuote,
-    MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, Network, RestoreRequest,
-    RestoreResponse, SwapRequest, SwapResponse, TreeState, TreesInfo,
+    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor,
+    GuardianSignature, Hash32, L1Policy, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse,
+    MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
+    MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, Network,
+    RestoreRequest, RestoreResponse, SwapRequest, SwapResponse, TreeState, TreesInfo,
     ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DUST_FLOOR, MAX_CHECKSTATE_BATCH,
     MAX_NOTE_AMOUNT_EXCLUSIVE, MAX_RESTORE_BATCH, MAX_STARK_PROOF_BYTES, MAX_SWAP_INPUTS,
     MAX_SWAP_OUTPUTS, MAX_TREE_LEAVES, MIN_SWAP_INPUTS, SUITE_PQ_STARK_BLAKE3,
@@ -30,8 +30,13 @@ use crate::bft::{
     ConsensusClock, EpochAttestation, GuardianQuorum, ScrupleCashZkVerifier, StarkVerifier,
     SwapMeltStatement, DEFAULT_MAX_CLOCK_STEP_SECS,
 };
+use crate::distributed::{
+    clock_sample_digest, compute_epoch_chain_hash, BftAction, BftActionOutcome, BftLogEntry,
+    BftProposal, BftReplicaState, CommitQc, CommitVote, DepositObservation, MeltPartialSig,
+    PrepareQc, PrepareVote, TxConfirmObservation, ViewChangeMsg,
+};
 use crate::error::{FedError, FedResult};
-use crate::l1_tx::{OutPoint, Transaction};
+use crate::l1_tx::{MultisigDescriptor, OutPoint, Output, PartialInput, Transaction, Utxo};
 use crate::rpc_client::ScrupleL1Rpc;
 use crate::storage::{
     FedStorage, MeltBatchState, PrunedTreeSnapshot, StoredDepositQuote, StoredEpochHeader,
@@ -351,7 +356,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     leaf_count: 0,
                     anchor_root: tree0.current_root,
                 };
-                let sigs = quorum.attest_epoch(&init_att)?;
+                let sigs = if quorum.is_distributed_single_key() {
+                    vec![quorum.sign_local_digest(&init_att.digest())?]
+                } else {
+                    quorum.attest_epoch(&init_att)?
+                };
                 let epoch0 = StoredEpochHeader {
                     epoch_id: 0,
                     epoch_timestamp: init_state.epoch_timestamp,
@@ -362,12 +371,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     guardian_sigs: sigs,
                 };
                 let signer = IsolatedHotSigner::new(config.hot_signer_policy.clone());
+                let replica_state = BftReplicaState::genesis(&federation_id);
 
                 let wtx = storage.begin_write()?;
                 FedStorage::write_fed_state(&wtx, &init_state)?;
                 FedStorage::write_tree_meta(&wtx, &tree0)?;
                 FedStorage::write_epoch(&wtx, &epoch0)?;
                 FedStorage::write_hot_signer_in_wtx(&wtx, &signer)?;
+                FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica_state)?;
                 wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
                 (init_state, signer)
             }
@@ -413,6 +424,63 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
     pub fn rpc(&self) -> &R {
         &self.rpc
+    }
+
+    pub fn config(&self) -> &FederationConfig {
+        &self.config
+    }
+
+    fn attest_epoch_for_read(
+        &self,
+        state: &StoredFederationState,
+        tree_id: u32,
+        leaf_count: u32,
+        anchor_root: Hash32,
+    ) -> FedResult<(u64, u64, Vec<GuardianSignature>)> {
+        if !self.quorum.is_distributed_single_key() {
+            let att = EpochAttestation {
+                federation_id: self.federation_id,
+                epoch_id: state.epoch_id,
+                epoch_timestamp: state.epoch_timestamp,
+                tree_id,
+                leaf_count,
+                anchor_root,
+            };
+            let sigs = self.quorum.attest_epoch(&att)?;
+            return Ok((state.epoch_id, state.epoch_timestamp, sigs));
+        }
+
+        let min_sigs = self.quorum.threshold as usize;
+        if let Some(hdr) = self.storage.load_epoch(state.epoch_id)? {
+            if hdr.tree_id == tree_id
+                && hdr.leaf_count == leaf_count
+                && hdr.anchor_root == anchor_root
+                && hdr.guardian_sigs.len() >= min_sigs
+            {
+                return Ok((hdr.epoch_id, hdr.epoch_timestamp, hdr.guardian_sigs));
+            }
+        }
+        if let Some(hdr) =
+            self.storage
+                .load_latest_quorum_epoch_for_tree(tree_id, &anchor_root, min_sigs)?
+        {
+            if hdr.leaf_count == leaf_count {
+                return Ok((hdr.epoch_id, hdr.epoch_timestamp, hdr.guardian_sigs));
+            }
+        }
+        let att = EpochAttestation {
+            federation_id: self.federation_id,
+            epoch_id: state.epoch_id,
+            epoch_timestamp: state.epoch_timestamp,
+            tree_id,
+            leaf_count,
+            anchor_root,
+        };
+        Ok((
+            state.epoch_id,
+            state.epoch_timestamp,
+            vec![self.quorum.sign_local_digest(&att.digest())?],
+        ))
     }
 
     fn load_state(&self) -> FedResult<StoredFederationState> {
@@ -495,22 +563,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Err(FedError::PrunedTree(tree_id));
         }
         let anchor_root = meta.final_root.unwrap_or(meta.current_root);
-        let att = EpochAttestation {
-            federation_id: self.federation_id,
-            epoch_id: state.epoch_id,
-            epoch_timestamp: state.epoch_timestamp,
-            tree_id,
-            leaf_count: meta.leaf_count,
-            anchor_root,
-        };
-        let guardian_sigs = self.quorum.attest_epoch(&att)?;
+        let (epoch_id, epoch_timestamp, guardian_sigs) =
+            self.attest_epoch_for_read(&state, tree_id, meta.leaf_count, anchor_root)?;
         Ok(MerkleRootResponse {
             tree_id,
             state: meta.state,
             leaf_count: meta.leaf_count,
             anchor_root,
-            epoch_id: state.epoch_id,
-            epoch_timestamp: state.epoch_timestamp,
+            epoch_id,
+            epoch_timestamp,
             guardian_sigs,
         })
     }
@@ -520,22 +581,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let state = self.load_state()?;
         let (siblings, meta) = self.storage.read_merkle_path(tree_id, leaf_index)?;
         let anchor_root = meta.final_root.unwrap_or(meta.current_root);
-        let att = EpochAttestation {
-            federation_id: self.federation_id,
-            epoch_id: state.epoch_id,
-            epoch_timestamp: state.epoch_timestamp,
-            tree_id,
-            leaf_count: meta.leaf_count,
-            anchor_root,
-        };
-        let guardian_sigs = self.quorum.attest_epoch(&att)?;
+        let (epoch_id, epoch_timestamp, guardian_sigs) =
+            self.attest_epoch_for_read(&state, tree_id, meta.leaf_count, anchor_root)?;
         Ok(MerklePathResponse {
             tree_id,
             leaf_index,
             siblings,
             anchor_root,
-            epoch_id: state.epoch_id,
-            epoch_timestamp: state.epoch_timestamp,
+            epoch_id,
+            epoch_timestamp,
             guardian_sigs,
         })
     }
@@ -561,15 +615,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             self.storage
                 .read_merkle_subtree(tree_id, bucket_index, bucket_height)?;
         let anchor_root = meta.final_root.unwrap_or(meta.current_root);
-        let att = EpochAttestation {
-            federation_id: self.federation_id,
-            epoch_id: state.epoch_id,
-            epoch_timestamp: state.epoch_timestamp,
-            tree_id,
-            leaf_count: meta.leaf_count,
-            anchor_root,
-        };
-        let guardian_sigs = self.quorum.attest_epoch(&att)?;
+        let (epoch_id, epoch_timestamp, guardian_sigs) =
+            self.attest_epoch_for_read(&state, tree_id, meta.leaf_count, anchor_root)?;
         Ok(MerkleSubtreeResponse {
             tree_id,
             bucket_index,
@@ -577,8 +624,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             leaves,
             upper_siblings,
             anchor_root,
-            epoch_id: state.epoch_id,
-            epoch_timestamp: state.epoch_timestamp,
+            epoch_id,
+            epoch_timestamp,
             guardian_sigs,
         })
     }
@@ -2606,6 +2653,3054 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let wtx = self.storage.begin_write()?;
         FedStorage::write_fed_state(&wtx, &state)?;
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    // -----------------------------------------------------------------------
+    // 8. v0.2 Distributed Multi-Server 2-Phase BFT Consensus & Partial Multisig
+    // -----------------------------------------------------------------------
+
+    /// Return this guardian's persisted distributed BFT replica state (`BFT_LOCK_TABLE`),
+    /// defaulting to deterministic genesis if the database was initialized prior to v0.2.
+    pub fn bft_replica_state(&self) -> FedResult<BftReplicaState> {
+        Ok(self
+            .storage
+            .load_bft_replica_state()?
+            .unwrap_or_else(|| BftReplicaState::genesis(&self.federation_id)))
+    }
+
+    /// Deterministic round-robin BFT leader for `(epoch_seq, view)` over sorted guardian IDs.
+    pub fn expected_leader(&self, epoch_seq: u64, view: u64) -> u8 {
+        let ids = self.quorum.sorted_guardian_ids();
+        let idx = (epoch_seq.wrapping_add(view) as usize) % ids.len();
+        ids[idx]
+    }
+
+    /// Sign a local wall-clock timestamp sample with this guardian's ML-DSA-65 BFT key for
+    /// inclusion in `BftAction::AdvanceClock`.
+    pub fn sign_local_clock_sample(&self, timestamp_unix: u64) -> FedResult<(u8, u64, Vec<u8>)> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let digest = clock_sample_digest(&self.federation_id, local_id, timestamp_unix);
+        let sig = self.quorum.sign_local_digest(&digest)?;
+        Ok((local_id, timestamp_unix, sig.signature))
+    }
+
+    /// Sync local `VAULT_UTXOS_TABLE` from this guardian's own Scruple L1 full node without
+    /// mutating any BFT-replicated deposit or melt state. Returns `(cold_balance, hot_balance)`.
+    pub fn sync_vault_utxos_from_l1(&self) -> FedResult<(u64, u64)> {
+        let guard = self.inner.lock().unwrap();
+        let existing_utxos = self.storage.list_vault_utxos()?;
+        let existing_reservations: BTreeMap<OutPoint, Option<String>> = existing_utxos
+            .iter()
+            .map(|u| (u.outpoint, u.reserved_by_batch.clone()))
+            .collect();
+        let tracked_hashes = guard.vault_keys.tracked_addr_hashes(None);
+        let l1_utxos = self.rpc.utxos(&tracked_hashes)?;
+
+        let mut cold_balance = 0u64;
+        let mut hot_balance = 0u64;
+        let mut synced_utxos = Vec::with_capacity(l1_utxos.len());
+        let mut new_outpoints = BTreeSet::new();
+        for su in l1_utxos {
+            if let Some(derived) = guard.vault_keys.lookup_by_hash(&su.utxo.output.addr_hash) {
+                let reserved = existing_reservations
+                    .get(&su.outpoint)
+                    .cloned()
+                    .unwrap_or(None);
+                match derived.tier {
+                    VaultTier::ColdReserve => {
+                        cold_balance = cold_balance.saturating_add(su.utxo.output.amount);
+                    }
+                    VaultTier::HotPayoutPool => {
+                        hot_balance = hot_balance.saturating_add(su.utxo.output.amount);
+                    }
+                }
+                new_outpoints.insert(su.outpoint);
+                synced_utxos.push(VaultUtxoRecord {
+                    tier: derived.tier,
+                    derivation_index: derived.index,
+                    outpoint: su.outpoint,
+                    utxo: su.utxo,
+                    mature: su.mature,
+                    reserved_by_batch: reserved,
+                });
+            }
+        }
+
+        let wtx = self.storage.begin_write()?;
+        for old in &existing_utxos {
+            if !new_outpoints.contains(&old.outpoint) {
+                FedStorage::remove_vault_utxo_in_wtx(&wtx, &old.outpoint)?;
+            }
+        }
+        for rec in &synced_utxos {
+            FedStorage::write_vault_utxo_in_wtx(&wtx, rec)?;
+        }
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok((cold_balance, hot_balance))
+    }
+
+    /// Construct a deterministic `BftAction::CreateMintQuote` for BFT proposal WITHOUT mutating
+    /// local storage (intended for the round leader before calling [`Self::build_proposal`]).
+    pub fn build_create_mint_quote_action(&self, req: &MintQuoteRequest) -> FedResult<BftAction> {
+        let mut guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+        if state.status == FederationStatus::Migrating {
+            return Err(FedError::FederationMigrating);
+        }
+        if req.amount_grains < self.config.limits.min_mint_grains
+            || req.amount_grains > self.config.limits.max_mint_grains
+        {
+            return Err(FedError::InvalidRequest(format!(
+                "mint amount {} outside bounds {}..={}",
+                req.amount_grains,
+                self.config.limits.min_mint_grains,
+                self.config.limits.max_mint_grains
+            )));
+        }
+        let utxos = self.storage.list_vault_utxos()?;
+        let hot_balance: u64 = utxos
+            .iter()
+            .filter(|u| u.tier == VaultTier::HotPayoutPool)
+            .map(|u| u.utxo.output.amount)
+            .sum();
+        let tier = guard.vault_keys.select_deposit_tier(
+            hot_balance,
+            req.amount_grains,
+            &self.config.hot_signer_policy,
+            state.next_cold_index,
+        );
+        let deposit_index = match tier {
+            VaultTier::ColdReserve => state.next_cold_index,
+            VaultTier::HotPayoutPool => state.next_hot_index,
+        };
+        let derived = guard.vault_keys.derive_address(tier, deposit_index)?;
+        let quote_id = format!("mq_{:016x}", state.next_quote_seq);
+        let created_unix = state.epoch_timestamp;
+        let expiry_unix = created_unix.saturating_add(self.config.mint_quote_ttl_secs);
+        let monitor_until_unix =
+            expiry_unix.saturating_add(self.config.l1_policy.late_deposit_monitor_secs);
+
+        Ok(BftAction::CreateMintQuote {
+            quote_id,
+            deposit_index,
+            amount_grains: req.amount_grains,
+            created_unix,
+            expiry_unix,
+            monitor_until_unix,
+            is_hot_address: tier == VaultTier::HotPayoutPool,
+            address: derived.address,
+        })
+    }
+
+    /// Construct a deterministic `BftAction::CreateMeltQuote` for BFT proposal WITHOUT mutating
+    /// local storage.
+    pub fn build_create_melt_quote_action(&self, req: MeltQuoteRequest) -> FedResult<BftAction> {
+        let _ = parse_bech32m_for_network(&req.address, self.config.network)?;
+        if req.amount_grains < self.config.limits.min_melt_grains.max(DUST_FLOOR)
+            || req.amount_grains > self.config.limits.max_melt_grains
+        {
+            return Err(FedError::InvalidRequest(format!(
+                "melt amount {} outside bounds {}..={}",
+                req.amount_grains,
+                self.config.limits.min_melt_grains.max(DUST_FLOOR),
+                self.config.limits.max_melt_grains
+            )));
+        }
+        let _guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+        let quote_id = format!("mlq_{:016x}", state.next_quote_seq);
+        let fee_reserve_grains = match req.speed {
+            MeltSpeed::Batched => self.config.fees.min_melt_fee_reserve_grains,
+            MeltSpeed::Immediate => self
+                .config
+                .fees
+                .min_melt_fee_reserve_grains
+                .saturating_mul(2),
+        };
+        let created_unix = state.epoch_timestamp;
+        let expiry_unix = created_unix.saturating_add(self.config.melt_quote_ttl_secs);
+        Ok(BftAction::CreateMeltQuote {
+            quote_id,
+            req,
+            fee_reserve_grains,
+            created_unix,
+            expiry_unix,
+        })
+    }
+
+    /// Construct a deterministic `BftAction::ProposeMeltBatch` from queued `Pending | AwaitingRefill`
+    /// melts and unreserved mature Hot Pool UTXOs WITHOUT signing or mutating local storage.
+    /// Returns `Ok(None)` if no melts are queued or Hot Pool liquidity is insufficient.
+    pub fn build_melt_batch_proposal_action(&self) -> FedResult<Option<BftAction>> {
+        let mut guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+
+        let all_utxos = self.storage.list_vault_utxos()?;
+        let mut avail_hot_utxos: Vec<VaultUtxoRecord> = all_utxos
+            .iter()
+            .filter(|u| {
+                u.tier == VaultTier::HotPayoutPool && u.mature && u.reserved_by_batch.is_none()
+            })
+            .cloned()
+            .collect();
+        avail_hot_utxos.sort_by_key(|u| u.outpoint);
+
+        let mut queued: Vec<StoredMeltRecord> = self
+            .storage
+            .list_all_melts()?
+            .into_iter()
+            .filter(|m| {
+                matches!(m.state, MeltState::Pending | MeltState::AwaitingRefill)
+                    && m.batch_id.is_none()
+            })
+            .collect();
+        queued.sort_by(|a, b| a.quote_id.cmp(&b.quote_id));
+        if queued.is_empty() {
+            return Ok(None);
+        }
+
+        let batch_melts: Vec<StoredMeltRecord> =
+            queued.into_iter().take(MAX_MELTS_PER_BATCH).collect();
+        let total_payout: u64 = batch_melts
+            .iter()
+            .try_fold(0u64, |acc, m| acc.checked_add(m.payout_amount_grains))
+            .ok_or_else(|| FedError::InvalidRequest("batch payout overflow".into()))?;
+        let total_fee_reserve: u64 = batch_melts
+            .iter()
+            .try_fold(0u64, |acc, m| acc.checked_add(m.fee_reserve_grains))
+            .ok_or_else(|| FedError::InvalidRequest("batch fee reserve overflow".into()))?;
+
+        let mut selected_inputs = Vec::new();
+        let mut selected_sum = 0u64;
+        let mut fee_to_pay = self.config.hot_signer_policy.min_tx_fee_grains;
+        for u in &avail_hot_utxos {
+            selected_inputs.push(u.clone());
+            selected_sum = selected_sum.saturating_add(u.utxo.output.amount);
+            fee_to_pay = crate::vault::estimate_multisig_tx_fee(
+                selected_inputs.len(),
+                batch_melts.len() + 1,
+                self.config.threshold,
+                self.config.guardians.len() as u8,
+                &self.config.hot_signer_policy,
+            )
+            .min(total_fee_reserve.max(self.config.hot_signer_policy.min_tx_fee_grains));
+            if selected_sum >= total_payout.saturating_add(fee_to_pay) {
+                break;
+            }
+        }
+        let min_needed = total_payout.saturating_add(fee_to_pay);
+        if selected_inputs.is_empty() || selected_sum < min_needed {
+            return Ok(None);
+        }
+
+        let change_addr = guard
+            .vault_keys
+            .derive_address(VaultTier::HotPayoutPool, state.next_hot_index)?;
+
+        let mut outputs: Vec<Output> = batch_melts
+            .iter()
+            .map(|m| {
+                Output::new(
+                    m.recipient_addr_version,
+                    m.recipient_addr_hash,
+                    m.payout_amount_grains,
+                )
+            })
+            .collect();
+        let raw_change = selected_sum - min_needed;
+        let (change_amount_grains, change_out_index) = if raw_change >= DUST_FLOOR {
+            let idx = outputs.len() as u32;
+            outputs.push(Output::new_v2(change_addr.addr_hash, raw_change));
+            (raw_change, Some(idx))
+        } else {
+            (0, None)
+        };
+        let fee_grains = selected_sum - total_payout - change_amount_grains;
+
+        let inputs: Vec<PartialInput> = selected_inputs
+            .iter()
+            .map(|u| PartialInput {
+                outpoint: u.outpoint,
+                utxo: u.utxo.clone(),
+            })
+            .collect();
+        let unsigned_tx = Transaction {
+            inputs: inputs.iter().map(|i| i.outpoint).collect(),
+            outputs: outputs.clone(),
+            auth: Vec::new(),
+            coinbase_height: None,
+        };
+        let l1_txid = unsigned_tx.txid();
+        let unsigned_tx_bytes = unsigned_tx.to_bytes();
+        let batch_id = format!("mb_{:016x}", state.next_batch_seq);
+
+        Ok(Some(BftAction::ProposeMeltBatch {
+            batch_id,
+            melt_quote_ids: batch_melts.into_iter().map(|m| m.quote_id).collect(),
+            inputs,
+            outputs,
+            fee_grains,
+            change_amount_grains,
+            change_out_index,
+            unsigned_tx_bytes,
+            l1_txid,
+        }))
+    }
+
+    /// Build and sign a Phase-1 [`BftProposal`] as the deterministic round-robin leader for
+    /// `(current_epoch_seq + 1, view)`.
+    pub fn build_proposal(
+        &self,
+        view: u64,
+        epoch_timestamp: u64,
+        action: BftAction,
+    ) -> FedResult<BftProposal> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let replica = self.bft_replica_state()?;
+        let state = self.load_state()?;
+        let next_seq = replica.current_epoch_seq + 1;
+        let expected = self.expected_leader(next_seq, view);
+        if local_id != expected {
+            return Err(FedError::Quorum(format!(
+                "local guardian {local_id} is not expected leader {expected} for (epoch_seq={next_seq}, view={view})"
+            )));
+        }
+        if epoch_timestamp < state.epoch_timestamp {
+            return Err(FedError::InvalidRequest(format!(
+                "proposal epoch_timestamp {epoch_timestamp} < current {}",
+                state.epoch_timestamp
+            )));
+        }
+
+        let mut proposal = BftProposal {
+            federation_id: self.federation_id,
+            epoch_seq: next_seq,
+            view,
+            prev_epoch_hash: replica.last_epoch_hash,
+            proposer_id: local_id,
+            epoch_timestamp,
+            action,
+            proposer_sig: Vec::new(),
+        };
+        let digest = proposal.digest();
+        let sig = self.quorum.sign_local_digest(&digest)?;
+        proposal.proposer_sig = sig.signature;
+        Ok(proposal)
+    }
+
+    /// Construct a signed [`ViewChangeMsg`] requesting transition to `new_view` (preserving any
+    /// durable `PrepareLock` from `BFT_LOCK_TABLE`).
+    pub fn build_view_change(&self, new_view: u64) -> FedResult<ViewChangeMsg> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let replica = self.bft_replica_state()?;
+        let mut msg = ViewChangeMsg {
+            federation_id: self.federation_id,
+            epoch_seq: replica.current_epoch_seq + 1,
+            new_view,
+            locked_view: replica.locked_view,
+            locked_proposal_hash: replica.locked_proposal_hash,
+            locked_prepare_qc: replica.locked_prepare_qc,
+            sender_id: local_id,
+            sig: Vec::new(),
+        };
+        let sig = self.quorum.sign_local_digest(&msg.digest())?;
+        msg.sig = sig.signature;
+        Ok(msg)
+    }
+
+    /// Durably record a verified `PrepareQc` lock in `BFT_LOCK_TABLE` (used when entering Phase 2
+    /// or processing a view-change so this replica will never vote Prepare for a conflicting
+    /// proposal at a higher view).
+    pub fn lock_on_prepare_qc(
+        &self,
+        proposal: &BftProposal,
+        prepare_qc: &PrepareQc,
+    ) -> FedResult<()> {
+        let prop_hash = proposal.digest();
+        prepare_qc.verify(
+            &self.quorum,
+            &self.federation_id,
+            proposal.epoch_seq,
+            proposal.view,
+            &prop_hash,
+        )?;
+        let _guard = self.inner.lock().unwrap();
+        let mut replica = self.bft_replica_state()?;
+        if proposal.epoch_seq != replica.current_epoch_seq + 1 {
+            return Err(FedError::Quorum(format!(
+                "cannot lock PrepareQc for epoch_seq {} (current {})",
+                proposal.epoch_seq, replica.current_epoch_seq
+            )));
+        }
+        if replica.locked_proposal_hash.is_none() || proposal.view >= replica.locked_view {
+            replica.locked_proposal_hash = Some(prop_hash);
+            replica.locked_view = proposal.view;
+            replica.locked_prepare_qc = Some(prepare_qc.clone());
+            replica.current_view = replica.current_view.max(proposal.view);
+            let wtx = self.storage.begin_write()?;
+            FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica)?;
+            wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Phase-1 Prepare handler: independently verifies the proposal header, leader signature,
+    /// anti-equivocation & `PrepareLock` safety invariants, and full [`BftAction`] semantics
+    /// (including off-lock STARK verification, quorum L1 observations, and Hot Pool policy),
+    /// durably persists the Prepare vote lock in `BFT_LOCK_TABLE` BEFORE returning a signed
+    /// [`PrepareVote`].
+    pub fn handle_prepare(&self, proposal: &BftProposal) -> FedResult<PrepareVote> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        self.verify_proposal_envelope(proposal)?;
+
+        // Perform heavy STARK verification off-lock before acquiring `self.inner`.
+        self.verify_action_stark_off_lock(&proposal.action)?;
+
+        let mut guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+        let mut replica = self.bft_replica_state()?;
+
+        if proposal.epoch_seq != replica.current_epoch_seq + 1 {
+            return Err(FedError::Quorum(format!(
+                "unexpected proposal epoch_seq {} (expected {})",
+                proposal.epoch_seq,
+                replica.current_epoch_seq + 1
+            )));
+        }
+        if proposal.prev_epoch_hash != replica.last_epoch_hash {
+            return Err(FedError::Quorum(
+                "proposal prev_epoch_hash does not match replica last_epoch_hash".into(),
+            ));
+        }
+        if proposal.view < replica.current_view {
+            return Err(FedError::Quorum(format!(
+                "stale proposal view {} < current_view {}",
+                proposal.view, replica.current_view
+            )));
+        }
+
+        let prop_hash = proposal.digest();
+
+        // Byzantine anti-equivocation lock: NEVER sign two distinct proposals at the same (epoch_seq, view)!
+        if let Some((voted_seq, voted_view, voted_hash)) = replica.voted_prepare {
+            if voted_seq == proposal.epoch_seq && voted_view == proposal.view {
+                if voted_hash != prop_hash {
+                    return Err(FedError::Quorum(format!(
+                        "equivocation rejected: already voted Prepare for a different proposal at (epoch_seq={}, view={})",
+                        proposal.epoch_seq, proposal.view
+                    )));
+                }
+                // Idempotent retry of the exact same proposal -> return identical vote.
+                let mut vote = PrepareVote {
+                    federation_id: self.federation_id,
+                    epoch_seq: proposal.epoch_seq,
+                    view: proposal.view,
+                    proposal_hash: prop_hash,
+                    voter_id: local_id,
+                    sig: Vec::new(),
+                };
+                let sig = self.quorum.sign_local_digest(&vote.digest())?;
+                vote.sig = sig.signature;
+                return Ok(vote);
+            }
+        }
+
+        // PrepareLock safety: if locked on a PrepareQc from an earlier view, refuse conflicting proposal.
+        if let Some(locked_hash) = replica.locked_proposal_hash {
+            if locked_hash != prop_hash {
+                return Err(FedError::Quorum(
+                    "PrepareLock safety violation: replica is locked on a different proposal_hash"
+                        .into(),
+                ));
+            }
+        }
+
+        // Independently validate proposal timestamp & action semantics.
+        self.validate_proposal_timestamp(&state, proposal.epoch_timestamp, &proposal.action)?;
+        self.validate_bft_action(
+            &mut guard,
+            &state,
+            proposal.epoch_timestamp,
+            &proposal.action,
+            true,
+            false,
+        )?;
+
+        // DURABLE SAFETY LOCK: persist `voted_prepare` to `redb` BEFORE emitting signed PrepareVote!
+        replica.voted_prepare = Some((proposal.epoch_seq, proposal.view, prop_hash));
+        replica.current_view = replica.current_view.max(proposal.view);
+        let wtx = self.storage.begin_write()?;
+        FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica)?;
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+
+        let mut vote = PrepareVote {
+            federation_id: self.federation_id,
+            epoch_seq: proposal.epoch_seq,
+            view: proposal.view,
+            proposal_hash: prop_hash,
+            voter_id: local_id,
+            sig: Vec::new(),
+        };
+        let sig = self.quorum.sign_local_digest(&vote.digest())?;
+        vote.sig = sig.signature;
+        Ok(vote)
+    }
+
+    /// Phase-2 Commit handler: verifies `prepare_qc` (`>= M` valid ML-DSA-65 [`PrepareVote`]s),
+    /// applies `proposal.action` deterministically inside a single ACID `redb` `WriteTransaction`,
+    /// updates `BFT_LOCK_TABLE`, `BFT_LOG_TABLE`, and `EPOCHS_TABLE`, and returns a signed
+    /// [`CommitVote`] (carrying BOTH `commit_sig` and `attestation_sig`) plus the typed
+    /// [`BftActionOutcome`].
+    pub fn handle_commit(
+        &self,
+        proposal: &BftProposal,
+        prepare_qc: &PrepareQc,
+    ) -> FedResult<(CommitVote, BftActionOutcome)> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        self.verify_proposal_envelope(proposal)?;
+        let prop_hash = proposal.digest();
+        prepare_qc.verify(
+            &self.quorum,
+            &self.federation_id,
+            proposal.epoch_seq,
+            proposal.view,
+            &prop_hash,
+        )?;
+
+        // Check if already committed at `proposal.epoch_seq` (idempotent retry) before running STARK.
+        if let Some(existing) = self.storage.load_bft_log_entry(proposal.epoch_seq)? {
+            if existing.proposal.digest() != prop_hash {
+                return Err(FedError::Quorum(format!(
+                    "conflicting commit at already-committed epoch_seq {}",
+                    proposal.epoch_seq
+                )));
+            }
+            let att = EpochAttestation {
+                federation_id: self.federation_id,
+                epoch_id: existing.commit_qc.result_epoch_id,
+                epoch_timestamp: existing.commit_qc.epoch_timestamp,
+                tree_id: existing.commit_qc.result_tree_id,
+                leaf_count: existing.commit_qc.result_leaf_count,
+                anchor_root: existing.commit_qc.result_anchor_root,
+            };
+            let att_sig = self.quorum.sign_local_digest(&att.digest())?;
+            let mut cv = CommitVote {
+                federation_id: self.federation_id,
+                epoch_seq: existing.epoch_seq,
+                view: existing.proposal.view,
+                proposal_hash: prop_hash,
+                result_epoch_id: existing.commit_qc.result_epoch_id,
+                result_tree_id: existing.commit_qc.result_tree_id,
+                result_leaf_count: existing.commit_qc.result_leaf_count,
+                result_anchor_root: existing.commit_qc.result_anchor_root,
+                epoch_timestamp: existing.commit_qc.epoch_timestamp,
+                voter_id: local_id,
+                commit_sig: Vec::new(),
+                attestation_sig: att_sig.signature,
+            };
+            cv.commit_sig = self
+                .quorum
+                .sign_local_digest(&cv.commit_digest())?
+                .signature;
+            return Ok((cv, BftActionOutcome::Applied));
+        }
+
+        // Defensive off-lock STARK verification (in case replica missed Phase-1 Prepare).
+        self.verify_action_stark_off_lock(&proposal.action)?;
+
+        let mut guard = self.inner.lock().unwrap();
+        let mut state = self.load_state()?;
+        let mut replica = self.bft_replica_state()?;
+
+        if proposal.epoch_seq != replica.current_epoch_seq + 1 {
+            return Err(FedError::Quorum(format!(
+                "commit epoch_seq {} != expected {}",
+                proposal.epoch_seq,
+                replica.current_epoch_seq + 1
+            )));
+        }
+        if proposal.prev_epoch_hash != replica.last_epoch_hash {
+            return Err(FedError::Quorum(
+                "commit proposal prev_epoch_hash mismatch".into(),
+            ));
+        }
+
+        self.validate_proposal_timestamp(&state, proposal.epoch_timestamp, &proposal.action)?;
+        self.validate_bft_action(
+            &mut guard,
+            &state,
+            proposal.epoch_timestamp,
+            &proposal.action,
+            true,
+            false,
+        )?;
+
+        let wtx = self.storage.begin_write()?;
+        let (mut outcome, res_tree_id, res_leaf_count, res_anchor_root) =
+            self.apply_bft_action_in_wtx(&wtx, &mut guard, &mut state, &proposal.action, &[])?;
+
+        let att = EpochAttestation {
+            federation_id: self.federation_id,
+            epoch_id: state.epoch_id,
+            epoch_timestamp: state.epoch_timestamp,
+            tree_id: res_tree_id,
+            leaf_count: res_leaf_count,
+            anchor_root: res_anchor_root,
+        };
+        let att_sig = self.quorum.sign_local_digest(&att.digest())?;
+        let mut cv = CommitVote {
+            federation_id: self.federation_id,
+            epoch_seq: proposal.epoch_seq,
+            view: proposal.view,
+            proposal_hash: prop_hash,
+            result_epoch_id: state.epoch_id,
+            result_tree_id: res_tree_id,
+            result_leaf_count: res_leaf_count,
+            result_anchor_root: res_anchor_root,
+            epoch_timestamp: state.epoch_timestamp,
+            voter_id: local_id,
+            commit_sig: Vec::new(),
+            attestation_sig: att_sig.signature.clone(),
+        };
+        cv.commit_sig = self
+            .quorum
+            .sign_local_digest(&cv.commit_digest())?
+            .signature;
+
+        let initial_sigs = vec![att_sig];
+        Self::patch_outcome_sigs(&mut outcome, &initial_sigs);
+        self.patch_persisted_action_sigs_in_wtx(&wtx, &proposal.action, &initial_sigs)?;
+
+        replica.current_epoch_seq = proposal.epoch_seq;
+        replica.current_view = 0;
+        replica.locked_proposal_hash = None;
+        replica.locked_view = 0;
+        replica.locked_prepare_qc = None;
+        replica.voted_prepare = None;
+        replica.last_epoch_hash = compute_epoch_chain_hash(
+            &self.federation_id,
+            &proposal.prev_epoch_hash,
+            proposal.epoch_seq,
+            &prop_hash,
+            &res_anchor_root,
+        );
+
+        let provisional_commit_qc = CommitQc {
+            federation_id: self.federation_id,
+            epoch_seq: proposal.epoch_seq,
+            view: proposal.view,
+            proposal_hash: prop_hash,
+            result_epoch_id: state.epoch_id,
+            result_tree_id: res_tree_id,
+            result_leaf_count: res_leaf_count,
+            result_anchor_root: res_anchor_root,
+            epoch_timestamp: state.epoch_timestamp,
+            votes: vec![cv.clone()],
+        };
+        let log_entry = BftLogEntry {
+            epoch_seq: proposal.epoch_seq,
+            proposal: proposal.clone(),
+            prepare_qc: prepare_qc.clone(),
+            commit_qc: provisional_commit_qc,
+            result_epoch_id: state.epoch_id,
+            result_anchor_root: res_anchor_root,
+        };
+
+        FedStorage::write_epoch(
+            &wtx,
+            &StoredEpochHeader {
+                epoch_id: state.epoch_id,
+                epoch_timestamp: state.epoch_timestamp,
+                active_tree_id: state.active_tree_id,
+                tree_id: res_tree_id,
+                leaf_count: res_leaf_count,
+                anchor_root: res_anchor_root,
+                guardian_sigs: initial_sigs,
+            },
+        )?;
+        FedStorage::write_bft_log_entry_in_wtx(&wtx, &log_entry)?;
+        FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica)?;
+        FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        FedStorage::write_fed_state(&wtx, &state)?;
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+
+        guard.clock.epoch_timestamp = state.epoch_timestamp;
+        Ok((cv, outcome))
+    }
+
+    /// Finalize an already-committed BFT epoch once `>= M` [`CommitVote`]s have been collected
+    /// into a [`CommitQc`], persisting the full `$M$-of-$N$` ML-DSA-65 `EpochAttestation`
+    /// signatures into `BFT_LOG_TABLE`, `EPOCHS_TABLE`, and cached client responses.
+    pub fn handle_finalize_commit_qc(&self, epoch_seq: u64, commit_qc: &CommitQc) -> FedResult<()> {
+        let _guard = self.inner.lock().unwrap();
+        let mut entry = self
+            .storage
+            .load_bft_log_entry(epoch_seq)?
+            .ok_or_else(|| FedError::NotFound(format!("bft log entry {epoch_seq}")))?;
+        let prop_hash = entry.proposal.digest();
+        let att_sigs = commit_qc.verify_and_extract_attestation_sigs(
+            &self.quorum,
+            &self.federation_id,
+            epoch_seq,
+            &prop_hash,
+            &entry.result_anchor_root,
+        )?;
+        if commit_qc.result_epoch_id != entry.result_epoch_id {
+            return Err(FedError::Quorum(format!(
+                "CommitQc result_epoch_id {} != local {}",
+                commit_qc.result_epoch_id, entry.result_epoch_id
+            )));
+        }
+
+        let state = self.load_state()?;
+        entry.commit_qc = commit_qc.clone();
+
+        let wtx = self.storage.begin_write()?;
+        FedStorage::write_bft_log_entry_in_wtx(&wtx, &entry)?;
+        let active_tree_id = self
+            .storage
+            .load_epoch(entry.result_epoch_id)?
+            .map(|h| h.active_tree_id)
+            .unwrap_or(state.active_tree_id);
+        FedStorage::write_epoch(
+            &wtx,
+            &StoredEpochHeader {
+                epoch_id: commit_qc.result_epoch_id,
+                epoch_timestamp: commit_qc.epoch_timestamp,
+                active_tree_id,
+                tree_id: commit_qc.result_tree_id,
+                leaf_count: commit_qc.result_leaf_count,
+                anchor_root: commit_qc.result_anchor_root,
+                guardian_sigs: att_sigs.clone(),
+            },
+        )?;
+        self.patch_persisted_action_sigs_in_wtx(&wtx, &entry.proposal.action, &att_sigs)?;
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(())
+    }
+
+    /// Deterministically replay a finalized [`BftLogEntry`] pulled from a peer during catch-up
+    /// synchronization after downtime or network partition.
+    ///
+    /// Verifies proposer signature, `$M$-of-$N$` `PrepareQc`, `$M$-of-$N$` `CommitQc`, STARK
+    /// proofs, and exact post-execution `(result_epoch_id, result_anchor_root)` convergence!
+    pub fn replay_committed_entry(&self, entry: &BftLogEntry) -> FedResult<()> {
+        if entry.epoch_seq != entry.proposal.epoch_seq {
+            return Err(FedError::Quorum(
+                "BftLogEntry epoch_seq != proposal.epoch_seq".into(),
+            ));
+        }
+        self.verify_proposal_envelope(&entry.proposal)?;
+        let prop_hash = entry.proposal.digest();
+        entry.prepare_qc.verify(
+            &self.quorum,
+            &self.federation_id,
+            entry.epoch_seq,
+            entry.proposal.view,
+            &prop_hash,
+        )?;
+        let att_sigs = entry.commit_qc.verify_and_extract_attestation_sigs(
+            &self.quorum,
+            &self.federation_id,
+            entry.epoch_seq,
+            &prop_hash,
+            &entry.result_anchor_root,
+        )?;
+        if entry.commit_qc.result_epoch_id != entry.result_epoch_id {
+            return Err(FedError::Quorum(
+                "BftLogEntry commit_qc.result_epoch_id != result_epoch_id".into(),
+            ));
+        }
+
+        // Idempotent check if already applied at or past `entry.epoch_seq`.
+        let cur_replica = self.bft_replica_state()?;
+        if entry.epoch_seq <= cur_replica.current_epoch_seq {
+            let existing = self
+                .storage
+                .load_bft_log_entry(entry.epoch_seq)?
+                .ok_or_else(|| {
+                    FedError::Storage(format!("missing local bft log entry {}", entry.epoch_seq))
+                })?;
+            if existing.proposal.digest() != prop_hash
+                || existing.result_anchor_root != entry.result_anchor_root
+            {
+                return Err(FedError::Quorum(format!(
+                    "replay divergence at epoch_seq {}",
+                    entry.epoch_seq
+                )));
+            }
+            if existing.commit_qc.votes.len() < entry.commit_qc.votes.len() {
+                self.handle_finalize_commit_qc(entry.epoch_seq, &entry.commit_qc)?;
+            }
+            return Ok(());
+        }
+
+        // Verify STARK proofs off-lock before acquiring state mutex.
+        self.verify_action_stark_off_lock(&entry.proposal.action)?;
+
+        let mut guard = self.inner.lock().unwrap();
+        let mut state = self.load_state()?;
+        let mut replica = self.bft_replica_state()?;
+        if entry.epoch_seq != replica.current_epoch_seq + 1 {
+            return Err(FedError::Quorum(format!(
+                "out-of-order replay: got epoch_seq {}, expected {}",
+                entry.epoch_seq,
+                replica.current_epoch_seq + 1
+            )));
+        }
+        if entry.proposal.prev_epoch_hash != replica.last_epoch_hash {
+            return Err(FedError::Quorum(
+                "replay prev_epoch_hash chain mismatch".into(),
+            ));
+        }
+
+        self.validate_proposal_timestamp(
+            &state,
+            entry.proposal.epoch_timestamp,
+            &entry.proposal.action,
+        )?;
+        self.validate_bft_action(
+            &mut guard,
+            &state,
+            entry.proposal.epoch_timestamp,
+            &entry.proposal.action,
+            true,
+            true,
+        )?;
+
+        let wtx = self.storage.begin_write()?;
+        let (_outcome, res_tree_id, res_leaf_count, res_anchor_root) = self
+            .apply_bft_action_in_wtx(
+                &wtx,
+                &mut guard,
+                &mut state,
+                &entry.proposal.action,
+                &att_sigs,
+            )?;
+
+        if state.epoch_id != entry.result_epoch_id
+            || res_anchor_root != entry.result_anchor_root
+            || res_tree_id != entry.commit_qc.result_tree_id
+            || res_leaf_count != entry.commit_qc.result_leaf_count
+            || state.epoch_timestamp != entry.commit_qc.epoch_timestamp
+        {
+            return Err(FedError::Quorum(format!(
+                "deterministic replay state mismatch at epoch_seq {}: local=(epoch={}, tree={}, leaves={}, root={}) vs qc=(epoch={}, tree={}, leaves={}, root={})",
+                entry.epoch_seq,
+                state.epoch_id,
+                res_tree_id,
+                res_leaf_count,
+                hex::encode(res_anchor_root),
+                entry.result_epoch_id,
+                entry.commit_qc.result_tree_id,
+                entry.commit_qc.result_leaf_count,
+                hex::encode(entry.result_anchor_root)
+            )));
+        }
+
+        replica.current_epoch_seq = entry.epoch_seq;
+        replica.current_view = 0;
+        replica.locked_proposal_hash = None;
+        replica.locked_view = 0;
+        replica.locked_prepare_qc = None;
+        replica.voted_prepare = None;
+        replica.last_epoch_hash = compute_epoch_chain_hash(
+            &self.federation_id,
+            &entry.proposal.prev_epoch_hash,
+            entry.epoch_seq,
+            &prop_hash,
+            &res_anchor_root,
+        );
+
+        FedStorage::write_epoch(
+            &wtx,
+            &StoredEpochHeader {
+                epoch_id: state.epoch_id,
+                epoch_timestamp: state.epoch_timestamp,
+                active_tree_id: state.active_tree_id,
+                tree_id: res_tree_id,
+                leaf_count: res_leaf_count,
+                anchor_root: res_anchor_root,
+                guardian_sigs: att_sigs,
+            },
+        )?;
+        FedStorage::write_bft_log_entry_in_wtx(&wtx, entry)?;
+        FedStorage::write_bft_replica_state_in_wtx(&wtx, &replica)?;
+        FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        FedStorage::write_fed_state(&wtx, &state)?;
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+
+        guard.clock.epoch_timestamp = state.epoch_timestamp;
+        Ok(())
+    }
+
+    /// Return up to `limit` committed [`BftLogEntry`] records starting at `from_seq` for peer
+    /// catch-up synchronization (`GET /internal/bft/log?from=...`).
+    pub fn bft_log_from(&self, from_seq: u64, limit: usize) -> FedResult<Vec<BftLogEntry>> {
+        self.storage.list_bft_log_from(from_seq, limit)
+    }
+
+    /// Independently poll THIS guardian's local Scruple L1 full node for all confirmed deposits
+    /// matching pending or 30-day monitored mint quotes, returning ML-DSA-65 signed
+    /// [`DepositObservation`]s (`>= M` distinct guardians' observations are required to commit
+    /// `BftAction::ConfirmDeposit`).
+    pub fn collect_local_deposit_observations(&self) -> FedResult<Vec<DepositObservation>> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let state = self.load_state()?;
+        let now = state.epoch_timestamp;
+        let std_confs = self.config.l1_policy.standard_confirmations;
+        let dsproofs = self.rpc.dsproofs()?;
+        let ds_txids: BTreeSet<String> = dsproofs.iter().map(|d| d.original_txid.clone()).collect();
+
+        let deposits = self.storage.list_all_deposits()?;
+        let mut out = Vec::new();
+        for q in deposits {
+            if !matches!(
+                q.state,
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool | MintQuoteState::Expired
+            ) || now > q.monitor_until_unix
+            {
+                continue;
+            }
+            let history = self.rpc.address_history(&[q.addr_hash], true, 64, 0)?;
+            let addr_hex = hex::encode(q.addr_hash);
+            let needed = if q.state == MintQuoteState::Expired || state.fast_confirmations_paused {
+                std_confs
+            } else {
+                q.required_confirmations
+            };
+
+            let mut ready_amount = 0u64;
+            let mut ready_min_confs: Option<u64> = None;
+            let mut ready_primary_txid: Option<(Hash32, u64)> = None;
+
+            for entry in &history {
+                if ds_txids.contains(&entry.txid) || entry.confirmations < needed {
+                    continue;
+                }
+                let received: u64 = entry
+                    .wallet_outputs
+                    .iter()
+                    .filter(|o| o.addr_hash == addr_hex)
+                    .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
+                    .unwrap_or(u64::MAX);
+                if received == 0 {
+                    continue;
+                }
+                let Ok(raw_txid) = hex::decode(&entry.txid) else {
+                    continue;
+                };
+                let Ok(txid) = Hash32::try_from(raw_txid) else {
+                    continue;
+                };
+                ready_amount = ready_amount.saturating_add(received);
+                ready_min_confs = Some(
+                    ready_min_confs
+                        .map(|c| c.min(entry.confirmations))
+                        .unwrap_or(entry.confirmations),
+                );
+                let replace = ready_primary_txid
+                    .map(|(_, c)| entry.confirmations > c)
+                    .unwrap_or(true);
+                if replace {
+                    ready_primary_txid = Some((txid, entry.confirmations));
+                }
+            }
+
+            if ready_amount >= self.config.limits.min_mint_grains
+                && ready_amount <= self.config.limits.max_mint_grains
+            {
+                if let Some((l1_txid, _)) = ready_primary_txid {
+                    let mut obs = DepositObservation {
+                        federation_id: self.federation_id,
+                        quote_id: q.quote_id,
+                        l1_txid,
+                        confirmed_grains: ready_amount,
+                        confirmations: ready_min_confs.unwrap_or(needed),
+                        guardian_id: local_id,
+                        sig: Vec::new(),
+                    };
+                    obs.sig = self.quorum.sign_local_digest(&obs.digest())?.signature;
+                    out.push(obs);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    /// Independently poll THIS guardian's local Scruple L1 full node for confirmation status of
+    /// `txids`, returning ML-DSA-65 signed [`TxConfirmObservation`]s (`>= M` distinct guardians'
+    /// observations are required to commit `ConfirmMeltBatch` or `RefundMeltBatch`).
+    pub fn collect_local_tx_observations(
+        &self,
+        txids: &[Hash32],
+    ) -> FedResult<Vec<TxConfirmObservation>> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let mut out = Vec::with_capacity(txids.len());
+        for &txid in txids {
+            let (confirmed, confirmations, block_height) = match self.rpc.get_tx(&txid)? {
+                Some(info) => (
+                    info.status == "confirmed",
+                    info.confirmations,
+                    info.block_height,
+                ),
+                None => (false, 0, None),
+            };
+            let mut obs = TxConfirmObservation {
+                federation_id: self.federation_id,
+                l1_txid: txid,
+                confirmed,
+                confirmations,
+                block_height,
+                guardian_id: local_id,
+                sig: Vec::new(),
+            };
+            obs.sig = self.quorum.sign_local_digest(&obs.digest())?.signature;
+            out.push(obs);
+        }
+        Ok(out)
+    }
+
+    /// Independently verify a BFT-committed melt batch against THIS guardian's local `MELTS_TABLE`,
+    /// `PENDING_NULLIFIERS_TABLE`, `IsolatedHotSigner` rate limits, and global conservation
+    /// invariant, then produce a partial Hot Pool SQIsign signature using ONLY this guardian's
+    /// single local Hot key (wrapped with an outer ML-DSA-65 authentication signature).
+    pub fn sign_local_melt_batch(&self, batch_id: &str) -> FedResult<MeltPartialSig> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let mut guard = self.inner.lock().unwrap();
+        let state = self.load_state()?;
+        let batch = self
+            .storage
+            .load_melt_batch(batch_id)?
+            .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+        if !matches!(
+            batch.state,
+            MeltBatchState::Broadcasting | MeltBatchState::Broadcast
+        ) {
+            return Err(FedError::Conflict(format!(
+                "melt batch {batch_id} is in state {:?}, cannot partial-sign",
+                batch.state
+            )));
+        }
+
+        let unsigned_tx = batch.decode_tx()?;
+        if unsigned_tx.txid() != batch.l1_txid {
+            return Err(FedError::PolicyViolation(
+                "melt batch raw_tx_bytes txid mismatch".into(),
+            ));
+        }
+
+        // Verify every payout output strictly against BFT-committed STARK-verified melts with
+        // locked nullifiers in PENDING_NULLIFIERS_TABLE.
+        let mut approved = Vec::with_capacity(batch.quote_ids.len());
+        let mut expected_payouts: BTreeMap<(u8, Hash32, u64), usize> = BTreeMap::new();
+        for qid in &batch.quote_ids {
+            let m = self
+                .storage
+                .load_melt(qid)?
+                .ok_or_else(|| FedError::PolicyViolation(format!("unknown melt quote {qid}")))?;
+            if m.batch_id.as_deref() != Some(batch_id) {
+                return Err(FedError::PolicyViolation(format!(
+                    "melt {qid} is not assigned to batch {batch_id}"
+                )));
+            }
+            let in_tree = m.in_tree_id.ok_or_else(|| {
+                FedError::PolicyViolation(format!("melt {qid} missing in_tree_id"))
+            })?;
+            let locked = self.storage.all_nullifiers_pending_for_quote(
+                in_tree,
+                &m.nullifiers,
+                &m.quote_id,
+            )?;
+            approved.push(ApprovedMeltPayout {
+                quote_id: m.quote_id.clone(),
+                recipient_addr_version: m.recipient_addr_version,
+                recipient_addr_hash: m.recipient_addr_hash,
+                payout_amount_grains: m.payout_amount_grains,
+                fee_reserve_grains: m.fee_reserve_grains,
+                bind_digest: m.bind_digest,
+                nullifiers_locked: locked,
+            });
+            *expected_payouts
+                .entry((
+                    m.recipient_addr_version,
+                    m.recipient_addr_hash,
+                    m.payout_amount_grains,
+                ))
+                .or_insert(0) += 1;
+        }
+
+        let change_hash = batch.change_descriptor.addr_hash()?;
+        let mut saw_change = false;
+        for out in &unsigned_tx.outputs {
+            let key = (out.addr_version, out.addr_hash, out.amount);
+            if let Some(cnt) = expected_payouts.get_mut(&key) {
+                if *cnt > 0 {
+                    *cnt -= 1;
+                    continue;
+                }
+            }
+            if !saw_change
+                && batch.change_amount_grains >= DUST_FLOOR
+                && out.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
+                && out.addr_hash == change_hash
+                && out.amount == batch.change_amount_grains
+                && guard
+                    .vault_keys
+                    .lookup_by_hash(&out.addr_hash)
+                    .is_some_and(|d| d.tier == VaultTier::HotPayoutPool)
+            {
+                saw_change = true;
+                continue;
+            }
+            let err = guard.hot_signer.trip(format!(
+                "unauthorized output in melt batch {batch_id}: addr_hash={} amount={}",
+                hex::encode(out.addr_hash),
+                out.amount
+            ));
+            let wtx = self.storage.begin_write()?;
+            FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+            wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+            return Err(err);
+        }
+        if expected_payouts.values().any(|&c| c != 0) {
+            return Err(FedError::PolicyViolation(format!(
+                "melt batch {batch_id} missing approved payout outputs"
+            )));
+        }
+
+        // Verify every input belongs strictly to Hot Payout Pool.
+        let mut spent_utxos = Vec::with_capacity(batch.spent_inputs.len());
+        let mut key_indices = Vec::with_capacity(batch.spent_inputs.len());
+        for inp in &batch.spent_inputs {
+            let derived = guard
+                .vault_keys
+                .lookup_by_hash(&inp.utxo.output.addr_hash)
+                .ok_or_else(|| {
+                    FedError::PolicyViolation("melt batch input address unknown to vault".into())
+                })?;
+            if derived.tier != VaultTier::HotPayoutPool {
+                let err = guard.hot_signer.trip(format!(
+                    "melt batch {batch_id} attempts to spend non-Hot-Pool input"
+                ));
+                let wtx = self.storage.begin_write()?;
+                FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+                wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+                return Err(err);
+            }
+            spent_utxos.push(inp.utxo.clone());
+            key_indices.push(derived.index);
+        }
+
+        // Enforce IsolatedHotSigner conservation invariant & rate limits.
+        let conservation = self.current_conservation_inputs(&guard, &state)?;
+        if let Err(e) = guard.hot_signer.check_melt_batch_policy(
+            state.epoch_timestamp,
+            conservation,
+            &approved,
+            false,
+        ) {
+            if !guard.hot_signer.is_tripped() {
+                let _ = guard.hot_signer.trip(e.to_string());
+                let wtx = self.storage.begin_write()?;
+                FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+                wtx.commit()
+                    .map_err(|err| FedError::Storage(err.to_string()))?;
+            }
+            return Err(e);
+        }
+
+        // Produce partial SQIsign signatures using ONLY this guardian's 1 local Hot key.
+        let sigs =
+            guard
+                .vault_keys
+                .sign_partial_hot_tx(&unsigned_tx, &spent_utxos, &key_indices)?;
+        let mut partial = MeltPartialSig {
+            federation_id: self.federation_id,
+            batch_id: batch_id.to_string(),
+            l1_txid: batch.l1_txid,
+            guardian_id: local_id,
+            sigs,
+            mldsa_sig: Vec::new(),
+        };
+        partial.mldsa_sig = self.quorum.sign_local_digest(&partial.digest())?.signature;
+        Ok(partial)
+    }
+
+    /// Verify `>= M` distinct guardians' [`MeltPartialSig`]s (both outer ML-DSA-65 auth sigs and
+    /// inner SQIsign Level-1 signatures), assemble the canonical `TxAuth::Multisig` Scruple L1
+    /// transaction, persist its signed `raw_tx_bytes` to `VAULT_UTXOS_TABLE`, and return
+    /// `(l1_txid, raw_tx_bytes)` ready for `rpc.submit_tx`.
+    pub fn verify_and_assemble_melt_batch(
+        &self,
+        batch_id: &str,
+        partial_sigs: &[MeltPartialSig],
+    ) -> FedResult<(Hash32, Vec<u8>)> {
+        let guard = self.inner.lock().unwrap();
+        let mut batch = self
+            .storage
+            .load_melt_batch(batch_id)?
+            .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+        let unsigned_tx = batch.decode_tx()?;
+        if unsigned_tx.txid() != batch.l1_txid {
+            return Err(FedError::PolicyViolation(
+                "melt batch txid mismatch during assembly".into(),
+            ));
+        }
+
+        let mut seen_guardians = BTreeSet::new();
+        let mut verified_partials: Vec<crate::vault::GuardianPartialSigs> = Vec::new();
+        for ps in partial_sigs {
+            if ps.federation_id != self.federation_id
+                || ps.batch_id != batch_id
+                || ps.l1_txid != batch.l1_txid
+                || seen_guardians.contains(&ps.guardian_id)
+            {
+                continue;
+            }
+            if ps.verify_outer(&self.quorum).is_ok() {
+                seen_guardians.insert(ps.guardian_id);
+                verified_partials.push((ps.guardian_id, ps.sigs.clone()));
+            }
+        }
+        if verified_partials.len() < self.quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "verify_and_assemble_melt_batch: only {} valid ML-DSA-authenticated partial sigs, need >= {}",
+                verified_partials.len(),
+                self.quorum.threshold
+            )));
+        }
+
+        let spent_utxos: Vec<Utxo> = batch.spent_inputs.iter().map(|i| i.utxo.clone()).collect();
+        let signed_tx = guard.vault_keys.assemble_hot_tx_with_partial_sigs(
+            &unsigned_tx,
+            &spent_utxos,
+            &verified_partials,
+        )?;
+        let txid = signed_tx.txid();
+        if txid != batch.l1_txid {
+            return Err(FedError::PolicyViolation(
+                "assembled melt batch txid mismatch".into(),
+            ));
+        }
+        let raw_tx_bytes = signed_tx.to_bytes();
+        batch.raw_tx_bytes = raw_tx_bytes.clone();
+
+        let wtx = self.storage.begin_write()?;
+        FedStorage::write_melt_batch_in_wtx(&wtx, &batch)?;
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+
+        Ok((txid, raw_tx_bytes))
+    }
+
+    // --- Distributed BFT internal helpers ---
+
+    fn verify_proposal_envelope(&self, proposal: &BftProposal) -> FedResult<()> {
+        if proposal.federation_id != self.federation_id {
+            return Err(FedError::Quorum("proposal federation_id mismatch".into()));
+        }
+        let expected = self.expected_leader(proposal.epoch_seq, proposal.view);
+        if proposal.proposer_id != expected {
+            return Err(FedError::Quorum(format!(
+                "proposal proposer_id {} != expected leader {expected} for (epoch_seq={}, view={})",
+                proposal.proposer_id, proposal.epoch_seq, proposal.view
+            )));
+        }
+        proposal.verify_proposer_sig(&self.quorum)
+    }
+
+    fn validate_proposal_timestamp(
+        &self,
+        state: &StoredFederationState,
+        proposal_ts: u64,
+        action: &BftAction,
+    ) -> FedResult<()> {
+        match action {
+            BftAction::AdvanceClock {
+                epoch_timestamp, ..
+            } => {
+                if proposal_ts != *epoch_timestamp {
+                    return Err(FedError::InvalidRequest(format!(
+                        "AdvanceClock proposal epoch_timestamp {proposal_ts} != action epoch_timestamp {epoch_timestamp}"
+                    )));
+                }
+            }
+            _ => {
+                if proposal_ts != state.epoch_timestamp {
+                    return Err(FedError::InvalidRequest(format!(
+                        "non-AdvanceClock proposal epoch_timestamp {proposal_ts} != current consensus timestamp {}",
+                        state.epoch_timestamp
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn verify_action_stark_off_lock(&self, action: &BftAction) -> FedResult<()> {
+        match action {
+            BftAction::Swap { req } => {
+                validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
+                let req_hash = hash_swap_request(req);
+                if let Some(cached) = self.storage.load_swap_idempotency(
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    if cached.request_hash == req_hash {
+                        return Ok(());
+                    }
+                    return Err(FedError::Conflict("swap idempotency conflict".into()));
+                }
+                let expected_bind = compute_swap_bind_digest(&req.request_id, &req.recovery_hints);
+                if req.bind_digest != expected_bind {
+                    return Err(FedError::InvalidRequest(
+                        "bind_digest does not match canonical swap request payload".into(),
+                    ));
+                }
+                let proof_bytes = decode_stark_proof(
+                    &req.stark_proof_b64,
+                    self.config.limits.max_stark_proof_bytes,
+                )?;
+                let statement = SwapMeltStatement {
+                    federation_id: self.federation_id,
+                    in_tree_id: req.in_tree_id,
+                    out_tree_id: req.out_tree_id,
+                    anchor_root: req.anchor_root,
+                    nullifiers: req.nullifiers.clone(),
+                    out_commitments: req.out_commitments.clone(),
+                    in_lock_hashes: req.in_lock_hashes.clone(),
+                    melt_amount: 0,
+                    fee: req.fee,
+                    bind_digest: req.bind_digest,
+                };
+                self.verifier.verify_swap_melt(&statement, &proof_bytes)?;
+                Ok(())
+            }
+            BftAction::Melt { req } => {
+                validate_melt_shape(req, &self.config.limits)?;
+                let req_hash = hash_melt_request(req);
+                if let Some(cached) = self.storage.load_melt_idempotency(
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    if cached.request_hash == req_hash {
+                        return Ok(());
+                    }
+                    return Err(FedError::Conflict("melt idempotency conflict".into()));
+                }
+                let quote_snap = self
+                    .storage
+                    .load_melt(&req.quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt quote {}", req.quote_id)))?;
+                let refund_note_id = req.refund_note_id.unwrap_or([0u8; 32]);
+                let refund_lock_hash = req.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
+                let expected_bind = compute_melt_bind_digest_with_refund(
+                    &req.request_id,
+                    &req.quote_id,
+                    quote_snap.recipient_addr_version,
+                    &quote_snap.recipient_addr_hash,
+                    quote_snap.payout_amount_grains,
+                    &refund_note_id,
+                    &refund_lock_hash,
+                    &req.recovery_hints,
+                    req.refund_recovery_hint.as_ref(),
+                );
+                if req.bind_digest != expected_bind {
+                    return Err(FedError::InvalidRequest(
+                        "bind_digest does not match canonical melt request payload".into(),
+                    ));
+                }
+                let proof_bytes = decode_stark_proof(
+                    &req.stark_proof_b64,
+                    self.config.limits.max_stark_proof_bytes,
+                )?;
+                let melt_amount = quote_snap
+                    .payout_amount_grains
+                    .checked_add(quote_snap.fee_reserve_grains)
+                    .ok_or_else(|| FedError::InvalidRequest("melt_amount overflow".into()))?;
+                validate_non_negative_amount(melt_amount)?;
+                let statement = SwapMeltStatement {
+                    federation_id: self.federation_id,
+                    in_tree_id: req.in_tree_id,
+                    out_tree_id: req.out_tree_id,
+                    anchor_root: req.anchor_root,
+                    nullifiers: req.nullifiers.clone(),
+                    out_commitments: req.out_commitments.clone(),
+                    in_lock_hashes: req.in_lock_hashes.clone(),
+                    melt_amount,
+                    fee: req.fee,
+                    bind_digest: req.bind_digest,
+                };
+                self.verifier.verify_swap_melt(&statement, &proof_bytes)?;
+                Ok(())
+            }
+            _ => Ok(()),
+        }
+    }
+
+    fn current_conservation_inputs(
+        &self,
+        guard: &EngineMutable,
+        state: &StoredFederationState,
+    ) -> FedResult<ConservationInputs> {
+        let compute = |utxos: &[VaultUtxoRecord]| -> ConservationInputs {
+            let confirmed_cold_utxos_grains: u64 = utxos
+                .iter()
+                .filter(|u| u.tier == VaultTier::ColdReserve)
+                .map(|u| u.utxo.output.amount)
+                .sum();
+            let confirmed_hot_utxos_grains: u64 = utxos
+                .iter()
+                .filter(|u| u.tier == VaultTier::HotPayoutPool)
+                .map(|u| u.utxo.output.amount)
+                .sum();
+            ConservationInputs {
+                confirmed_cold_utxos_grains,
+                confirmed_hot_utxos_grains,
+                total_minted_grains: state.total_minted_grains,
+                total_confirmed_melted_grains: state.total_confirmed_melted_grains,
+                total_swap_fees_grains: state.total_swap_fees_grains,
+            }
+        };
+
+        let cached = self.storage.list_vault_utxos()?;
+        let c = compute(&cached);
+        if c.is_solvent() {
+            return Ok(c);
+        }
+
+        // If cached VAULT_UTXOS_TABLE appears behind (e.g., newly confirmed deposit not yet synced),
+        // cross-check directly against THIS guardian's local Scruple L1 full node.
+        let tracked = guard.vault_keys.tracked_addr_hashes(None);
+        if let Ok(live) = self.rpc.utxos(&tracked) {
+            let live_recs: Vec<VaultUtxoRecord> = live
+                .into_iter()
+                .filter_map(|su| {
+                    guard
+                        .vault_keys
+                        .lookup_by_hash(&su.utxo.output.addr_hash)
+                        .map(|d| VaultUtxoRecord {
+                            tier: d.tier,
+                            derivation_index: d.index,
+                            outpoint: su.outpoint,
+                            utxo: su.utxo,
+                            mature: su.mature,
+                            reserved_by_batch: None,
+                        })
+                })
+                .collect();
+            return Ok(compute(&live_recs));
+        }
+        Ok(c)
+    }
+
+    fn validate_bft_action(
+        &self,
+        guard: &mut EngineMutable,
+        state: &StoredFederationState,
+        proposal_ts: u64,
+        action: &BftAction,
+        skip_stark: bool,
+        is_replay: bool,
+    ) -> FedResult<()> {
+        if !skip_stark {
+            self.verify_action_stark_off_lock(action)?;
+        }
+        let std_confs = self.config.l1_policy.standard_confirmations;
+
+        match action {
+            BftAction::CreateMintQuote {
+                quote_id,
+                deposit_index,
+                amount_grains,
+                created_unix,
+                expiry_unix,
+                monitor_until_unix,
+                is_hot_address,
+                address,
+            } => {
+                if state.status == FederationStatus::Migrating {
+                    return Err(FedError::FederationMigrating);
+                }
+                if quote_id.trim().is_empty() {
+                    return Err(FedError::InvalidRequest("empty quote_id".into()));
+                }
+                if self.storage.load_deposit(quote_id)?.is_some() {
+                    return Err(FedError::Conflict(format!(
+                        "mint quote {quote_id} already exists"
+                    )));
+                }
+                if *amount_grains < self.config.limits.min_mint_grains
+                    || *amount_grains > self.config.limits.max_mint_grains
+                {
+                    return Err(FedError::InvalidRequest(
+                        "mint quote amount out of bounds".into(),
+                    ));
+                }
+                if expiry_unix < created_unix || monitor_until_unix < expiry_unix {
+                    return Err(FedError::InvalidRequest(
+                        "invalid mint quote expiry/monitor timestamps".into(),
+                    ));
+                }
+                let tier = if *is_hot_address {
+                    VaultTier::HotPayoutPool
+                } else {
+                    VaultTier::ColdReserve
+                };
+                let derived = guard.vault_keys.derive_address(tier, *deposit_index)?;
+                if &derived.address != address {
+                    return Err(FedError::InvalidRequest(format!(
+                        "mint quote address {address} does not match derived {} at ({tier:?}, {deposit_index})",
+                        derived.address
+                    )));
+                }
+                Ok(())
+            }
+            BftAction::ConfirmDeposit {
+                quote_id,
+                l1_txid,
+                confirmed_grains,
+                confirmations,
+                observations,
+            } => {
+                let q = self
+                    .storage
+                    .load_deposit(quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                if !matches!(
+                    q.state,
+                    MintQuoteState::Unpaid | MintQuoteState::SeenMempool | MintQuoteState::Expired
+                ) {
+                    return Err(FedError::Conflict(format!(
+                        "mint quote {quote_id} already in state {:?}",
+                        q.state
+                    )));
+                }
+                if *confirmed_grains < self.config.limits.min_mint_grains
+                    || *confirmed_grains > self.config.limits.max_mint_grains
+                {
+                    return Err(FedError::InvalidRequest(
+                        "confirmed deposit amount out of bounds".into(),
+                    ));
+                }
+                let needed =
+                    if q.state == MintQuoteState::Expired || state.fast_confirmations_paused {
+                        std_confs
+                    } else {
+                        q.required_confirmations
+                    };
+                if *confirmations < needed {
+                    return Err(FedError::PolicyViolation(format!(
+                        "deposit confirmations {confirmations} < required {needed}"
+                    )));
+                }
+                let mut valid_guardians = BTreeSet::new();
+                for obs in observations {
+                    if obs.federation_id == self.federation_id
+                        && obs.quote_id == *quote_id
+                        && obs.l1_txid == *l1_txid
+                        && obs.confirmed_grains == *confirmed_grains
+                        && obs.confirmations >= needed
+                        && !valid_guardians.contains(&obs.guardian_id)
+                        && obs.verify(&self.quorum).is_ok()
+                    {
+                        valid_guardians.insert(obs.guardian_id);
+                    }
+                }
+                if valid_guardians.len() < self.quorum.threshold as usize {
+                    return Err(FedError::Quorum(format!(
+                        "ConfirmDeposit requires >= {} distinct valid DepositObservations, got {}",
+                        self.quorum.threshold,
+                        valid_guardians.len()
+                    )));
+                }
+                Ok(())
+            }
+            BftAction::Mint { req } => {
+                let quote = self
+                    .storage
+                    .load_deposit(&req.quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {}", req.quote_id)))?;
+                let req_hash = hash_mint_request(req);
+                if quote.state == MintQuoteState::Issued {
+                    if quote.issued_request_hash == Some(req_hash) {
+                        return Ok(());
+                    }
+                    return Err(FedError::Conflict(
+                        "mint quote already issued with different outputs".into(),
+                    ));
+                }
+                if quote.state != MintQuoteState::Paid {
+                    return Err(FedError::QuoteNotPaid(quote.state));
+                }
+                if req.tree_id != state.active_tree_id {
+                    return Err(FedError::InvalidRequest(format!(
+                        "mint tree_id {} != active_tree_id {}",
+                        req.tree_id, state.active_tree_id
+                    )));
+                }
+                let _ = validate_and_compute_mint_commitments(
+                    &self.federation_id,
+                    req.tree_id,
+                    quote.credited_grains,
+                    &req.outputs,
+                )?;
+                Ok(())
+            }
+            BftAction::Swap { req } => {
+                validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
+                let req_hash = hash_swap_request(req);
+                if let Some(cached) = self.storage.load_swap_idempotency(
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    if cached.request_hash == req_hash {
+                        return Ok(());
+                    }
+                    return Err(FedError::Conflict("swap idempotency conflict".into()));
+                }
+                if req.out_tree_id != state.active_tree_id {
+                    return Err(FedError::InvalidRequest(format!(
+                        "out_tree_id {} != active_tree_id {}",
+                        req.out_tree_id, state.active_tree_id
+                    )));
+                }
+                let in_meta = self
+                    .storage
+                    .load_tree_meta(req.in_tree_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("in_tree_id {}", req.in_tree_id)))?;
+                if in_meta.state == TreeState::Pruned {
+                    return Err(FedError::PrunedTree(req.in_tree_id));
+                }
+                if !in_meta.is_valid_anchor_root(&req.anchor_root) {
+                    return Err(FedError::InvalidAnchorRoot(req.in_tree_id));
+                }
+                let states = self
+                    .storage
+                    .check_nullifier_states(req.in_tree_id, &req.nullifiers)?;
+                for st in states {
+                    match st {
+                        scruple_cash_core::NullifierState::Unspent => {}
+                        scruple_cash_core::NullifierState::Spent => {
+                            return Err(FedError::NullifierAlreadySpent);
+                        }
+                        scruple_cash_core::NullifierState::Pending => {
+                            return Err(FedError::NullifierPending);
+                        }
+                        scruple_cash_core::NullifierState::Pruned => {
+                            return Err(FedError::PrunedTree(req.in_tree_id));
+                        }
+                    }
+                }
+                verify_input_locks(
+                    &self.federation_id,
+                    req.in_tree_id,
+                    req.out_tree_id,
+                    &req.nullifiers,
+                    &req.out_commitments,
+                    &req.in_lock_hashes,
+                    0,
+                    req.fee,
+                    &req.bind_digest,
+                    &req.lock_witnesses,
+                    proposal_ts,
+                )?;
+                Ok(())
+            }
+            BftAction::CreateMeltQuote {
+                quote_id,
+                req,
+                fee_reserve_grains,
+                created_unix,
+                expiry_unix,
+            } => {
+                if quote_id.trim().is_empty() {
+                    return Err(FedError::InvalidRequest("empty melt quote_id".into()));
+                }
+                if self.storage.load_melt(quote_id)?.is_some() {
+                    return Err(FedError::Conflict(format!(
+                        "melt quote {quote_id} already exists"
+                    )));
+                }
+                let _ = parse_bech32m_for_network(&req.address, self.config.network)?;
+                if req.amount_grains < self.config.limits.min_melt_grains.max(DUST_FLOOR)
+                    || req.amount_grains > self.config.limits.max_melt_grains
+                {
+                    return Err(FedError::InvalidRequest("melt amount out of bounds".into()));
+                }
+                let min_reserve = match req.speed {
+                    MeltSpeed::Batched => self.config.fees.min_melt_fee_reserve_grains,
+                    MeltSpeed::Immediate => self
+                        .config
+                        .fees
+                        .min_melt_fee_reserve_grains
+                        .saturating_mul(2),
+                };
+                if *fee_reserve_grains < min_reserve {
+                    return Err(FedError::InvalidRequest(format!(
+                        "fee_reserve_grains {fee_reserve_grains} < minimum {min_reserve}"
+                    )));
+                }
+                if expiry_unix < created_unix {
+                    return Err(FedError::InvalidRequest(
+                        "melt quote expiry < created".into(),
+                    ));
+                }
+                Ok(())
+            }
+            BftAction::Melt { req } => {
+                validate_melt_shape(req, &self.config.limits)?;
+                let req_hash = hash_melt_request(req);
+                if let Some(cached) = self.storage.load_melt_idempotency(
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    if cached.request_hash == req_hash {
+                        return Ok(());
+                    }
+                    return Err(FedError::Conflict("melt idempotency conflict".into()));
+                }
+                let quote = self
+                    .storage
+                    .load_melt(&req.quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt quote {}", req.quote_id)))?;
+                if quote.state != MeltState::Unpaid {
+                    return Err(FedError::Conflict(format!(
+                        "melt quote {} already in state {:?}",
+                        req.quote_id, quote.state
+                    )));
+                }
+                if proposal_ts > quote.expiry_unix {
+                    return Err(FedError::QuoteExpired);
+                }
+                if req.out_tree_id != state.active_tree_id {
+                    return Err(FedError::InvalidRequest(format!(
+                        "out_tree_id {} != active_tree_id {}",
+                        req.out_tree_id, state.active_tree_id
+                    )));
+                }
+                let in_meta = self
+                    .storage
+                    .load_tree_meta(req.in_tree_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("in_tree_id {}", req.in_tree_id)))?;
+                if in_meta.state == TreeState::Pruned {
+                    return Err(FedError::PrunedTree(req.in_tree_id));
+                }
+                if !in_meta.is_valid_anchor_root(&req.anchor_root) {
+                    return Err(FedError::InvalidAnchorRoot(req.in_tree_id));
+                }
+                let states = self
+                    .storage
+                    .check_nullifier_states(req.in_tree_id, &req.nullifiers)?;
+                for st in states {
+                    match st {
+                        scruple_cash_core::NullifierState::Unspent => {}
+                        scruple_cash_core::NullifierState::Spent => {
+                            return Err(FedError::NullifierAlreadySpent);
+                        }
+                        scruple_cash_core::NullifierState::Pending => {
+                            return Err(FedError::NullifierPending);
+                        }
+                        scruple_cash_core::NullifierState::Pruned => {
+                            return Err(FedError::PrunedTree(req.in_tree_id));
+                        }
+                    }
+                }
+                let melt_amount = quote
+                    .payout_amount_grains
+                    .checked_add(quote.fee_reserve_grains)
+                    .ok_or_else(|| FedError::InvalidRequest("melt_amount overflow".into()))?;
+                verify_input_locks(
+                    &self.federation_id,
+                    req.in_tree_id,
+                    req.out_tree_id,
+                    &req.nullifiers,
+                    &req.out_commitments,
+                    &req.in_lock_hashes,
+                    melt_amount,
+                    req.fee,
+                    &req.bind_digest,
+                    &req.lock_witnesses,
+                    proposal_ts,
+                )?;
+                Ok(())
+            }
+            BftAction::ProposeMeltBatch {
+                batch_id,
+                melt_quote_ids,
+                inputs,
+                outputs,
+                fee_grains,
+                change_amount_grains,
+                change_out_index,
+                unsigned_tx_bytes,
+                l1_txid,
+            } => {
+                if batch_id.trim().is_empty() {
+                    return Err(FedError::InvalidRequest("empty batch_id".into()));
+                }
+                if self.storage.load_melt_batch(batch_id)?.is_some() {
+                    return Err(FedError::Conflict(format!(
+                        "melt batch {batch_id} already exists"
+                    )));
+                }
+                if melt_quote_ids.is_empty() || melt_quote_ids.len() > MAX_MELTS_PER_BATCH {
+                    return Err(FedError::InvalidRequest(
+                        "invalid melt_quote_ids count".into(),
+                    ));
+                }
+                if inputs.is_empty() {
+                    return Err(FedError::InvalidRequest(
+                        "ProposeMeltBatch requires >= 1 input".into(),
+                    ));
+                }
+                let tx = Transaction::from_bytes(unsigned_tx_bytes)?;
+                if tx.txid() != *l1_txid {
+                    return Err(FedError::InvalidRequest(
+                        "ProposeMeltBatch l1_txid != unsigned_tx.txid()".into(),
+                    ));
+                }
+                if tx.outputs != *outputs {
+                    return Err(FedError::InvalidRequest(
+                        "ProposeMeltBatch unsigned_tx outputs mismatch".into(),
+                    ));
+                }
+                let expected_ops: Vec<OutPoint> = inputs.iter().map(|i| i.outpoint).collect();
+                if tx.inputs != expected_ops {
+                    return Err(FedError::InvalidRequest(
+                        "ProposeMeltBatch unsigned_tx inputs mismatch".into(),
+                    ));
+                }
+
+                let mut seen_qids = BTreeSet::new();
+                let mut approved = Vec::with_capacity(melt_quote_ids.len());
+                let mut expected_payouts: BTreeMap<(u8, Hash32, u64), usize> = BTreeMap::new();
+                let mut total_payout = 0u64;
+                for qid in melt_quote_ids {
+                    if !seen_qids.insert(qid.as_str()) {
+                        return Err(FedError::InvalidRequest(
+                            "duplicate quote_id in ProposeMeltBatch".into(),
+                        ));
+                    }
+                    let m = self
+                        .storage
+                        .load_melt(qid)?
+                        .ok_or_else(|| FedError::NotFound(format!("melt quote {qid}")))?;
+                    if !matches!(m.state, MeltState::Pending | MeltState::AwaitingRefill)
+                        || m.batch_id.is_some()
+                    {
+                        return Err(FedError::Conflict(format!(
+                            "melt {qid} not eligible for batching (state={:?}, batch={:?})",
+                            m.state, m.batch_id
+                        )));
+                    }
+                    let in_tree = m.in_tree_id.ok_or_else(|| {
+                        FedError::PolicyViolation(format!("melt {qid} missing in_tree_id"))
+                    })?;
+                    let locked = self.storage.all_nullifiers_pending_for_quote(
+                        in_tree,
+                        &m.nullifiers,
+                        &m.quote_id,
+                    )?;
+                    total_payout = total_payout
+                        .checked_add(m.payout_amount_grains)
+                        .ok_or_else(|| FedError::InvalidRequest("payout sum overflow".into()))?;
+                    *expected_payouts
+                        .entry((
+                            m.recipient_addr_version,
+                            m.recipient_addr_hash,
+                            m.payout_amount_grains,
+                        ))
+                        .or_insert(0) += 1;
+                    approved.push(ApprovedMeltPayout {
+                        quote_id: m.quote_id,
+                        recipient_addr_version: m.recipient_addr_version,
+                        recipient_addr_hash: m.recipient_addr_hash,
+                        payout_amount_grains: m.payout_amount_grains,
+                        fee_reserve_grains: m.fee_reserve_grains,
+                        bind_digest: m.bind_digest,
+                        nullifiers_locked: locked,
+                    });
+                }
+
+                // Verify every input belongs strictly to Hot Payout Pool.
+                let mut total_in = 0u64;
+                for inp in inputs {
+                    let derived = guard
+                        .vault_keys
+                        .lookup_by_hash(&inp.utxo.output.addr_hash)
+                        .ok_or_else(|| {
+                            FedError::PolicyViolation(
+                                "ProposeMeltBatch input not in vault address set".into(),
+                            )
+                        })?;
+                    if derived.tier != VaultTier::HotPayoutPool {
+                        return Err(FedError::PolicyViolation(
+                            "ProposeMeltBatch input is not in Hot Payout Pool".into(),
+                        ));
+                    }
+                    total_in = total_in
+                        .checked_add(inp.utxo.output.amount)
+                        .ok_or_else(|| FedError::InvalidRequest("input sum overflow".into()))?;
+                }
+
+                // Verify outputs match approved melt payouts + optional Hot Pool change output.
+                let mut total_out = 0u64;
+                for (idx, out) in outputs.iter().enumerate() {
+                    total_out = total_out
+                        .checked_add(out.amount)
+                        .ok_or_else(|| FedError::InvalidRequest("output sum overflow".into()))?;
+                    if *change_out_index == Some(idx as u32) {
+                        if out.amount != *change_amount_grains || out.amount < DUST_FLOOR {
+                            return Err(FedError::PolicyViolation(
+                                "invalid change output amount".into(),
+                            ));
+                        }
+                        if out.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
+                            || !guard
+                                .vault_keys
+                                .lookup_by_hash(&out.addr_hash)
+                                .is_some_and(|d| d.tier == VaultTier::HotPayoutPool)
+                        {
+                            return Err(FedError::PolicyViolation(
+                                "change output is not a federation Hot Pool xsl2: address".into(),
+                            ));
+                        }
+                        continue;
+                    }
+                    let key = (out.addr_version, out.addr_hash, out.amount);
+                    let cnt = expected_payouts.get_mut(&key).ok_or_else(|| {
+                        FedError::PolicyViolation("unauthorized payout output in melt batch".into())
+                    })?;
+                    if *cnt == 0 {
+                        return Err(FedError::PolicyViolation(
+                            "duplicate unauthorized payout output in melt batch".into(),
+                        ));
+                    }
+                    *cnt -= 1;
+                }
+                if expected_payouts.values().any(|&c| c != 0) {
+                    return Err(FedError::PolicyViolation(
+                        "ProposeMeltBatch missing expected melt payout output".into(),
+                    ));
+                }
+                if change_out_index.is_none() && *change_amount_grains != 0 {
+                    return Err(FedError::InvalidRequest(
+                        "change_out_index is None but change_amount_grains != 0".into(),
+                    ));
+                }
+                if total_out != total_payout.saturating_add(*change_amount_grains) {
+                    return Err(FedError::PolicyViolation(
+                        "ProposeMeltBatch output total mismatch".into(),
+                    ));
+                }
+                if total_in != total_out.saturating_add(*fee_grains) {
+                    return Err(FedError::PolicyViolation(
+                        "ProposeMeltBatch input/output/fee conservation mismatch".into(),
+                    ));
+                }
+
+                if !is_replay {
+                    let conservation = self.current_conservation_inputs(guard, state)?;
+                    guard.hot_signer.check_melt_batch_policy(
+                        proposal_ts,
+                        conservation,
+                        &approved,
+                        true,
+                    )?;
+                }
+                Ok(())
+            }
+            BftAction::MarkMeltBroadcast { batch_id, l1_txid } => {
+                let batch = self
+                    .storage
+                    .load_melt_batch(batch_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+                if batch.l1_txid != *l1_txid {
+                    return Err(FedError::InvalidRequest(
+                        "MarkMeltBroadcast l1_txid mismatch".into(),
+                    ));
+                }
+                if !matches!(
+                    batch.state,
+                    MeltBatchState::Broadcasting | MeltBatchState::Broadcast
+                ) {
+                    return Err(FedError::Conflict(format!(
+                        "cannot mark batch {batch_id} broadcast from state {:?}",
+                        batch.state
+                    )));
+                }
+                Ok(())
+            }
+            BftAction::ConfirmMeltBatch {
+                batch_id,
+                confirmations,
+                observations,
+            } => {
+                let batch = self
+                    .storage
+                    .load_melt_batch(batch_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+                if !matches!(
+                    batch.state,
+                    MeltBatchState::Broadcasting
+                        | MeltBatchState::Broadcast
+                        | MeltBatchState::Invalidating
+                ) {
+                    return Err(FedError::Conflict(format!(
+                        "melt batch {batch_id} already in terminal state {:?}",
+                        batch.state
+                    )));
+                }
+                if *confirmations < std_confs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "ConfirmMeltBatch confirmations {confirmations} < standard_confirmations {std_confs}"
+                    )));
+                }
+                self.verify_tx_confirm_quorum(&batch.l1_txid, std_confs, observations)
+            }
+            BftAction::RefundMeltBatch {
+                batch_id,
+                invalidation_txid,
+                observations,
+            } => {
+                let batch = self
+                    .storage
+                    .load_melt_batch(batch_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+                if !matches!(
+                    batch.state,
+                    MeltBatchState::Broadcasting
+                        | MeltBatchState::Broadcast
+                        | MeltBatchState::Invalidating
+                ) {
+                    return Err(FedError::Conflict(format!(
+                        "melt batch {batch_id} already in terminal state {:?}",
+                        batch.state
+                    )));
+                }
+                self.verify_tx_confirm_quorum(invalidation_txid, std_confs, observations)
+            }
+            BftAction::AdvanceClock {
+                epoch_timestamp,
+                samples,
+            } => {
+                let mut seen = BTreeSet::new();
+                let mut valid_timestamps = Vec::new();
+                for (gid, ts, sig) in samples {
+                    if seen.contains(gid) {
+                        continue;
+                    }
+                    let digest = clock_sample_digest(&self.federation_id, *gid, *ts);
+                    if self.quorum.verify_single_sig(*gid, &digest, sig).is_ok() {
+                        seen.insert(*gid);
+                        valid_timestamps.push(*ts);
+                    }
+                }
+                if valid_timestamps.len() < self.quorum.threshold as usize {
+                    return Err(FedError::Quorum(format!(
+                        "AdvanceClock requires >= {} valid guardian clock samples, got {}",
+                        self.quorum.threshold,
+                        valid_timestamps.len()
+                    )));
+                }
+                let mut sim_clock =
+                    ConsensusClock::new(state.epoch_timestamp, self.config.max_clock_step_secs);
+                let expected_ts = sim_clock.advance(&valid_timestamps, self.quorum.threshold)?;
+                if *epoch_timestamp != expected_ts {
+                    return Err(FedError::InvalidRequest(format!(
+                        "AdvanceClock epoch_timestamp {epoch_timestamp} != deterministic median {expected_ts}"
+                    )));
+                }
+                Ok(())
+            }
+            BftAction::RotateTree { force } => {
+                if *force {
+                    let wtx = self.storage.begin_write()?;
+                    let has_inflight = FedStorage::has_inflight_melts_targeting_tree_in_wtx(
+                        &wtx,
+                        state.active_tree_id,
+                    )?;
+                    drop(wtx);
+                    if has_inflight {
+                        return Err(FedError::Conflict(format!(
+                            "cannot rotate active tree {} while in-flight melts target it",
+                            state.active_tree_id
+                        )));
+                    }
+                }
+                Ok(())
+            }
+            BftAction::PruneTree { tree_id } => {
+                let meta = self
+                    .storage
+                    .load_tree_meta(*tree_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
+                if meta.state != TreeState::Retired {
+                    return Err(FedError::InvalidRequest(format!(
+                        "tree {tree_id} is {:?}; only RETIRED trees can be pruned",
+                        meta.state
+                    )));
+                }
+                let sunset = meta.sunset_unix.unwrap_or(u64::MAX);
+                if proposal_ts < sunset {
+                    return Err(FedError::PolicyViolation(format!(
+                        "cannot prune tree {tree_id} before sunset_unix {sunset}"
+                    )));
+                }
+                if self.storage.has_pending_nullifiers_for_tree(*tree_id)? {
+                    return Err(FedError::Conflict(format!(
+                        "tree {tree_id} still has pending melt nullifiers"
+                    )));
+                }
+                Ok(())
+            }
+            BftAction::EnterMigrating {
+                target_fed_id,
+                deadline_unix,
+            } => {
+                if *target_fed_id == self.federation_id {
+                    return Err(FedError::InvalidRequest(
+                        "migration_target_fed_id cannot equal current federation_id".into(),
+                    ));
+                }
+                if self.config.network == Network::Mainnet {
+                    let min_deadline = proposal_ts.saturating_add(MIN_MAINNET_MIGRATION_GRACE_SECS);
+                    if *deadline_unix < min_deadline {
+                        return Err(FedError::PolicyViolation(
+                            "Mainnet guardian rotation requires >= 90-day migration grace period"
+                                .into(),
+                        ));
+                    }
+                }
+                Ok(())
+            }
+            BftAction::ResetCircuitBreaker | BftAction::ResetFastConfs => Ok(()),
+        }
+    }
+
+    fn verify_tx_confirm_quorum(
+        &self,
+        expected_txid: &Hash32,
+        min_confs: u64,
+        observations: &[TxConfirmObservation],
+    ) -> FedResult<()> {
+        let mut valid_guardians = BTreeSet::new();
+        for obs in observations {
+            if obs.federation_id == self.federation_id
+                && &obs.l1_txid == expected_txid
+                && obs.confirmed
+                && obs.confirmations >= min_confs
+                && !valid_guardians.contains(&obs.guardian_id)
+                && obs.verify(&self.quorum).is_ok()
+            {
+                valid_guardians.insert(obs.guardian_id);
+            }
+        }
+        if valid_guardians.len() < self.quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "tx {} confirmation requires >= {} distinct valid TxConfirmObservations (>= {} confs), got {}",
+                hex::encode(expected_txid),
+                self.quorum.threshold,
+                min_confs,
+                valid_guardians.len()
+            )));
+        }
+        Ok(())
+    }
+
+    /// Deterministically apply a validated [`BftAction`] inside an open ACID `WriteTransaction`.
+    /// Returns `(outcome, result_tree_id, result_leaf_count, result_anchor_root)`.
+    fn apply_bft_action_in_wtx(
+        &self,
+        wtx: &redb::WriteTransaction,
+        guard: &mut EngineMutable,
+        state: &mut StoredFederationState,
+        action: &BftAction,
+        attestation_sigs: &[GuardianSignature],
+    ) -> FedResult<(BftActionOutcome, u32, u32, Hash32)> {
+        let sigs_vec = attestation_sigs.to_vec();
+        let active_snapshot =
+            |wtx: &redb::WriteTransaction, tree_id: u32| -> FedResult<(u32, u32, Hash32)> {
+                let tm = FedStorage::load_tree_meta_in_wtx(wtx, tree_id)?
+                    .ok_or_else(|| FedError::Storage(format!("missing tree meta {tree_id}")))?;
+                Ok((
+                    tree_id,
+                    tm.leaf_count,
+                    tm.final_root.unwrap_or(tm.current_root),
+                ))
+            };
+
+        match action {
+            BftAction::CreateMintQuote {
+                quote_id,
+                deposit_index,
+                amount_grains,
+                created_unix,
+                expiry_unix,
+                monitor_until_unix,
+                is_hot_address,
+                ..
+            } => {
+                let tier = if *is_hot_address {
+                    VaultTier::HotPayoutPool
+                } else {
+                    VaultTier::ColdReserve
+                };
+                let derived = guard.vault_keys.derive_address(tier, *deposit_index)?;
+                match tier {
+                    VaultTier::ColdReserve => {
+                        state.next_cold_index =
+                            state.next_cold_index.max(deposit_index.saturating_add(1));
+                    }
+                    VaultTier::HotPayoutPool => {
+                        state.next_hot_index =
+                            state.next_hot_index.max(deposit_index.saturating_add(1));
+                    }
+                }
+                state.next_quote_seq = state.next_quote_seq.saturating_add(1);
+                state.epoch_id += 1;
+
+                let (required_confirmations, used_fast) = match (
+                    self.config.l1_policy.fast_confirmations,
+                    state.fast_confirmations_paused,
+                ) {
+                    (Some(fast), false)
+                        if fast > 0
+                            && *amount_grains <= self.config.l1_policy.fast_mint_max_grains =>
+                    {
+                        (fast, true)
+                    }
+                    _ => (self.config.l1_policy.standard_confirmations, false),
+                };
+
+                let stored = StoredDepositQuote {
+                    quote_id: quote_id.clone(),
+                    tier,
+                    derivation_index: *deposit_index,
+                    address: derived.address,
+                    addr_hash: derived.addr_hash,
+                    requested_amount_grains: *amount_grains,
+                    credited_grains: 0,
+                    confirmations: 0,
+                    required_confirmations,
+                    state: MintQuoteState::Unpaid,
+                    created_unix: *created_unix,
+                    expiry_unix: *expiry_unix,
+                    monitor_until_unix: *monitor_until_unix,
+                    l1_txid: None,
+                    used_fast_confirmations: used_fast,
+                    fast_reorg_absorbed: false,
+                    issued_request_hash: None,
+                    issued_response: None,
+                };
+                FedStorage::write_deposit_in_wtx(wtx, &stored)?;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((
+                    BftActionOutcome::MintQuote(stored.to_public()),
+                    tid,
+                    lc,
+                    root,
+                ))
+            }
+            BftAction::ConfirmDeposit {
+                quote_id,
+                l1_txid,
+                confirmed_grains,
+                confirmations,
+                ..
+            } => {
+                let mut q = self
+                    .storage
+                    .load_deposit(quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                state.epoch_id += 1;
+                q.state = MintQuoteState::Paid;
+                q.l1_txid = Some(*l1_txid);
+                q.credited_grains = *confirmed_grains;
+                q.confirmations = *confirmations;
+                FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((BftActionOutcome::MintQuote(q.to_public()), tid, lc, root))
+            }
+            BftAction::Mint { req } => {
+                let mut quote = self
+                    .storage
+                    .load_deposit(&req.quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {}", req.quote_id)))?;
+                let req_hash = hash_mint_request(req);
+                if quote.state == MintQuoteState::Issued
+                    && quote.issued_request_hash == Some(req_hash)
+                {
+                    if let Some(resp) = quote.issued_response {
+                        state.epoch_id += 1;
+                        let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                        return Ok((BftActionOutcome::MintResponse(resp), tid, lc, root));
+                    }
+                }
+                let commitments = validate_and_compute_mint_commitments(
+                    &self.federation_id,
+                    req.tree_id,
+                    quote.credited_grains,
+                    &req.outputs,
+                )?;
+                let (leaf_indices, tree_meta) =
+                    FedStorage::append_commitments_in_wtx(wtx, req.tree_id, &commitments)?;
+                let hints_to_store: Vec<(u32, _)> = leaf_indices
+                    .iter()
+                    .zip(req.outputs.iter())
+                    .filter_map(|(&idx, out)| out.recovery_hint.clone().map(|h| (idx, h)))
+                    .collect();
+                if !hints_to_store.is_empty() {
+                    FedStorage::write_recovery_hints_in_wtx(wtx, req.tree_id, &hints_to_store)?;
+                }
+
+                state.epoch_id += 1;
+                state.total_minted_grains = state
+                    .total_minted_grains
+                    .checked_add(quote.credited_grains)
+                    .ok_or_else(|| FedError::Storage("total_minted_grains overflow".into()))?;
+
+                let resp = MintResponse {
+                    quote_id: req.quote_id.clone(),
+                    tree_id: req.tree_id,
+                    leaf_indices,
+                    new_root: tree_meta.current_root,
+                    epoch_id: state.epoch_id,
+                    epoch_timestamp: state.epoch_timestamp,
+                    guardian_sigs: sigs_vec,
+                };
+                quote.state = MintQuoteState::Issued;
+                quote.issued_request_hash = Some(req_hash);
+                quote.issued_response = Some(resp.clone());
+                FedStorage::write_deposit_in_wtx(wtx, &quote)?;
+                self.maybe_rotate_tree_in_wtx(wtx, state, &tree_meta, false)?;
+                Ok((
+                    BftActionOutcome::MintResponse(resp),
+                    req.tree_id,
+                    tree_meta.leaf_count,
+                    tree_meta.current_root,
+                ))
+            }
+            BftAction::Swap { req } => {
+                let req_hash = hash_swap_request(req);
+                if let Some(cached) = self.storage.load_swap_idempotency(
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    if cached.request_hash == req_hash {
+                        state.epoch_id += 1;
+                        let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                        return Ok((
+                            BftActionOutcome::SwapResponse(cached.response),
+                            tid,
+                            lc,
+                            root,
+                        ));
+                    }
+                }
+                FedStorage::ensure_nullifiers_unspent_in_wtx(wtx, req.in_tree_id, &req.nullifiers)?;
+                state.epoch_id += 1;
+                FedStorage::mark_nullifiers_spent_in_wtx(
+                    wtx,
+                    req.in_tree_id,
+                    &req.nullifiers,
+                    state.epoch_id,
+                )?;
+                let (leaf_indices, out_meta) = if req.out_commitments.is_empty() {
+                    let meta = FedStorage::load_tree_meta_in_wtx(wtx, req.out_tree_id)?
+                        .ok_or_else(|| FedError::NotFound(format!("tree {}", req.out_tree_id)))?;
+                    (Vec::new(), meta)
+                } else {
+                    FedStorage::append_commitments_in_wtx(
+                        wtx,
+                        req.out_tree_id,
+                        &req.out_commitments,
+                    )?
+                };
+                if !req.recovery_hints.is_empty() {
+                    let hint_pairs: Vec<(u32, _)> = leaf_indices
+                        .iter()
+                        .zip(req.recovery_hints.iter())
+                        .map(|(&idx, h)| (idx, h.clone()))
+                        .collect();
+                    FedStorage::write_recovery_hints_in_wtx(wtx, req.out_tree_id, &hint_pairs)?;
+                }
+                state.total_swap_fees_grains = state.total_swap_fees_grains.saturating_add(req.fee);
+                state.fee_reserve_grains = state.fee_reserve_grains.saturating_add(req.fee);
+
+                let resp = SwapResponse {
+                    request_id: req.request_id.clone(),
+                    out_tree_id: req.out_tree_id,
+                    leaf_indices,
+                    new_root: out_meta.current_root,
+                    epoch_id: state.epoch_id,
+                    epoch_timestamp: state.epoch_timestamp,
+                    guardian_sigs: sigs_vec,
+                };
+                FedStorage::write_swap_idempotency_in_wtx(
+                    wtx,
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                    &StoredSwapIdempotency {
+                        request_hash: req_hash,
+                        response: resp.clone(),
+                    },
+                )?;
+                self.maybe_rotate_tree_in_wtx(wtx, state, &out_meta, false)?;
+                Ok((
+                    BftActionOutcome::SwapResponse(resp),
+                    req.out_tree_id,
+                    out_meta.leaf_count,
+                    out_meta.current_root,
+                ))
+            }
+            BftAction::CreateMeltQuote {
+                quote_id,
+                req,
+                fee_reserve_grains,
+                created_unix,
+                expiry_unix,
+            } => {
+                let (addr_ver, addr_hash) =
+                    parse_bech32m_for_network(&req.address, self.config.network)?;
+                state.next_quote_seq = state.next_quote_seq.saturating_add(1);
+                state.epoch_id += 1;
+                let record = StoredMeltRecord {
+                    quote_id: quote_id.clone(),
+                    request_id: None,
+                    recipient_address: req.address.clone(),
+                    recipient_addr_version: addr_ver,
+                    recipient_addr_hash: addr_hash,
+                    payout_amount_grains: req.amount_grains,
+                    fee_reserve_grains: *fee_reserve_grains,
+                    speed: req.speed,
+                    state: MeltState::Unpaid,
+                    created_epoch_ts: *created_unix,
+                    expiry_unix: *expiry_unix,
+                    in_tree_id: None,
+                    out_tree_id: None,
+                    nullifiers: Vec::new(),
+                    pending_out_commitments: Vec::new(),
+                    pending_hints: Vec::new(),
+                    fee_grains: 0,
+                    bind_digest: [0u8; 32],
+                    refund_note_id: None,
+                    refund_lock_hash: None,
+                    refund_recovery_hint: None,
+                    batch_id: None,
+                    l1_txid: None,
+                    confirmations: 0,
+                    required_confirmations: self.config.l1_policy.standard_confirmations,
+                    rbf_count: 0,
+                    change_leaf_indices: Vec::new(),
+                    refund_leaf_index: None,
+                    last_epoch_id: state.epoch_id,
+                    last_epoch_timestamp: state.epoch_timestamp,
+                    guardian_sigs: Vec::new(),
+                };
+                FedStorage::write_melt_in_wtx(wtx, &record)?;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((
+                    BftActionOutcome::MeltQuote(melt_record_to_quote(&record)),
+                    tid,
+                    lc,
+                    root,
+                ))
+            }
+            BftAction::Melt { req } => {
+                let req_hash = hash_melt_request(req);
+                if let Some(cached) = self.storage.load_melt_idempotency(
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    if cached.request_hash == req_hash {
+                        let rec = self.storage.load_melt(&cached.quote_id)?.ok_or_else(|| {
+                            FedError::NotFound(format!("melt quote {}", cached.quote_id))
+                        })?;
+                        state.epoch_id += 1;
+                        let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                        return Ok((
+                            BftActionOutcome::MeltResponse(melt_record_to_response(
+                                &rec,
+                                &req.request_id,
+                            )),
+                            tid,
+                            lc,
+                            root,
+                        ));
+                    }
+                }
+                let mut quote = self
+                    .storage
+                    .load_melt(&req.quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt quote {}", req.quote_id)))?;
+                FedStorage::ensure_nullifiers_unspent_in_wtx(wtx, req.in_tree_id, &req.nullifiers)?;
+                FedStorage::lock_nullifiers_pending_in_wtx(
+                    wtx,
+                    req.in_tree_id,
+                    &req.nullifiers,
+                    &quote.quote_id,
+                )?;
+                state.epoch_id += 1;
+                let refund_note_id = req.refund_note_id.unwrap_or([0u8; 32]);
+                let refund_lock_hash = req.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
+                quote.request_id = Some(req.request_id.clone());
+                // Deterministic across all replicas regardless of local L1 RPC UTXO view!
+                quote.state = MeltState::Pending;
+                quote.in_tree_id = Some(req.in_tree_id);
+                quote.out_tree_id = Some(req.out_tree_id);
+                quote.nullifiers = req.nullifiers.clone();
+                quote.pending_out_commitments = req.out_commitments.clone();
+                quote.pending_hints = req.recovery_hints.clone();
+                quote.fee_grains = req.fee;
+                quote.bind_digest = req.bind_digest;
+                quote.refund_note_id = if refund_note_id != [0u8; 32] {
+                    Some(refund_note_id)
+                } else {
+                    None
+                };
+                quote.refund_lock_hash = if refund_note_id != [0u8; 32] {
+                    Some(refund_lock_hash)
+                } else {
+                    None
+                };
+                quote.refund_recovery_hint = if refund_note_id != [0u8; 32] {
+                    req.refund_recovery_hint.clone()
+                } else {
+                    None
+                };
+                quote.last_epoch_id = state.epoch_id;
+                quote.last_epoch_timestamp = state.epoch_timestamp;
+                quote.guardian_sigs = sigs_vec;
+                FedStorage::write_melt_in_wtx(wtx, &quote)?;
+                FedStorage::write_melt_idempotency_in_wtx(
+                    wtx,
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                    &StoredMeltIdempotency {
+                        request_hash: req_hash,
+                        quote_id: quote.quote_id.clone(),
+                    },
+                )?;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((
+                    BftActionOutcome::MeltResponse(melt_record_to_response(
+                        &quote,
+                        &req.request_id,
+                    )),
+                    tid,
+                    lc,
+                    root,
+                ))
+            }
+            BftAction::ProposeMeltBatch {
+                batch_id,
+                melt_quote_ids,
+                inputs,
+                outputs,
+                fee_grains,
+                change_amount_grains,
+                change_out_index,
+                unsigned_tx_bytes,
+                l1_txid,
+            } => {
+                let mut input_derivation_indices = Vec::with_capacity(inputs.len());
+                let mut descriptors_map: BTreeMap<Hash32, MultisigDescriptor> = BTreeMap::new();
+                for inp in inputs {
+                    let derived = guard
+                        .vault_keys
+                        .lookup_by_hash(&inp.utxo.output.addr_hash)
+                        .ok_or_else(|| {
+                            FedError::PolicyViolation("missing hot pool input descriptor".into())
+                        })?;
+                    input_derivation_indices.push(derived.index);
+                    descriptors_map.insert(derived.addr_hash, derived.descriptor.clone());
+                }
+                let input_descriptors: Vec<MultisigDescriptor> =
+                    descriptors_map.into_values().collect();
+
+                let (change_descriptor, change_derivation_index) = match change_out_index {
+                    Some(idx) => {
+                        let out = outputs.get(*idx as usize).ok_or_else(|| {
+                            FedError::InvalidRequest("bad change_out_index".into())
+                        })?;
+                        let derived =
+                            guard
+                                .vault_keys
+                                .lookup_by_hash(&out.addr_hash)
+                                .ok_or_else(|| {
+                                    FedError::PolicyViolation(
+                                        "missing hot change descriptor".into(),
+                                    )
+                                })?;
+                        state.next_hot_index =
+                            state.next_hot_index.max(derived.index.saturating_add(1));
+                        (derived.descriptor.clone(), derived.index)
+                    }
+                    None => {
+                        let fallback = guard
+                            .vault_keys
+                            .derive_address(VaultTier::HotPayoutPool, 0)?;
+                        (fallback.descriptor, 0)
+                    }
+                };
+
+                state.epoch_id += 1;
+                state.next_batch_seq = state.next_batch_seq.saturating_add(1);
+
+                let mut total_payout = 0u64;
+                for qid in melt_quote_ids {
+                    let mut m = self
+                        .storage
+                        .load_melt(qid)?
+                        .ok_or_else(|| FedError::NotFound(format!("melt quote {qid}")))?;
+                    total_payout = total_payout.saturating_add(m.payout_amount_grains);
+                    m.batch_id = Some(batch_id.clone());
+                    m.l1_txid = Some(*l1_txid);
+                    FedStorage::write_melt_in_wtx(wtx, &m)?;
+                }
+                guard
+                    .hot_signer
+                    .record_approved_outflow(state.epoch_timestamp, total_payout);
+
+                let stored_batch = StoredMeltBatch {
+                    batch_id: batch_id.clone(),
+                    quote_ids: melt_quote_ids.clone(),
+                    state: MeltBatchState::Broadcasting,
+                    l1_txid: *l1_txid,
+                    raw_tx_bytes: unsigned_tx_bytes.clone(),
+                    spent_inputs: inputs.clone(),
+                    input_derivation_indices,
+                    input_descriptors,
+                    change_descriptor,
+                    change_derivation_index,
+                    change_amount_grains: *change_amount_grains,
+                    change_out_index: *change_out_index,
+                    fee_grains: *fee_grains,
+                    rbf_count: 0,
+                    broadcast_epoch_ts: state.epoch_timestamp,
+                    last_retry_epoch_ts: state.epoch_timestamp,
+                    pending_rbf_txid: None,
+                    pending_rbf_raw_tx_bytes: None,
+                    pending_rbf_fee_grains: None,
+                    pending_rbf_change_amount_grains: None,
+                    pending_rbf_change_out_index: None,
+                    invalidation_txid: None,
+                    invalidation_raw_tx_bytes: None,
+                    invalidation_reserved_outpoints: Vec::new(),
+                };
+                FedStorage::write_melt_batch_in_wtx(wtx, &stored_batch)?;
+
+                // Reserve matching inputs in local VAULT_UTXOS_TABLE if present.
+                let input_ops: BTreeSet<OutPoint> = inputs.iter().map(|i| i.outpoint).collect();
+                for mut rec in self.storage.list_vault_utxos()? {
+                    if input_ops.contains(&rec.outpoint) {
+                        rec.reserved_by_batch = Some(batch_id.clone());
+                        FedStorage::write_vault_utxo_in_wtx(wtx, &rec)?;
+                    }
+                }
+
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((
+                    BftActionOutcome::MeltBatchProposed {
+                        batch_id: batch_id.clone(),
+                        l1_txid: *l1_txid,
+                    },
+                    tid,
+                    lc,
+                    root,
+                ))
+            }
+            BftAction::MarkMeltBroadcast { batch_id, l1_txid } => {
+                let mut batch = self
+                    .storage
+                    .load_melt_batch(batch_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+                state.epoch_id += 1;
+                batch.state = MeltBatchState::Broadcast;
+                FedStorage::write_melt_batch_in_wtx(wtx, &batch)?;
+                for qid in &batch.quote_ids {
+                    if let Some(mut m) = self.storage.load_melt(qid)? {
+                        m.state = MeltState::Broadcast;
+                        m.l1_txid = Some(*l1_txid);
+                        FedStorage::write_melt_in_wtx(wtx, &m)?;
+                    }
+                }
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((BftActionOutcome::Applied, tid, lc, root))
+            }
+            BftAction::ConfirmMeltBatch {
+                batch_id,
+                confirmations,
+                ..
+            } => {
+                let mut batch = self
+                    .storage
+                    .load_melt_batch(batch_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+                state.epoch_id += 1;
+
+                let mut total_fee_reserves = 0u64;
+                let mut last_tree_snap: Option<(u32, u32, Hash32)> = None;
+                for qid in &batch.quote_ids {
+                    let Some(mut m) = self.storage.load_melt(qid)? else {
+                        continue;
+                    };
+                    let in_tree_id = m.in_tree_id.unwrap_or(0);
+                    FedStorage::unlock_pending_nullifiers_in_wtx(wtx, in_tree_id, &m.nullifiers)?;
+                    FedStorage::mark_nullifiers_spent_in_wtx(
+                        wtx,
+                        in_tree_id,
+                        &m.nullifiers,
+                        state.epoch_id,
+                    )?;
+                    let target_tree = m.out_tree_id.unwrap_or(state.active_tree_id);
+                    let (change_indices, tree_meta) = if m.pending_out_commitments.is_empty() {
+                        let tm = FedStorage::load_tree_meta_in_wtx(wtx, target_tree)?
+                            .ok_or_else(|| FedError::Storage("missing target tree".into()))?;
+                        (Vec::new(), tm)
+                    } else {
+                        FedStorage::append_commitments_in_wtx(
+                            wtx,
+                            target_tree,
+                            &m.pending_out_commitments,
+                        )?
+                    };
+                    if !m.pending_hints.is_empty() && !change_indices.is_empty() {
+                        let pairs: Vec<(u32, _)> = change_indices
+                            .iter()
+                            .zip(m.pending_hints.iter())
+                            .map(|(&idx, h)| (idx, h.clone()))
+                            .collect();
+                        FedStorage::write_recovery_hints_in_wtx(wtx, target_tree, &pairs)?;
+                    }
+                    let burned = m.payout_amount_grains.saturating_add(m.fee_reserve_grains);
+                    state.total_confirmed_melted_grains =
+                        state.total_confirmed_melted_grains.saturating_add(burned);
+                    state.total_swap_fees_grains =
+                        state.total_swap_fees_grains.saturating_add(m.fee_grains);
+                    total_fee_reserves = total_fee_reserves.saturating_add(m.fee_reserve_grains);
+
+                    m.state = MeltState::Confirmed;
+                    m.l1_txid = Some(batch.l1_txid);
+                    m.confirmations = *confirmations;
+                    m.change_leaf_indices = change_indices;
+                    m.last_epoch_id = state.epoch_id;
+                    m.last_epoch_timestamp = state.epoch_timestamp;
+                    m.guardian_sigs = sigs_vec.clone();
+                    FedStorage::write_melt_in_wtx(wtx, &m)?;
+                    last_tree_snap =
+                        Some((target_tree, tree_meta.leaf_count, tree_meta.current_root));
+                }
+
+                let surplus_fee = total_fee_reserves.saturating_sub(batch.fee_grains);
+                state.fee_reserve_grains = state.fee_reserve_grains.saturating_add(surplus_fee);
+                batch.state = MeltBatchState::Confirmed;
+                FedStorage::write_melt_batch_in_wtx(wtx, &batch)?;
+                FedStorage::release_batch_utxo_reservations_in_wtx(wtx, &batch.batch_id)?;
+                if let Some(active_meta) =
+                    FedStorage::load_tree_meta_in_wtx(wtx, state.active_tree_id)?
+                {
+                    self.maybe_rotate_tree_in_wtx(wtx, state, &active_meta, false)?;
+                }
+                let (tid, lc, root) = match last_tree_snap {
+                    Some(s) => s,
+                    None => active_snapshot(wtx, state.active_tree_id)?,
+                };
+                Ok((BftActionOutcome::Applied, tid, lc, root))
+            }
+            BftAction::RefundMeltBatch {
+                batch_id,
+                invalidation_txid,
+                ..
+            } => {
+                let mut batch = self
+                    .storage
+                    .load_melt_batch(batch_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+                state.epoch_id += 1;
+
+                let mut last_tree_snap: Option<(u32, u32, Hash32)> = None;
+                for qid in &batch.quote_ids {
+                    let Some(mut m) = self.storage.load_melt(qid)? else {
+                        continue;
+                    };
+                    let in_tree_id = m.in_tree_id.unwrap_or(0);
+                    if let Some(refund_note_id) = m.refund_note_id {
+                        FedStorage::unlock_pending_nullifiers_in_wtx(
+                            wtx,
+                            in_tree_id,
+                            &m.nullifiers,
+                        )?;
+                        FedStorage::mark_nullifiers_spent_in_wtx(
+                            wtx,
+                            in_tree_id,
+                            &m.nullifiers,
+                            state.epoch_id,
+                        )?;
+                        let target_tree = m.out_tree_id.unwrap_or(state.active_tree_id);
+                        let melt_amount =
+                            m.payout_amount_grains.saturating_add(m.fee_reserve_grains);
+                        let refund_lock = m.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
+                        let cm_refund = compute_commitment(
+                            &self.federation_id,
+                            target_tree,
+                            melt_amount,
+                            &refund_lock,
+                            &refund_note_id,
+                        )?;
+                        let mut to_append = Vec::with_capacity(1 + m.pending_out_commitments.len());
+                        to_append.push(cm_refund);
+                        to_append.extend_from_slice(&m.pending_out_commitments);
+                        let (indices, tree_meta) =
+                            FedStorage::append_commitments_in_wtx(wtx, target_tree, &to_append)?;
+                        let refund_idx = indices[0];
+                        let change_indices = indices[1..].to_vec();
+
+                        let mut hint_pairs = Vec::new();
+                        if let Some(refund_hint) = &m.refund_recovery_hint {
+                            hint_pairs.push((refund_idx, refund_hint.clone()));
+                        }
+                        if !m.pending_hints.is_empty() && !change_indices.is_empty() {
+                            hint_pairs.extend(
+                                change_indices
+                                    .iter()
+                                    .zip(m.pending_hints.iter())
+                                    .map(|(&idx, h)| (idx, h.clone())),
+                            );
+                        }
+                        if !hint_pairs.is_empty() {
+                            FedStorage::write_recovery_hints_in_wtx(wtx, target_tree, &hint_pairs)?;
+                        }
+                        m.state = MeltState::Refunded;
+                        m.refund_leaf_index = Some(refund_idx);
+                        m.change_leaf_indices = change_indices;
+                        m.last_epoch_id = state.epoch_id;
+                        m.last_epoch_timestamp = state.epoch_timestamp;
+                        m.guardian_sigs = sigs_vec.clone();
+                        last_tree_snap =
+                            Some((target_tree, tree_meta.leaf_count, tree_meta.current_root));
+                    } else {
+                        FedStorage::unlock_pending_nullifiers_in_wtx(
+                            wtx,
+                            in_tree_id,
+                            &m.nullifiers,
+                        )?;
+                        if let Some(nf0) = m.nullifiers.first() {
+                            FedStorage::remove_melt_nullifier_idempotency_in_wtx(
+                                wtx, in_tree_id, nf0,
+                            )?;
+                        }
+                        m.state = MeltState::Refunded;
+                        m.refund_leaf_index = None;
+                        m.change_leaf_indices.clear();
+                        m.last_epoch_id = state.epoch_id;
+                        m.last_epoch_timestamp = state.epoch_timestamp;
+                        m.guardian_sigs = sigs_vec.clone();
+                    }
+                    FedStorage::write_melt_in_wtx(wtx, &m)?;
+                }
+
+                batch.invalidation_txid = Some(*invalidation_txid);
+                batch.state = MeltBatchState::Refunded;
+                FedStorage::write_melt_batch_in_wtx(wtx, &batch)?;
+                FedStorage::release_batch_utxo_reservations_in_wtx(wtx, &batch.batch_id)?;
+                if let Some(active_meta) =
+                    FedStorage::load_tree_meta_in_wtx(wtx, state.active_tree_id)?
+                {
+                    self.maybe_rotate_tree_in_wtx(wtx, state, &active_meta, false)?;
+                }
+                let (tid, lc, root) = match last_tree_snap {
+                    Some(s) => s,
+                    None => active_snapshot(wtx, state.active_tree_id)?,
+                };
+                Ok((BftActionOutcome::Applied, tid, lc, root))
+            }
+            BftAction::AdvanceClock {
+                epoch_timestamp, ..
+            } => {
+                state.epoch_id += 1;
+                state.epoch_timestamp = *epoch_timestamp;
+                guard.clock.epoch_timestamp = *epoch_timestamp;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((
+                    BftActionOutcome::ClockAdvanced {
+                        epoch_timestamp: *epoch_timestamp,
+                    },
+                    tid,
+                    lc,
+                    root,
+                ))
+            }
+            BftAction::RotateTree { force } => {
+                state.epoch_id += 1;
+                let meta = FedStorage::load_tree_meta_in_wtx(wtx, state.active_tree_id)?
+                    .ok_or_else(|| FedError::Storage("missing active tree meta".into()))?;
+                let rotated = self.maybe_rotate_tree_in_wtx(wtx, state, &meta, *force)?;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((
+                    BftActionOutcome::TreeRotated {
+                        new_active_tree_id: rotated,
+                    },
+                    tid,
+                    lc,
+                    root,
+                ))
+            }
+            BftAction::PruneTree { tree_id } => {
+                let mut meta = FedStorage::load_tree_meta_in_wtx(wtx, *tree_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
+                if FedStorage::has_inflight_melts_targeting_tree_in_wtx(wtx, *tree_id)? {
+                    return Err(FedError::Conflict(format!(
+                        "tree {tree_id} still has in-flight melts targeting it"
+                    )));
+                }
+                let final_root = meta.final_root.unwrap_or(meta.current_root);
+                let (pruned_nodes, pruned_nfs, pruned_hints, nf_digest) =
+                    FedStorage::prune_tree_partitions_in_wtx(wtx, *tree_id)?;
+                meta.state = TreeState::Pruned;
+                meta.rolling_roots.clear();
+                state.epoch_id += 1;
+                FedStorage::write_tree_meta(wtx, &meta)?;
+                let snap = PrunedTreeSnapshot {
+                    tree_id: *tree_id,
+                    final_root,
+                    leaf_count: meta.leaf_count,
+                    pruned_merkle_nodes: pruned_nodes,
+                    pruned_spent_nullifiers: pruned_nfs,
+                    pruned_recovery_hints: pruned_hints,
+                    spent_nullifiers_digest: nf_digest,
+                    pruned_at_epoch: state.epoch_id,
+                    guardian_sigs: sigs_vec,
+                };
+                Ok((
+                    BftActionOutcome::TreePruned(snap),
+                    *tree_id,
+                    meta.leaf_count,
+                    final_root,
+                ))
+            }
+            BftAction::EnterMigrating {
+                target_fed_id,
+                deadline_unix,
+            } => {
+                state.epoch_id += 1;
+                state.status = FederationStatus::Migrating;
+                state.migration_target_fed_id = Some(*target_fed_id);
+                state.migration_deadline_unix = Some(*deadline_unix);
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((BftActionOutcome::Applied, tid, lc, root))
+            }
+            BftAction::ResetCircuitBreaker => {
+                state.epoch_id += 1;
+                guard.hot_signer.reset_circuit_breaker();
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((BftActionOutcome::Applied, tid, lc, root))
+            }
+            BftAction::ResetFastConfs => {
+                state.epoch_id += 1;
+                state.fast_confirmations_paused = false;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((BftActionOutcome::Applied, tid, lc, root))
+            }
+        }
+    }
+
+    fn patch_outcome_sigs(outcome: &mut BftActionOutcome, sigs: &[GuardianSignature]) {
+        match outcome {
+            BftActionOutcome::MintResponse(r) => r.guardian_sigs = sigs.to_vec(),
+            BftActionOutcome::SwapResponse(r) => r.guardian_sigs = sigs.to_vec(),
+            BftActionOutcome::MeltResponse(r) => r.guardian_sigs = sigs.to_vec(),
+            BftActionOutcome::TreePruned(s) => s.guardian_sigs = sigs.to_vec(),
+            _ => {}
+        }
+    }
+
+    fn patch_persisted_action_sigs_in_wtx(
+        &self,
+        wtx: &redb::WriteTransaction,
+        action: &BftAction,
+        sigs: &[GuardianSignature],
+    ) -> FedResult<()> {
+        match action {
+            BftAction::Mint { req } => {
+                if let Some(mut q) = FedStorage::load_deposit_in_wtx(wtx, &req.quote_id)? {
+                    if let Some(ref mut resp) = q.issued_response {
+                        resp.guardian_sigs = sigs.to_vec();
+                        FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                    }
+                }
+            }
+            BftAction::Swap { req } => {
+                if let Some(mut cached) = FedStorage::load_swap_idempotency_in_wtx(
+                    wtx,
+                    &req.request_id,
+                    req.in_tree_id,
+                    &req.nullifiers[0],
+                )? {
+                    cached.response.guardian_sigs = sigs.to_vec();
+                    FedStorage::write_swap_idempotency_in_wtx(
+                        wtx,
+                        &req.request_id,
+                        req.in_tree_id,
+                        &req.nullifiers[0],
+                        &cached,
+                    )?;
+                }
+            }
+            BftAction::Melt { req } => {
+                if let Some(mut m) = FedStorage::load_melt_in_wtx(wtx, &req.quote_id)? {
+                    m.guardian_sigs = sigs.to_vec();
+                    FedStorage::write_melt_in_wtx(wtx, &m)?;
+                }
+            }
+            BftAction::ConfirmMeltBatch { batch_id, .. }
+            | BftAction::RefundMeltBatch { batch_id, .. } => {
+                if let Some(batch) = FedStorage::load_melt_batch_in_wtx(wtx, batch_id)? {
+                    for qid in &batch.quote_ids {
+                        if let Some(mut m) = FedStorage::load_melt_in_wtx(wtx, qid)? {
+                            m.guardian_sigs = sigs.to_vec();
+                            FedStorage::write_melt_in_wtx(wtx, &m)?;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
         Ok(())
     }
 
@@ -5796,5 +8891,851 @@ mod tests {
                 .state,
             MeltState::AwaitingRefill
         );
+    }
+
+    // -----------------------------------------------------------------------
+    // v0.2 Distributed Multi-Server 2-Phase BFT Tests
+    // -----------------------------------------------------------------------
+
+    fn build_distributed_cluster<V: StarkVerifier + Clone>(
+        network: Network,
+        threshold: u8,
+        n: u8,
+        rpc: MockScrupleL1Rpc,
+        verifier: V,
+        storage_paths: Option<Vec<std::path::PathBuf>>,
+    ) -> Vec<FederationEngine<MockScrupleL1Rpc, V>> {
+        use crate::vault::{build_single_guardian_setup, generate_local_guardian_keys_from_seeds};
+
+        let mut secrets = Vec::with_capacity(n as usize);
+        let mut bundles = Vec::with_capacity(n as usize);
+        for i in 0..n {
+            let gid = i + 1;
+            let mldsa_seed = [0x10u8.wrapping_add(gid); 32];
+            let cold_seed = [0x40u8.wrapping_add(gid); 64];
+            let hot_seed = [0x80u8.wrapping_add(gid); 64];
+            let (_cold, secret, bundle) = generate_local_guardian_keys_from_seeds(
+                gid,
+                format!("guardian-{gid}"),
+                format!("https://g{gid}.scruple.local"),
+                format!("https://g{gid}-p2p.scruple.local"),
+                8,
+                16,
+                cold_seed,
+                hot_seed,
+                mldsa_seed,
+            )
+            .unwrap();
+            secrets.push(secret);
+            bundles.push(bundle);
+        }
+
+        let mut engines = Vec::with_capacity(n as usize);
+        for (idx, secret) in secrets.into_iter().enumerate() {
+            let (descriptors, quorum, vault_keys) =
+                build_single_guardian_setup(network, threshold, &bundles, &secret).unwrap();
+            assert!(quorum.is_distributed_single_key());
+            assert_eq!(quorum.local_guardian_id(), Some((idx + 1) as u8));
+            assert!(vault_keys.is_single_guardian_mode());
+            assert_eq!(vault_keys.local_guardian_id(), Some((idx + 1) as u8));
+
+            let mut cfg = FederationConfig::default_for_network(
+                network,
+                threshold,
+                descriptors,
+                1_750_000_000,
+            );
+            cfg.hot_signer_policy.hot_pool_cap_grains = 10_000_000;
+            cfg.hot_signer_policy.hot_hourly_rate_limit_grains = 10_000_000;
+            cfg.hot_signer_policy.hot_daily_rate_limit_grains = 50_000_000;
+
+            let store = match &storage_paths {
+                Some(paths) => FedStorage::open(&paths[idx]).unwrap(),
+                None => FedStorage::in_memory().unwrap(),
+            };
+            let eng = FederationEngine::new(
+                cfg,
+                quorum,
+                vault_keys,
+                store,
+                rpc.clone(),
+                verifier.clone(),
+            )
+            .unwrap();
+            engines.push(eng);
+        }
+        engines
+    }
+
+    fn run_bft_round<V: StarkVerifier>(
+        nodes: &[FederationEngine<MockScrupleL1Rpc, V>],
+        online_indices: &[usize],
+        view: u64,
+        epoch_ts: u64,
+        action: BftAction,
+    ) -> (BftActionOutcome, CommitQc) {
+        let next_seq = nodes[online_indices[0]]
+            .bft_replica_state()
+            .unwrap()
+            .current_epoch_seq
+            + 1;
+        let leader_gid = nodes[online_indices[0]].expected_leader(next_seq, view);
+        let leader_idx = online_indices
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .expect("expected leader must be among online_indices for this view");
+
+        let proposal = nodes[leader_idx]
+            .build_proposal(view, epoch_ts, action)
+            .unwrap();
+        let prop_hash = proposal.digest();
+
+        // Phase 1: Prepare
+        let mut prepare_votes = Vec::new();
+        for &idx in online_indices {
+            prepare_votes.push(nodes[idx].handle_prepare(&proposal).unwrap());
+        }
+        let prepare_qc = PrepareQc {
+            federation_id: proposal.federation_id,
+            epoch_seq: proposal.epoch_seq,
+            view: proposal.view,
+            proposal_hash: prop_hash,
+            votes: prepare_votes,
+        };
+
+        // Phase 2: Commit
+        let mut commit_votes = Vec::new();
+        let mut leader_outcome = None;
+        for &idx in online_indices {
+            let (cv, outcome) = nodes[idx].handle_commit(&proposal, &prepare_qc).unwrap();
+            if idx == leader_idx {
+                leader_outcome = Some(outcome);
+            }
+            commit_votes.push(cv);
+        }
+        let first_cv = &commit_votes[0];
+        let commit_qc = CommitQc {
+            federation_id: first_cv.federation_id,
+            epoch_seq: first_cv.epoch_seq,
+            view: first_cv.view,
+            proposal_hash: first_cv.proposal_hash,
+            result_epoch_id: first_cv.result_epoch_id,
+            result_tree_id: first_cv.result_tree_id,
+            result_leaf_count: first_cv.result_leaf_count,
+            result_anchor_root: first_cv.result_anchor_root,
+            epoch_timestamp: first_cv.epoch_timestamp,
+            votes: commit_votes,
+        };
+
+        // Finalize CommitQc on all online replicas
+        for &idx in online_indices {
+            nodes[idx]
+                .handle_finalize_commit_qc(proposal.epoch_seq, &commit_qc)
+                .unwrap();
+        }
+        let att_sigs = commit_qc
+            .verify_and_extract_attestation_sigs(
+                nodes[leader_idx].quorum(),
+                &proposal.federation_id,
+                proposal.epoch_seq,
+                &prop_hash,
+                &commit_qc.result_anchor_root,
+            )
+            .unwrap();
+        let mut outcome = leader_outcome.unwrap();
+        outcome.set_guardian_sigs(att_sigs);
+        (outcome, commit_qc)
+    }
+
+    #[test]
+    fn distributed_bft_four_node_full_lifecycle_real_stark_and_partial_sqisign() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            ScrupleCashZkVerifier,
+            None,
+        );
+        let all = [0usize, 1, 2, 3];
+        let fed_id = nodes[0].federation_id();
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+
+        // 1. CreateMintQuote via BFT
+        let mq_action = nodes[0]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 120_000,
+            })
+            .unwrap();
+        let (out_mq, _) = run_bft_round(&nodes, &all, 0, ts, mq_action);
+        let quote = match out_mq {
+            BftActionOutcome::MintQuote(q) => q,
+            other => panic!("expected MintQuote, got {other:?}"),
+        };
+
+        // Fund L1 deposit and mine 6 blocks so all 4 guardians independently observe >= standard_confirmations.
+        let (_, addr_hash) = parse_bech32m_for_network(&quote.address, Network::Testnet).unwrap();
+        let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(addr_hash, 120_000)]);
+        rpc.mine_empty_blocks(6);
+
+        let obs0 = nodes[0].collect_local_deposit_observations().unwrap();
+        let obs1 = nodes[1].collect_local_deposit_observations().unwrap();
+        let obs2 = nodes[2].collect_local_deposit_observations().unwrap();
+        assert_eq!(obs0.len(), 1);
+        assert_eq!(obs0[0].l1_txid, dep_txid);
+
+        // Security check: < M (only 2) deposit observations MUST be rejected during handle_prepare!
+        let bad_confirm = BftAction::ConfirmDeposit {
+            quote_id: quote.quote_id.clone(),
+            l1_txid: dep_txid,
+            confirmed_grains: 120_000,
+            confirmations: obs0[0].confirmations,
+            observations: vec![obs0[0].clone(), obs1[0].clone()],
+        };
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let bad_leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let bad_leader = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(bad_leader_gid))
+            .unwrap();
+        let bad_prop = nodes[bad_leader]
+            .build_proposal(0, ts, bad_confirm)
+            .unwrap();
+        assert!(matches!(
+            nodes[(bad_leader + 1) % 4].handle_prepare(&bad_prop),
+            Err(FedError::Quorum(_))
+        ));
+
+        // 2. ConfirmDeposit with M=3 distinct signed guardian observations
+        let (out_conf, _) = run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: dep_txid,
+                confirmed_grains: 120_000,
+                confirmations: obs0[0].confirmations,
+                observations: vec![obs0[0].clone(), obs1[0].clone(), obs2[0].clone()],
+            },
+        );
+        match out_conf {
+            BftActionOutcome::MintQuote(q) => assert_eq!(q.state, MintQuoteState::Paid),
+            other => panic!("expected MintQuote Paid, got {other:?}"),
+        }
+
+        // 3. Mint note (120_000 grains) via BFT
+        let secret_in = [0xA1u8; 32];
+        let note_in = Note::new_bearer(fed_id, 0, 120_000, secret_in).unwrap();
+        let (out_mint, _) = run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Mint {
+                req: MintRequest {
+                    quote_id: quote.quote_id.clone(),
+                    tree_id: 0,
+                    outputs: vec![MintOutputSpec {
+                        amount: 120_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: note_in.note_id(),
+                        recovery_hint: None,
+                    }],
+                },
+            },
+        );
+        let mint_resp = match out_mint {
+            BftActionOutcome::MintResponse(r) => r,
+            other => panic!("expected MintResponse, got {other:?}"),
+        };
+        assert_eq!(mint_resp.leaf_indices, vec![0]);
+        assert!(mint_resp.guardian_sigs.len() >= 3);
+
+        // Verify all 4 guardians serve verified M-of-N merkle_root(0)!
+        for node in &nodes {
+            let mr = node.merkle_root(0).unwrap();
+            assert_eq!(mr.anchor_root, mint_resp.new_root);
+            assert_eq!(mr.leaf_count, 1);
+            assert!(mr.guardian_sigs.len() >= 3);
+            let att = EpochAttestation {
+                federation_id: fed_id,
+                epoch_id: mr.epoch_id,
+                epoch_timestamp: mr.epoch_timestamp,
+                tree_id: 0,
+                leaf_count: mr.leaf_count,
+                anchor_root: mr.anchor_root,
+            };
+            node.quorum()
+                .verify_epoch_attestation(&att, &mr.guardian_sigs)
+                .unwrap();
+        }
+
+        // 4. Swap via BFT with REAL Winterfell FRI STARK proof!
+        let path0 = nodes[0].merkle_path(0, 0).unwrap();
+        let merkle_path0: [Hash32; TREE_DEPTH] = path0.siblings.try_into().unwrap();
+        let secret_swapped = [0xA2u8; 32];
+        let note_swapped = Note::new_bearer(fed_id, 0, 119_999, secret_swapped).unwrap();
+        let nf_in = note_in.nullifier().unwrap();
+        let cm_swapped = note_swapped.commitment().unwrap();
+        let swap_bd = compute_swap_bind_digest("req_dist_swap_1", &[]);
+        let swap_zk_pub = scruple_cash_zk::SwapMeltPublicInputs {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf_in],
+            out_commitments: vec![cm_swapped],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: swap_bd,
+        };
+        let swap_zk_wit = scruple_cash_zk::SwapMeltWitness {
+            inputs: vec![scruple_cash_zk::InputNoteWitness {
+                secret: secret_in,
+                amount: 120_000,
+                leaf_index: 0,
+                merkle_path: merkle_path0,
+            }],
+            outputs: vec![scruple_cash_zk::OutputNoteWitness {
+                out_note_id: note_swapped.note_id(),
+                out_amount: 119_999,
+                out_lock_hash: BEARER_LOCK_HASH,
+            }],
+        };
+        let swap_proof = scruple_cash_zk::prove_swap_melt(&swap_zk_pub, &swap_zk_wit).unwrap();
+        let (out_swap, _) = run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Swap {
+                req: SwapRequest {
+                    request_id: "req_dist_swap_1".into(),
+                    in_tree_id: 0,
+                    out_tree_id: 0,
+                    anchor_root: mint_resp.new_root,
+                    nullifiers: vec![nf_in],
+                    out_commitments: vec![cm_swapped],
+                    in_lock_hashes: vec![BEARER_LOCK_HASH],
+                    fee: 1,
+                    bind_digest: swap_bd,
+                    stark_proof_b64: BASE64_STD.encode(swap_proof.as_bytes()),
+                    lock_witnesses: vec![],
+                    recovery_hints: vec![],
+                },
+            },
+        );
+        let swap_resp = match out_swap {
+            BftActionOutcome::SwapResponse(r) => r,
+            other => panic!("expected SwapResponse, got {other:?}"),
+        };
+        assert_eq!(swap_resp.leaf_indices, vec![1]);
+
+        // 5. CreateMeltQuote + Melt (50_000 payout + 5_000 fee_reserve + 64_999 change) with REAL STARK!
+        let rx_hash = [0x99u8; 32];
+        let rx_addr = format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+        let melt_q_action = nodes[0]
+            .build_create_melt_quote_action(MeltQuoteRequest {
+                address: rx_addr,
+                amount_grains: 50_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let (out_mlq, _) = run_bft_round(&nodes, &all, 0, ts, melt_q_action);
+        let melt_quote = match out_mlq {
+            BftActionOutcome::MeltQuote(q) => q,
+            other => panic!("expected MeltQuote, got {other:?}"),
+        };
+
+        let path1 = nodes[0].merkle_path(0, 1).unwrap();
+        let merkle_path1: [Hash32; TREE_DEPTH] = path1.siblings.try_into().unwrap();
+        let secret_chg = [0xA3u8; 32];
+        let note_chg = Note::new_bearer(fed_id, 0, 64_999, secret_chg).unwrap();
+        let nf_swapped = note_swapped.nullifier().unwrap();
+        let cm_chg = note_chg.commitment().unwrap();
+        let melt_bd = compute_melt_bind_digest_with_refund(
+            "req_dist_melt_1",
+            &melt_quote.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &rx_hash,
+            50_000,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+            None,
+        );
+        let melt_zk_pub = scruple_cash_zk::SwapMeltPublicInputs {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: swap_resp.new_root,
+            nullifiers: vec![nf_swapped],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 55_000,
+            fee: 0,
+            bind_digest: melt_bd,
+        };
+        let melt_zk_wit = scruple_cash_zk::SwapMeltWitness {
+            inputs: vec![scruple_cash_zk::InputNoteWitness {
+                secret: secret_swapped,
+                amount: 119_999,
+                leaf_index: 1,
+                merkle_path: merkle_path1,
+            }],
+            outputs: vec![scruple_cash_zk::OutputNoteWitness {
+                out_note_id: note_chg.note_id(),
+                out_amount: 64_999,
+                out_lock_hash: BEARER_LOCK_HASH,
+            }],
+        };
+        let melt_proof = scruple_cash_zk::prove_swap_melt(&melt_zk_pub, &melt_zk_wit).unwrap();
+        let (out_melt, _) = run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Melt {
+                req: MeltRequest {
+                    request_id: "req_dist_melt_1".into(),
+                    quote_id: melt_quote.quote_id.clone(),
+                    in_tree_id: 0,
+                    out_tree_id: 0,
+                    anchor_root: swap_resp.new_root,
+                    nullifiers: vec![nf_swapped],
+                    out_commitments: vec![cm_chg],
+                    in_lock_hashes: vec![BEARER_LOCK_HASH],
+                    fee: 0,
+                    bind_digest: melt_bd,
+                    stark_proof_b64: BASE64_STD.encode(melt_proof.as_bytes()),
+                    lock_witnesses: vec![],
+                    refund_note_id: None,
+                    refund_lock_hash: None,
+                    refund_recovery_hint: None,
+                    recovery_hints: vec![],
+                },
+            },
+        );
+        match out_melt {
+            BftActionOutcome::MeltResponse(r) => assert_eq!(r.state, MeltState::Pending),
+            other => panic!("expected MeltResponse Pending, got {other:?}"),
+        }
+
+        // Nullifier MUST be Pending (NOT Spent) and change leaf NOT yet appended!
+        for node in &nodes {
+            let cs = node
+                .check_state(CheckStateRequest {
+                    tree_id: 0,
+                    nullifiers: vec![nf_in, nf_swapped],
+                })
+                .unwrap();
+            assert_eq!(
+                cs.states,
+                vec![NullifierState::Spent, NullifierState::Pending]
+            );
+            assert_eq!(node.merkle_root(0).unwrap().leaf_count, 2);
+        }
+
+        // 6. ProposeMeltBatch -> 3 single-key guardians produce partial SQIsign sigs -> assemble & broadcast!
+        for node in &nodes {
+            node.sync_vault_utxos_from_l1().unwrap();
+        }
+        let batch_action = nodes[0]
+            .build_melt_batch_proposal_action()
+            .unwrap()
+            .expect("queued melt must produce ProposeMeltBatch");
+        let (out_batch, _) = run_bft_round(&nodes, &all, 0, ts, batch_action);
+        let (batch_id, l1_txid) = match out_batch {
+            BftActionOutcome::MeltBatchProposed { batch_id, l1_txid } => (batch_id, l1_txid),
+            other => panic!("expected MeltBatchProposed, got {other:?}"),
+        };
+
+        let psig0 = nodes[0].sign_local_melt_batch(&batch_id).unwrap();
+        let psig1 = nodes[1].sign_local_melt_batch(&batch_id).unwrap();
+        let psig2 = nodes[2].sign_local_melt_batch(&batch_id).unwrap();
+
+        // < M (2) partial sigs MUST fail assembly!
+        assert!(matches!(
+            nodes[0].verify_and_assemble_melt_batch(&batch_id, &[psig0.clone(), psig1.clone()]),
+            Err(FedError::Quorum(_))
+        ));
+
+        // M=3 partial sigs assemble a canonical L1 Transaction accepted by Scruple L1 RPC!
+        let (assembled_txid, raw_tx_bytes) = nodes[0]
+            .verify_and_assemble_melt_batch(&batch_id, &[psig0, psig1, psig2])
+            .unwrap();
+        assert_eq!(assembled_txid, l1_txid);
+        let signed_tx = Transaction::from_bytes(&raw_tx_bytes).unwrap();
+        rpc.submit_tx(&signed_tx, false).unwrap();
+
+        // 7. MarkMeltBroadcast -> mine mempool block + 6 empty blocks -> ConfirmMeltBatch with M=3 TxConfirmObservations!
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::MarkMeltBroadcast {
+                batch_id: batch_id.clone(),
+                l1_txid,
+            },
+        );
+        rpc.mine_mempool_block();
+        rpc.mine_empty_blocks(6);
+
+        let tx_obs0 = nodes[0].collect_local_tx_observations(&[l1_txid]).unwrap();
+        let tx_obs1 = nodes[1].collect_local_tx_observations(&[l1_txid]).unwrap();
+        let tx_obs2 = nodes[2].collect_local_tx_observations(&[l1_txid]).unwrap();
+        assert!(tx_obs0[0].confirmed && tx_obs0[0].confirmations >= 6);
+
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmMeltBatch {
+                batch_id: batch_id.clone(),
+                confirmations: tx_obs0[0].confirmations,
+                observations: vec![tx_obs0[0].clone(), tx_obs1[0].clone(), tx_obs2[0].clone()],
+            },
+        );
+
+        // Verify ALL 4 guardians converged bit-for-bit with full M-of-N attestations!
+        let root0 = nodes[0].merkle_root(0).unwrap();
+        assert_eq!(root0.leaf_count, 3);
+        assert!(root0.guardian_sigs.len() >= 3);
+        let replica0 = nodes[0].bft_replica_state().unwrap();
+        for node in &nodes {
+            let mr = node.merkle_root(0).unwrap();
+            assert_eq!(mr.anchor_root, root0.anchor_root);
+            assert_eq!(mr.leaf_count, 3);
+            assert_eq!(mr.epoch_id, root0.epoch_id);
+            assert!(mr.guardian_sigs.len() >= 3);
+            assert_eq!(
+                node.bft_replica_state().unwrap().last_epoch_hash,
+                replica0.last_epoch_hash
+            );
+            let mq_final = node.get_melt_quote(&melt_quote.quote_id).unwrap();
+            assert_eq!(mq_final.state, MeltState::Confirmed);
+            assert_eq!(mq_final.change_leaf_indices, vec![2]);
+            assert!(mq_final.guardian_sigs.len() >= 3);
+            let cs = node
+                .check_state(CheckStateRequest {
+                    tree_id: 0,
+                    nullifiers: vec![nf_in, nf_swapped],
+                })
+                .unwrap();
+            assert_eq!(
+                cs.states,
+                vec![NullifierState::Spent, NullifierState::Spent]
+            );
+        }
+    }
+
+    #[test]
+    fn distributed_bft_byzantine_equivocation_rejected_across_restart() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let base_dir = std::env::temp_dir().join(format!(
+            "scruple_bft_equiv_{}_{}",
+            std::process::id(),
+            1_750_000_001u64
+        ));
+        let _ = std::fs::remove_dir_all(&base_dir);
+        std::fs::create_dir_all(&base_dir).unwrap();
+        let paths: Vec<std::path::PathBuf> = (1..=4)
+            .map(|i| base_dir.join(format!("g{i}.redb")))
+            .collect();
+
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+            Some(paths.clone()),
+        );
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+        let leader_gid = nodes[0].expected_leader(1, 0);
+        let leader_idx = (0..4)
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        let victim_idx = (leader_idx + 1) % 4;
+        let other_idx = (leader_idx + 2) % 4;
+
+        // Byzantine leader crafts TWO conflicting proposals at identical (epoch_seq=1, view=0)!
+        let act_a = nodes[leader_idx]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .unwrap();
+        let act_b = nodes[leader_idx]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 99_000,
+            })
+            .unwrap();
+        let prop_a = nodes[leader_idx].build_proposal(0, ts, act_a).unwrap();
+        let prop_b = nodes[leader_idx]
+            .build_proposal(0, ts, act_b.clone())
+            .unwrap();
+        assert_ne!(prop_a.digest(), prop_b.digest());
+
+        // Honest replicas vote Prepare on prop_a (persisting BFT_LOCK_TABLE lock to redb!).
+        let v_leader = nodes[leader_idx].handle_prepare(&prop_a).unwrap();
+        let v_victim = nodes[victim_idx].handle_prepare(&prop_a).unwrap();
+        let v_other = nodes[other_idx].handle_prepare(&prop_a).unwrap();
+
+        // Victim MUST immediately reject conflicting prop_b at same (epoch_seq=1, view=0)!
+        assert!(matches!(
+            nodes[victim_idx].handle_prepare(&prop_b),
+            Err(FedError::Quorum(_))
+        ));
+        // Idempotent retry of prop_a still succeeds.
+        assert_eq!(
+            nodes[victim_idx]
+                .handle_prepare(&prop_a)
+                .unwrap()
+                .proposal_hash,
+            prop_a.digest()
+        );
+
+        // Lock victim on PrepareQc(prop_a, view=0) before simulating crash & disk restart!
+        let pqc_a = PrepareQc {
+            federation_id: prop_a.federation_id,
+            epoch_seq: 1,
+            view: 0,
+            proposal_hash: prop_a.digest(),
+            votes: vec![v_leader, v_victim, v_other],
+        };
+        nodes[victim_idx]
+            .lock_on_prepare_qc(&prop_a, &pqc_a)
+            .unwrap();
+
+        // Simulate crash + restart of ALL 4 nodes from persisted `redb` files!
+        drop(nodes);
+        let restarted = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+            Some(paths),
+        );
+
+        // After restart, victim STILL strictly rejects prop_b at view 0!
+        assert!(matches!(
+            restarted[victim_idx].handle_prepare(&prop_b),
+            Err(FedError::Quorum(_))
+        ));
+
+        // AND even if a Byzantine view-1 leader proposes conflicting act_b at view=1,
+        // PrepareLock safety forces victim to REJECT it!
+        let v1_leader_gid = restarted[0].expected_leader(1, 1);
+        let v1_leader_idx = (0..4)
+            .find(|&i| restarted[i].quorum().local_guardian_id() == Some(v1_leader_gid))
+            .unwrap();
+        let prop_b_v1 = restarted[v1_leader_idx]
+            .build_proposal(1, ts, act_b)
+            .unwrap();
+        assert!(matches!(
+            restarted[victim_idx].handle_prepare(&prop_b_v1),
+            Err(FedError::Quorum(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&base_dir);
+    }
+
+    #[test]
+    fn distributed_bft_offline_guardian_catchup_replay() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+            None,
+        );
+        // Guardian 1 (index 0) is OFFLINE; Guardians 2, 3, 4 (indices 1, 2, 3) form a 3-of-4 quorum!
+        let online = [1usize, 2, 3];
+        let fed_id = nodes[1].federation_id();
+        let mut ts = nodes[1].info().unwrap().epoch_timestamp;
+
+        // Helper picking a view whose expected_leader is online (so offline g1 never blocks tests).
+        let pick_online_view = |next_seq: u64| -> u64 {
+            for v in 0..4u64 {
+                let lgid = nodes[1].expected_leader(next_seq, v);
+                if online
+                    .iter()
+                    .any(|&i| nodes[i].quorum().local_guardian_id() == Some(lgid))
+                {
+                    return v;
+                }
+            }
+            unreachable!()
+        };
+
+        // Epoch 1: CreateMintQuote
+        let mq_act = nodes[1]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 90_000,
+            })
+            .unwrap();
+        let (out1, _) = run_bft_round(&nodes, &online, pick_online_view(1), ts, mq_act);
+        let quote = match out1 {
+            BftActionOutcome::MintQuote(q) => q,
+            other => panic!("expected MintQuote, got {other:?}"),
+        };
+
+        // Fund L1 & mine 6 blocks
+        let (_, addr_hash) = parse_bech32m_for_network(&quote.address, Network::Testnet).unwrap();
+        let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(addr_hash, 90_000)]);
+        rpc.mine_empty_blocks(6);
+        let obs: Vec<DepositObservation> = online
+            .iter()
+            .map(|&i| nodes[i].collect_local_deposit_observations().unwrap()[0].clone())
+            .collect();
+
+        // Epoch 2: ConfirmDeposit
+        run_bft_round(
+            &nodes,
+            &online,
+            pick_online_view(2),
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: quote.quote_id.clone(),
+                l1_txid: dep_txid,
+                confirmed_grains: 90_000,
+                confirmations: obs[0].confirmations,
+                observations: obs,
+            },
+        );
+
+        // Epoch 3: Mint
+        let secret_in = [0xC1u8; 32];
+        let note_in = Note::new_bearer(fed_id, 0, 90_000, secret_in).unwrap();
+        let (out3, _) = run_bft_round(
+            &nodes,
+            &online,
+            pick_online_view(3),
+            ts,
+            BftAction::Mint {
+                req: MintRequest {
+                    quote_id: quote.quote_id.clone(),
+                    tree_id: 0,
+                    outputs: vec![MintOutputSpec {
+                        amount: 90_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: note_in.note_id(),
+                        recovery_hint: None,
+                    }],
+                },
+            },
+        );
+        let mint_resp = match out3 {
+            BftActionOutcome::MintResponse(r) => r,
+            other => panic!("expected MintResponse, got {other:?}"),
+        };
+
+        // Epoch 4: AdvanceClock (+60s signed by 3 online guardians)
+        ts += 60;
+        let clock_samples: Vec<(u8, u64, Vec<u8>)> = online
+            .iter()
+            .map(|&i| nodes[i].sign_local_clock_sample(ts).unwrap())
+            .collect();
+        run_bft_round(
+            &nodes,
+            &online,
+            pick_online_view(4),
+            ts,
+            BftAction::AdvanceClock {
+                epoch_timestamp: ts,
+                samples: clock_samples,
+            },
+        );
+
+        // Epoch 5: Swap
+        let nf_in = note_in.nullifier().unwrap();
+        let note_out = Note::new_bearer(fed_id, 0, 89_999, [0xC2u8; 32]).unwrap();
+        let cm_out = note_out.commitment().unwrap();
+        let bd = compute_swap_bind_digest("req_catchup_swap", &[]);
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf_in],
+            out_commitments: vec![cm_out],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd,
+        };
+        run_bft_round(
+            &nodes,
+            &online,
+            pick_online_view(5),
+            ts,
+            BftAction::Swap {
+                req: SwapRequest {
+                    request_id: "req_catchup_swap".into(),
+                    in_tree_id: 0,
+                    out_tree_id: 0,
+                    anchor_root: mint_resp.new_root,
+                    nullifiers: vec![nf_in],
+                    out_commitments: vec![cm_out],
+                    in_lock_hashes: vec![BEARER_LOCK_HASH],
+                    fee: 1,
+                    bind_digest: bd,
+                    stark_proof_b64: BASE64_STD
+                        .encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+                    lock_witnesses: vec![],
+                    recovery_hints: vec![],
+                },
+            },
+        );
+
+        // Guardian #1 is still at epoch 0 while Guardians #2-#4 are at epoch 5!
+        assert_eq!(nodes[0].bft_replica_state().unwrap().current_epoch_seq, 0);
+        let log = nodes[1].bft_log_from(1, 10).unwrap();
+        assert_eq!(log.len(), 5);
+
+        // Out-of-order replay (skipping epoch 1) MUST be rejected!
+        assert!(matches!(
+            nodes[0].replay_committed_entry(&log[1]),
+            Err(FedError::Quorum(_))
+        ));
+
+        // Replay all 5 committed BFT log entries in order!
+        for entry in &log {
+            nodes[0].replay_committed_entry(entry).unwrap();
+        }
+        // Replaying an already-applied entry is cleanly idempotent!
+        nodes[0].replay_committed_entry(&log[4]).unwrap();
+
+        // Assert Guardian #1 converged bit-for-bit with Guardian #2!
+        let r0 = nodes[0].bft_replica_state().unwrap();
+        let r1 = nodes[1].bft_replica_state().unwrap();
+        assert_eq!(r0.current_epoch_seq, 5);
+        assert_eq!(r0.last_epoch_hash, r1.last_epoch_hash);
+        assert_eq!(nodes[0].info().unwrap().epoch_timestamp, ts);
+
+        let mr0 = nodes[0].merkle_root(0).unwrap();
+        let mr1 = nodes[1].merkle_root(0).unwrap();
+        assert_eq!(mr0.anchor_root, mr1.anchor_root);
+        assert_eq!(mr0.leaf_count, 2);
+        assert_eq!(mr0.epoch_id, mr1.epoch_id);
+        assert!(mr0.guardian_sigs.len() >= 3);
+        let cs0 = nodes[0]
+            .check_state(CheckStateRequest {
+                tree_id: 0,
+                nullifiers: vec![nf_in],
+            })
+            .unwrap();
+        assert_eq!(cs0.states, vec![NullifierState::Spent]);
     }
 }

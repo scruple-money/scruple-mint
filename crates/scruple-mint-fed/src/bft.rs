@@ -179,6 +179,7 @@ pub struct GuardianQuorum {
     pub threshold: u8,
     pub guardians: BTreeMap<u8, GuardianDescriptor>,
     local_signers: Vec<GuardianBftKeypair>,
+    distributed_single_key: bool,
 }
 
 impl GuardianQuorum {
@@ -224,7 +225,61 @@ impl GuardianQuorum {
             threshold,
             guardians,
             local_signers,
+            distributed_single_key: false,
         })
+    }
+
+    /// Construct a distributed single-key guardian quorum holding ONLY this server's single
+    /// local ML-DSA-65 `GuardianBftKeypair` plus all `N` public `GuardianDescriptor`s.
+    pub fn new_single_local(
+        threshold: u8,
+        descriptors: &[GuardianDescriptor],
+        local_signer: GuardianBftKeypair,
+    ) -> FedResult<Self> {
+        let mut q = Self::new(threshold, descriptors, vec![local_signer])?;
+        q.distributed_single_key = true;
+        Ok(q)
+    }
+
+    /// Returns this server's local `guardian_id` (when constructed in single-key mode or when at
+    /// least one local signer is present).
+    pub fn local_guardian_id(&self) -> Option<u8> {
+        self.local_signers.first().map(|s| s.guardian_id)
+    }
+
+    /// Returns `true` when this node runs in distributed single-key guardian mode (holding ONLY
+    /// 1 local ML-DSA-65 key instead of a local `M`-of-`N` quorum).
+    pub fn is_distributed_single_key(&self) -> bool {
+        self.distributed_single_key || self.local_signers.len() < self.threshold as usize
+    }
+
+    /// Return all registered `guardian_id`s sorted strictly ascending (for deterministic leader election).
+    pub fn sorted_guardian_ids(&self) -> Vec<u8> {
+        self.guardians.keys().copied().collect()
+    }
+
+    /// Sign `digest` with this server's single local ML-DSA-65 key.
+    pub fn sign_local_digest(&self, digest: &Hash32) -> FedResult<GuardianSignature> {
+        let signer = self
+            .local_signers
+            .first()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 signer configured".into()))?;
+        signer.sign(digest)
+    }
+
+    /// Verify a single guardian's ML-DSA-65 signature over `digest` against static `descriptors`.
+    pub fn verify_single_sig(&self, guardian_id: u8, digest: &Hash32, sig: &[u8]) -> FedResult<()> {
+        let desc = self.guardians.get(&guardian_id).ok_or_else(|| {
+            FedError::Quorum(format!(
+                "unknown guardian_id {guardian_id} not in federation descriptors"
+            ))
+        })?;
+        if !verify_mldsa65_signature(&desc.mldsa65_pk, digest, sig) {
+            return Err(FedError::Quorum(format!(
+                "invalid ML-DSA-65 signature from guardian_id {guardian_id}"
+            )));
+        }
+        Ok(())
     }
 
     /// Sign an arbitrary digest using local guardian keys (at least `threshold` required for local quorum).
@@ -319,8 +374,15 @@ impl ConsensusClock {
         let mut sorted = voting_guardian_timestamps.to_vec();
         sorted.sort_unstable();
         let median = sorted[sorted.len() / 2];
-        let clamped_upper = self.epoch_timestamp.saturating_add(self.max_step_secs);
-        let next = median.max(self.epoch_timestamp).min(clamped_upper);
+        // When bootstrapped at deterministic genesis (`epoch_timestamp == 0` across independent
+        // servers), adopt the `>= M` guardian median directly; on all subsequent epochs clamp
+        // advancement to `[prev, prev + max_step_secs]`.
+        let next = if self.epoch_timestamp == 0 {
+            median
+        } else {
+            let clamped_upper = self.epoch_timestamp.saturating_add(self.max_step_secs);
+            median.max(self.epoch_timestamp).min(clamped_upper)
+        };
         self.epoch_timestamp = next;
         Ok(next)
     }
@@ -504,6 +566,18 @@ mod tests {
             .advance(&[1_800_050_000, 1_800_060_000, 1_800_070_000], 3)
             .unwrap();
         assert_eq!(ts3, 1_800_000_400);
+
+        // Deterministic genesis bootstrap (`initial_timestamp == 0`) adopts median directly,
+        // then enforces normal clamping thereafter.
+        let mut gen_clk = ConsensusClock::new(0, 300);
+        let g1 = gen_clk
+            .advance(&[1_750_000_000, 1_750_000_010, 1_999_999_999], 3)
+            .unwrap();
+        assert_eq!(g1, 1_750_000_010);
+        let g2 = gen_clk
+            .advance(&[1_750_050_000, 1_750_060_000, 1_750_070_000], 3)
+            .unwrap();
+        assert_eq!(g2, 1_750_000_310);
     }
 
     #[test]

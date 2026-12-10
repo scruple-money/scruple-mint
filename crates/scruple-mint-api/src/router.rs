@@ -27,11 +27,14 @@ use scruple_cash_core::{
     MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
 };
 use scruple_mint_fed::{
-    FederationEngine, ScrupleL1Rpc, StarkVerifier, SwapMeltStatement, VaultReservesSnapshot,
+    BftAction, BftActionOutcome, FederationEngine, ScrupleL1Rpc, StarkVerifier, SwapMeltStatement,
+    VaultReservesSnapshot,
 };
 
+use crate::bft_driver::DistributedBftDriver;
 use crate::error::{codes, ApiError, ApiJson};
 use crate::home::{render_home_page, DEFAULT_EXPLORER_BASE_URL};
+use crate::peer_router::build_peer_router;
 use crate::rate_limit::{IpRateLimiter, RateLimitClass, RateLimitConfig};
 
 /// Default hard HTTP JSON request body cap (`256 KiB`, comfortably above a `64 KiB` base64 STARK).
@@ -61,10 +64,11 @@ impl Default for ApiConfig {
     }
 }
 
-/// Shared Axum router state holding the federation engine, off-lock STARK verifier,
-/// per-IP rate limiter, and gateway configuration.
+/// Shared Axum router state holding the federation engine, optional v0.2 distributed BFT driver,
+/// off-lock STARK verifier, per-IP rate limiter, and gateway configuration.
 pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
     pub engine: Arc<FederationEngine<R, V>>,
+    pub bft_driver: Option<Arc<DistributedBftDriver<R, V>>>,
     pub pre_verifier: Arc<V>,
     pub rate_limiter: Arc<IpRateLimiter>,
     pub config: ApiConfig,
@@ -74,6 +78,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
     fn clone(&self) -> Self {
         Self {
             engine: Arc::clone(&self.engine),
+            bft_driver: self.bft_driver.as_ref().map(Arc::clone),
             pre_verifier: Arc::clone(&self.pre_verifier),
             rate_limiter: Arc::clone(&self.rate_limiter),
             config: self.config.clone(),
@@ -96,10 +101,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
         let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit.clone()));
         Self {
             engine,
+            bft_driver: None,
             pre_verifier,
             rate_limiter,
             config,
         }
+    }
+
+    /// Attach a v0.2 [`DistributedBftDriver`] so all public client write endpoints route through
+    /// multi-server 2-Phase BFT consensus (`3M > 2N`).
+    pub fn with_bft_driver(mut self, driver: Arc<DistributedBftDriver<R, V>>) -> Self {
+        self.bft_driver = Some(driver);
+        self
     }
 }
 
@@ -108,14 +121,31 @@ pub struct HealthResponse {
     pub status: &'static str,
 }
 
-/// Build the complete SIP-0002 §6 `axum::Router`.
+/// Build the complete SIP-0002 §6 `axum::Router` (without `/internal/v1/bft/*` peer routes;
+/// use [`build_router_with_peers`] to merge peer routes on the same listener, or mount
+/// [`crate::build_peer_router`] on a dedicated `--peer-bind` private listener).
 pub fn build_router<R, V>(state: ApiState<R, V>) -> Router
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    build_router_with_peers(state, false)
+}
+
+/// Build the SIP-0002 §6 public router and optionally merge the authenticated `/internal/v1/bft/*`
+/// peer router when `mount_peer_routes == true` and `state.bft_driver.is_some()`.
+pub fn build_router_with_peers<R, V>(state: ApiState<R, V>, mount_peer_routes: bool) -> Router
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
     let max_body = state.config.max_body_bytes;
-    Router::new()
+    let maybe_driver = if mount_peer_routes {
+        state.bft_driver.as_ref().map(Arc::clone)
+    } else {
+        None
+    };
+    let public = Router::new()
         .route("/", get(handle_home::<R, V>))
         .route("/health", get(handle_health))
         .route("/v1/info", get(handle_info::<R, V>))
@@ -145,7 +175,12 @@ where
         .route("/v1/checkstate", post(handle_checkstate::<R, V>))
         .route("/v1/restore", post(handle_restore::<R, V>))
         .layer(DefaultBodyLimit::max(max_body))
-        .with_state(state)
+        .with_state(state);
+
+    match maybe_driver {
+        Some(driver) => public.merge(build_peer_router(driver)),
+        None => public,
+    }
 }
 
 /// Serve a router on a pre-bound `TcpListener` with peer `ConnectInfo<SocketAddr>` and graceful
@@ -333,9 +368,29 @@ where
     V: StarkVerifier + 'static,
 {
     let engine = Arc::clone(&state.engine);
-    let resp = tokio::task::spawn_blocking(move || engine.merkle_root(tree_id))
+    let mut resp = tokio::task::spawn_blocking(move || engine.merkle_root(tree_id))
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+
+    // On a freshly bootstrapped v0.2 distributed cluster before Epoch 1 commits, `merkle_root`
+    // only has 1 local signature. Lazily trigger distributed BFT clock bootstrap (`AdvanceClock`)
+    // so wallets calling `GET /v1/merkle/root/{tree_id}` immediately receive full `$M$-of-$N$`
+    // ML-DSA-65 attestations + synchronized median Unix timestamp.
+    if let Some(driver) = &state.bft_driver {
+        let threshold = usize::from(state.engine.quorum().threshold);
+        if resp.epoch_id == 0
+            && resp.guardian_sigs.len() < threshold
+            && driver.tick_distributed_clock().await.is_ok()
+        {
+            let eng2 = Arc::clone(&state.engine);
+            if let Ok(Ok(refreshed)) =
+                tokio::task::spawn_blocking(move || eng2.merkle_root(tree_id)).await
+            {
+                resp = refreshed;
+            }
+        }
+    }
+
     Ok(Json(resp))
 }
 
@@ -380,6 +435,15 @@ where
     V: StarkVerifier + 'static,
 {
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    if let Some(driver) = &state.bft_driver {
+        let outcome = driver.execute_create_mint_quote(&req).await?;
+        let BftActionOutcome::MintQuote(quote) = outcome else {
+            return Err(ApiError::internal(
+                "unexpected BFT outcome for CreateMintQuote",
+            ));
+        };
+        return Ok(Json(quote));
+    }
     let engine = Arc::clone(&state.engine);
     let quote = tokio::task::spawn_blocking(move || engine.create_mint_quote(req))
         .await
@@ -413,6 +477,13 @@ where
     V: StarkVerifier + 'static,
 {
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    if let Some(driver) = &state.bft_driver {
+        let outcome = driver.execute_action(BftAction::Mint { req }).await?;
+        let BftActionOutcome::MintResponse(resp) = outcome else {
+            return Err(ApiError::internal("unexpected BFT outcome for Mint"));
+        };
+        return Ok(Json(resp));
+    }
     let engine = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || engine.mint(req))
         .await
@@ -498,7 +569,14 @@ where
         .await
         .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
 
-    // 3. Submit pre-verified request into BFT FederationEngine.
+    // 3. Submit pre-verified request into BFT FederationEngine (or v0.2 DistributedBftDriver).
+    if let Some(driver) = &state.bft_driver {
+        let outcome = driver.execute_action(BftAction::Swap { req }).await?;
+        let BftActionOutcome::SwapResponse(resp) = outcome else {
+            return Err(ApiError::internal("unexpected BFT outcome for Swap"));
+        };
+        return Ok(Json(resp));
+    }
     let engine = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || engine.swap(req))
         .await
@@ -517,6 +595,15 @@ where
     V: StarkVerifier + 'static,
 {
     enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    if let Some(driver) = &state.bft_driver {
+        let outcome = driver.execute_create_melt_quote(req).await?;
+        let BftActionOutcome::MeltQuote(quote) = outcome else {
+            return Err(ApiError::internal(
+                "unexpected BFT outcome for CreateMeltQuote",
+            ));
+        };
+        return Ok(Json(quote));
+    }
     let engine = Arc::clone(&state.engine);
     let quote = tokio::task::spawn_blocking(move || engine.create_melt_quote(req))
         .await
@@ -640,7 +727,14 @@ where
         }
     }
 
-    // 3. Commit via BFT FederationEngine (handles idempotency, conflict, PENDING lock).
+    // 3. Commit via BFT FederationEngine (or v0.2 DistributedBftDriver).
+    if let Some(driver) = &state.bft_driver {
+        let outcome = driver.execute_action(BftAction::Melt { req }).await?;
+        let BftActionOutcome::MeltResponse(resp) = outcome else {
+            return Err(ApiError::internal("unexpected BFT outcome for Melt"));
+        };
+        return Ok(Json(resp));
+    }
     let engine = Arc::clone(&state.engine);
     let resp = tokio::task::spawn_blocking(move || engine.melt(req))
         .await

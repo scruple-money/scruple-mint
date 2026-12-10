@@ -12,11 +12,11 @@
 > [!CAUTION]
 > **HIGHLY EXPERIMENTAL, UNAUDITED SOFTWARE — DEVNET & TESTNET ONLY!**
 >
-> `scruple-mint` is an early experimental reference implementation of SIP-0002. Its STARK AIR circuit, BFT state machine, `xsl2:` vault management, and wallet have **NOT** undergone independent cryptographic or security audits.
+> `scruple-mint` is an early experimental reference implementation of SIP-0002. Its STARK AIR circuit, distributed BFT state machine, `xsl2:` vault management, and wallet have **NOT** undergone independent cryptographic or security audits.
 >
 > **DO NOT deposit, custody, or risk real Mainnet `XSL` with this software.** Use **ONLY** on Scruple `devnet` or `testnet` until extensive real-world testing and independent cryptographic & security audits are completed.
 >
-> **v0.1 Single-Host Coordinator Note:** The current `v0.1` implementation runs a single `FederationEngine` process holding the configured `M` local signing keys (`BftVotePayload` is reserved for future multi-host consensus). True distributed multi-host BFT state replication and guardian-to-guardian vote exchange across independent operators are planned before any Mainnet deployment.
+> **v0.2 Multi-Server Distributed BFT:** `scruple-mint` now supports true multi-server distributed `3M > 2N` BFT consensus (`init-guardian` -> `assemble-federation` -> `serve --peer-bind ...`), where each guardian server holds **only its own single Hot SQIsign + ML-DSA-65 key** (zero Cold seeds on any server), runs 2-phase ML-DSA-65 `Prepare`/`Commit`/`CommitQc` consensus with durable equivocation locks, view-change failover, automatic `/internal/v1/bft/log` catch-up, independent per-guardian L1 deposit/confirmation consensus, and distributed `M-of-N` partial SQIsign `xsl2:` melt signing. See [`docs/MULTI_SERVER_FEDERATION.md`](docs/MULTI_SERVER_FEDERATION.md) for the full multi-server operator guide.
 
 ---
 
@@ -165,7 +165,9 @@ Run an end-to-end flow with `scruple-cash` on `devnet`:
 
 ### 2. Public Testnet (`txsl1...`, L1 RPC default `127.0.0.1:28332`)
 
-Initialize and run a `3-of-4` (`3*3 > 2*4`) or `5-of-7` (`3*5 > 2*7`) tiered Hot/Cold `txsl1z...` federation on Scruple `testnet` (cold seeds are never written to online disk; air-gapped refills export `xslms1:p:` QR payloads compatible with Scruple's offline multisig signer):
+> **Running across 4–7 independent servers?** Follow the step-by-step [**Multi-Server Distributed BFT Operator Guide (`docs/MULTI_SERVER_FEDERATION.md`)**](docs/MULTI_SERVER_FEDERATION.md) (`init-guardian` -> `assemble-federation` -> `serve --peer-bind <WIREGUARD_IP>:8081`).
+
+For a quick single-host Testnet sandbox (`3-of-4` tiered Hot/Cold `txsl1z...`, cold seeds never written to online disk; air-gapped refills export `xslms1:p:` QR payloads compatible with Scruple's offline multisig signer):
 
 ```bash
 ./target/release/scruple-mint \
@@ -243,6 +245,7 @@ cargo test --workspace --release
 
 ## Documentation, Community & Related Repositories
 
+- **Multi-Server Distributed BFT Operator Guide (`v0.2`):** [`docs/MULTI_SERVER_FEDERATION.md`](docs/MULTI_SERVER_FEDERATION.md)
 - **Wallet Developer Integration Guide:** [`docs/WALLET_INTEGRATION.md`](docs/WALLET_INTEGRATION.md)
 - **Security & Vulnerability Disclosure:** [`SECURITY.md`](SECURITY.md)
 - **Contributing Guidelines:** [`CONTRIBUTING.md`](CONTRIBUTING.md)

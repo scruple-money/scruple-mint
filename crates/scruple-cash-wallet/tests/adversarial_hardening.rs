@@ -8,8 +8,10 @@
 //!    monotonic per-tree counters, and cross-tree auto-migration over live HTTP with real STARK proofs.
 
 use std::net::SocketAddr;
+use std::path::PathBuf;
 use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
+use std::time::Duration;
 
 use base64::engine::general_purpose::{STANDARD as BASE64_STD, URL_SAFE_NO_PAD};
 use base64::Engine;
@@ -32,11 +34,16 @@ use scruple_cash_core::{
     MAX_RESTORE_BATCH, MAX_TREE_LEAVES, SUITE_PQ_STARK_BLAKE3, TOKEN_PREFIX, TOKEN_VERSION_V1,
 };
 use scruple_cash_wallet::{PendingReceiveRecord, Wallet, WalletError};
-use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
+use scruple_mint_api::{
+    assemble_federation_dir, build_peer_router, build_router, init_guardian_dir,
+    load_federation_auto, serve_listener, ApiConfig, ApiState, AssembleFederationParams,
+    DistributedBftDriver, InitGuardianParams, RateLimitConfig, LOCAL_GUARDIAN_KEY_FILE,
+};
 use scruple_mint_fed::{
     FedError, FedStorage, FederationConfig, FederationEngine, GuardianBftKeypair, GuardianQuorum,
-    MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, StarkVerifier, SwapMeltStatement,
-    TestDigestStarkVerifier, VaultKeyManager, VaultTier, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    MockScrupleL1Rpc, Output, ScrupleCashZkVerifier, ScrupleL1Rpc, StarkVerifier,
+    SwapMeltStatement, TestDigestStarkVerifier, VaultKeyManager, VaultTier, COLD_VAULT_ACCOUNT,
+    HOT_POOL_ACCOUNT,
 };
 
 // ---------------------------------------------------------------------------
@@ -2100,4 +2107,392 @@ async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topu
         fix_az.engine.get_melt_quote(&mq.quote_id).unwrap().state,
         MeltState::Refunded
     );
+}
+
+// ---------------------------------------------------------------------------
+// 9. v0.2 True Multi-Server Single-Key Distributed BFT E2E:
+//    4 separate guardian servers (`init_guardian_dir` + `assemble_federation_dir`,
+//    each holding strictly 1 Hot SQIsign + 1 ML-DSA-65 key), real `Wallet` + real
+//    `scruple-cash-zk` STARK prover, 3-of-4 deposit consensus, send/receive,
+//    kill Guardian #1 -> automatic wallet + view-change failover -> 3-of-4 SQIsign
+//    `TxAuth::Multisig` melt payout & confirmation -> restart Guardian #1 catch-up
+//    via `/internal/v1/bft/log` -> Alice 24-word BIP-39 restore!
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_restore() {
+    let network = Network::Testnet;
+    let root = tempfile::tempdir().unwrap();
+
+    // 1. Bind 4 public + 4 dedicated peer listeners on distinct localhost ports.
+    let mut public_listeners = Vec::with_capacity(4);
+    let mut peer_listeners = Vec::with_capacity(4);
+    let mut public_urls = Vec::with_capacity(4);
+    let mut peer_urls = Vec::with_capacity(4);
+    for _ in 0..4usize {
+        let pub_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let peer_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        public_urls.push(format!("http://{}", pub_l.local_addr().unwrap()));
+        peer_urls.push(format!("http://{}", peer_l.local_addr().unwrap()));
+        public_listeners.push(pub_l);
+        peer_listeners.push(peer_l);
+    }
+
+    // 2. Run `init_guardian_dir` independently x 4 (each server generates ONLY its own keys).
+    let mut guardian_dirs: Vec<PathBuf> = Vec::with_capacity(4);
+    let mut bundle_paths: Vec<PathBuf> = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let gdir = root.path().join(format!("guardian-{gid}"));
+        let pub_out = root.path().join(format!("guardian-{gid}.pub.json"));
+        let init_out = init_guardian_dir(
+            &gdir,
+            &pub_out,
+            InitGuardianParams {
+                network,
+                guardian_id: gid,
+                name: format!("guardian-{gid}"),
+                api_url: public_urls[idx].clone(),
+                peer_url: peer_urls[idx].clone(),
+                cold_hd_count: 16,
+                hot_hd_count: 16,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(init_out.guardian_id, gid);
+        // Cold SQIsign seed MUST NEVER touch local_guardian_key.json or the public bundle!
+        let local_key_txt = std::fs::read_to_string(gdir.join(LOCAL_GUARDIAN_KEY_FILE)).unwrap();
+        assert!(!local_key_txt.contains(&init_out.cold_master_seed_once_hex));
+        let pub_txt = std::fs::read_to_string(&pub_out).unwrap();
+        assert!(!pub_txt.contains(&init_out.cold_master_seed_once_hex));
+
+        guardian_dirs.push(gdir);
+        bundle_paths.push(pub_out);
+    }
+
+    // 3. Run `assemble_federation_dir` x 4 (3-of-4 BFT quorum) -> identical federation_id & vaults!
+    let mut assembled = Vec::with_capacity(4);
+    for (idx, gdir) in guardian_dirs.iter().enumerate() {
+        let out = assemble_federation_dir(
+            gdir,
+            &bundle_paths,
+            AssembleFederationParams {
+                network,
+                threshold: 3,
+                hot_pool_cap_grains: 50_000_000_000,
+                hot_hourly_rate_limit_grains: 5_000_000_000,
+                hot_daily_rate_limit_grains: 25_000_000_000,
+                force: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(out.local_guardian_id, (idx + 1) as u8);
+        assert_eq!(out.guardians_total, 4);
+        assert_eq!(out.threshold, 3);
+        assembled.push(out);
+    }
+    for out in &assembled[1..] {
+        assert_eq!(out.federation_id, assembled[0].federation_id);
+        assert_eq!(out.cold_vault_address, assembled[0].cold_vault_address);
+        assert_eq!(out.hot_pool_address, assembled[0].hot_pool_address);
+    }
+
+    // 4. Shared MockScrupleL1Rpc simulating Scruple Testnet (standard_confirmations = 6).
+    //    Seed the canonical 3-of-4 Hot Payout Pool address 0 with 5,000,000 confirmed grains.
+    let rpc = MockScrupleL1Rpc::new(network);
+    let (_hot_ver, hot0_hash) =
+        parse_bech32m_for_network(&assembled[0].hot_pool_address, network).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0_hash, 5_000_000)]);
+    rpc.mine_empty_blocks(6);
+
+    // 5. Boot 4 live single-key Axum guardian servers (each with its own redb + ScrupleCashZkVerifier).
+    struct LiveDistributedGuardian {
+        guardian_id: u8,
+        data_dir: PathBuf,
+        engine: Arc<FederationEngine<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
+        driver: Arc<DistributedBftDriver<MockScrupleL1Rpc, ScrupleCashZkVerifier>>,
+        shutdown_tx: watch::Sender<bool>,
+        pub_handle: tokio::task::JoinHandle<()>,
+        peer_handle: tokio::task::JoinHandle<()>,
+    }
+
+    let mut nodes: Vec<LiveDistributedGuardian> = Vec::with_capacity(4);
+    for (idx, gdir) in guardian_dirs.iter().enumerate() {
+        let gid = (idx + 1) as u8;
+        let loaded = load_federation_auto(gdir, rpc.clone(), Some(network), None).unwrap();
+        assert!(loaded.distributed);
+        assert_eq!(loaded.peer_urls.len(), 4);
+        assert!(loaded.engine.quorum().is_distributed_single_key());
+        assert_eq!(loaded.engine.quorum().local_guardian_id(), Some(gid));
+
+        let engine = Arc::new(loaded.engine);
+        engine.sync_vault_utxos_from_l1().unwrap();
+
+        let driver = Arc::new(
+            DistributedBftDriver::new(
+                Arc::clone(&engine),
+                loaded.peer_urls,
+                Some(Duration::from_millis(800)),
+            )
+            .unwrap(),
+        );
+        let state = ApiState::new(
+            Arc::clone(&engine),
+            ApiConfig {
+                rate_limit: RateLimitConfig::permissive(),
+                ..ApiConfig::default()
+            },
+        )
+        .with_bft_driver(Arc::clone(&driver));
+
+        let public_router = build_router(state);
+        let peer_router = build_peer_router(Arc::clone(&driver));
+
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let pub_l = public_listeners.remove(0);
+        let peer_l = peer_listeners.remove(0);
+        let rx_pub = shutdown_rx.clone();
+        let rx_peer = shutdown_rx;
+        let pub_handle = tokio::spawn(async move {
+            let _ = serve_listener(pub_l, public_router, rx_pub).await;
+        });
+        let peer_handle = tokio::spawn(async move {
+            let _ = serve_listener(peer_l, peer_router, rx_peer).await;
+        });
+
+        nodes.push(LiveDistributedGuardian {
+            guardian_id: gid,
+            data_dir: gdir.clone(),
+            engine,
+            driver,
+            shutdown_tx,
+            pub_handle,
+            peer_handle,
+        });
+    }
+
+    let fed_id = nodes[0].engine.federation_id();
+    for node in &nodes[1..] {
+        assert_eq!(node.engine.federation_id(), fed_id);
+    }
+
+    // 6. Alice & Bob (real `Wallet` + real `scruple-cash-zk` STARK prover) join with all 4 URLs.
+    let alice_dir = tempfile::tempdir().unwrap();
+    let bob_dir = tempfile::tempdir().unwrap();
+    let (mut alice, alice_mnemonic) = Wallet::init(
+        alice_dir.path(),
+        network,
+        Some("dist-bft-argon2id-pass".into()),
+        Some(10_000_000),
+    )
+    .unwrap();
+    let alice_joined = alice.join_federation(&public_urls, None).await.unwrap();
+    assert_eq!(alice_joined.federation_id, fed_id);
+
+    let (mut bob, _) = Wallet::init(bob_dir.path(), network, None, Some(10_000_000)).unwrap();
+    let bob_joined = bob.join_federation(&public_urls, None).await.unwrap();
+    assert_eq!(bob_joined.federation_id, fed_id);
+
+    // 7. Alice mint_quote -> L1 deposit -> 3-of-4 distributed deposit consensus -> real Mint.
+    let mint_q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
+    let (_dep_ver, dep_hash) = parse_bech32m_for_network(&mint_q.address, network).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
+    rpc.mine_empty_blocks(6); // Testnet standard_confirmations = 6
+
+    let dep_rep = nodes[0].driver.tick_distributed_deposits().await.unwrap();
+    assert_eq!(dep_rep.quotes_confirmed, 1);
+
+    let (minted_note, mint_resp) = alice.mint(&fed_id, &mint_q.quote_id).await.unwrap();
+    assert_eq!(minted_note.amount, 200_000);
+    assert!(mint_resp.guardian_sigs.len() >= 3);
+    assert_eq!(alice.balance_for_federation(&fed_id), 200_000);
+
+    // All 4 single-key guardians MUST converge to identical anchor_root & leaf_count == 1!
+    let expected_mint_root = nodes[0].engine.merkle_root(0).unwrap();
+    assert_eq!(expected_mint_root.leaf_count, 1);
+    assert!(expected_mint_root.guardian_sigs.len() >= 3);
+    for node in &nodes[1..] {
+        let r = node.engine.merkle_root(0).unwrap();
+        assert_eq!(r.anchor_root, expected_mint_root.anchor_root);
+        assert_eq!(r.leaf_count, 1);
+        assert!(r.guardian_sigs.len() >= 3);
+    }
+
+    // 8. Alice `send` (real STARK) & Bob `receive` (mandatory swap-on-receipt real STARK).
+    let sent = alice
+        .send(&fed_id, 80_000, "v02-distributed-bft-payment")
+        .await
+        .unwrap();
+    assert_eq!(alice.balance_for_federation(&fed_id), 119_999);
+
+    let (bob_note, rx_resp) = bob.receive(&sent.token).await.unwrap();
+    assert_eq!(bob_note.amount, 79_999);
+    assert!(rx_resp.guardian_sigs.len() >= 3);
+    assert_eq!(bob.balance_for_federation(&fed_id), 79_999);
+
+    // Verify all 4 guardians match bit-for-bit before crashing Guardian #1.
+    let pre_crash_root = nodes[0].engine.merkle_root(0).unwrap();
+    assert_eq!(pre_crash_root.leaf_count, 4);
+    for node in &nodes[1..] {
+        let r = node.engine.merkle_root(0).unwrap();
+        assert_eq!(r.anchor_root, pre_crash_root.anchor_root);
+        assert_eq!(r.leaf_count, 4);
+    }
+
+    // 9. KILL Guardian #1's HTTP servers (public + peer) and release its redb lock!
+    let g1 = nodes.remove(0);
+    assert_eq!(g1.guardian_id, 1);
+    let g1_dir = g1.data_dir.clone();
+    let g1_seq_before_kill = g1.engine.bft_replica_state().unwrap().current_epoch_seq;
+    let _ = g1.shutdown_tx.send(true);
+    drop(g1.driver);
+    drop(g1.engine);
+    let _ = g1.pub_handle.await;
+    let _ = g1.peer_handle.await;
+
+    // 10. While Guardian #1 is offline:
+    //     - Alice's wallet fails over past dead Guardian #1 cleanly (`sync_note_states`).
+    //     - Bob's wallet fails over past dead Guardian #1 and runs a real-STARK `melt` to L1.
+    //     - Surviving 3 guardians (G2, G3, G4) view-change past G1, collect 3-of-4 single-key
+    //       SQIsign partial signatures, assemble + broadcast a real `TxAuth::Multisig` L1 tx,
+    //       and confirm it at Testnet `standard_confirmations = 6`!
+    assert_eq!(alice.sync_note_states(&fed_id).await.unwrap(), 0);
+    assert_eq!(alice.balance_for_federation(&fed_id), 119_999);
+
+    for node in &nodes {
+        node.engine.sync_vault_utxos_from_l1().unwrap();
+    }
+
+    let l1_dest_hash: Hash32 = [0x5A; 32];
+    let l1_dest = format_address_bech32m(network, ADDR_VERSION_SQISIGN_L1, &l1_dest_hash);
+    let melt_sub = bob
+        .melt(&fed_id, &l1_dest, 50_000, MeltSpeed::Batched, false)
+        .await
+        .unwrap();
+    assert_eq!(melt_sub.response.state, MeltState::Pending);
+    assert_eq!(melt_sub.change_grains, 24_999);
+
+    let melt_rep = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    assert_eq!(melt_rep.batches_proposed, 1);
+    assert_eq!(melt_rep.batches_broadcast, 1);
+
+    // Mine the broadcast 3-of-4 SQIsign multisig payout tx and reach 6 Testnet confirmations!
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(6);
+
+    let confirmed_batches = nodes[1]
+        .driver
+        .tick_distributed_l1_confirmations()
+        .await
+        .unwrap();
+    assert_eq!(confirmed_batches, 1);
+
+    // Verify L1 recipient received exact 50,000 grains from the 3-of-4 SQIsign multisig tx!
+    let l1_utxos = rpc.utxos(&[l1_dest_hash]).unwrap();
+    assert_eq!(l1_utxos.len(), 1);
+    assert_eq!(l1_utxos[0].utxo.output.amount, 50_000);
+
+    // Bob polls melt via surviving guardians -> Confirmed + 24,999 held change credited!
+    let polled_melt = bob
+        .poll_melt(&fed_id, &melt_sub.quote.quote_id)
+        .await
+        .unwrap();
+    assert_eq!(polled_melt.state, MeltState::Confirmed);
+    assert_eq!(bob.balance_for_federation(&fed_id), 24_999);
+
+    // Surviving Guardians #2–#4 all converged to exact same post-melt state (leaf_count == 5).
+    let target_root = nodes[0].engine.merkle_root(0).unwrap();
+    let target_replica = nodes[0].engine.bft_replica_state().unwrap();
+    assert_eq!(target_root.leaf_count, 5);
+    assert!(target_replica.current_epoch_seq > g1_seq_before_kill);
+    for node in &nodes[1..] {
+        let r = node.engine.merkle_root(0).unwrap();
+        let st = node.engine.bft_replica_state().unwrap();
+        assert_eq!(r.anchor_root, target_root.anchor_root);
+        assert_eq!(r.leaf_count, target_root.leaf_count);
+        assert_eq!(st.current_epoch_seq, target_replica.current_epoch_seq);
+        assert_eq!(st.last_epoch_hash, target_replica.last_epoch_hash);
+    }
+
+    // 11. RESTART Guardian #1 from its persisted redb + local_guardian_key.json -> `sync_from_peers()`!
+    let restarted = load_federation_auto(&g1_dir, rpc.clone(), Some(network), None).unwrap();
+    assert!(restarted.distributed);
+    assert_eq!(restarted.engine.quorum().local_guardian_id(), Some(1));
+    let g1_engine = Arc::new(restarted.engine);
+    let g1_driver = Arc::new(
+        DistributedBftDriver::new(
+            Arc::clone(&g1_engine),
+            restarted.peer_urls,
+            Some(Duration::from_millis(800)),
+        )
+        .unwrap(),
+    );
+    assert_eq!(
+        g1_engine.bft_replica_state().unwrap().current_epoch_seq,
+        g1_seq_before_kill,
+        "restarted Guardian #1 should begin behind at its pre-crash epoch_seq"
+    );
+
+    let replayed = g1_driver.sync_from_peers().await.unwrap();
+    assert!(
+        replayed >= 5,
+        "expected >= 5 missed BFT epochs replayed (melt quote, melt, propose batch, mark broadcast, confirm), got {replayed}"
+    );
+
+    // Assert Guardian #1 matches Guardians #2–#4 BIT-FOR-BIT on merkle_root(0), leaf_count, epoch_seq & hash!
+    let g1_root = g1_engine.merkle_root(0).unwrap();
+    let g1_state = g1_engine.bft_replica_state().unwrap();
+    assert_eq!(g1_root.anchor_root, target_root.anchor_root);
+    assert_eq!(g1_root.leaf_count, target_root.leaf_count);
+    assert!(g1_root.guardian_sigs.len() >= 3);
+    assert_eq!(g1_state.current_epoch_seq, target_replica.current_epoch_seq);
+    assert_eq!(g1_state.last_epoch_hash, target_replica.last_epoch_hash);
+
+    // 12. Expose restarted Guardian #1's public HTTP endpoint & verify Alice's 24-word BIP-39
+    //     `restore_from_mnemonic` recovers her exact unspent 119,999 balance from the federation!
+    let g1_pub_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let g1_restarted_url = format!("http://{}", g1_pub_l.local_addr().unwrap());
+    let (g1_tx, g1_rx) = watch::channel(false);
+    let g1_state_api = ApiState::new(
+        Arc::clone(&g1_engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    )
+    .with_bft_driver(Arc::clone(&g1_driver));
+    let g1_router = build_router(g1_state_api);
+    let g1_pub_handle = tokio::spawn(async move {
+        let _ = serve_listener(g1_pub_l, g1_router, g1_rx).await;
+    });
+
+    let restored_dir = tempfile::tempdir().unwrap();
+    let (restored_alice, summaries) = Wallet::restore_from_mnemonic(
+        restored_dir.path(),
+        network,
+        &alice_mnemonic,
+        None,
+        std::slice::from_ref(&g1_restarted_url),
+        Some(64),
+    )
+    .await
+    .unwrap();
+    assert_eq!(summaries.len(), 1);
+    assert_eq!(summaries[0].unspent_notes_restored, 1);
+    assert_eq!(restored_alice.balance_for_federation(&fed_id), 119_999);
+
+    let _ = g1_tx.send(true);
+    let _ = g1_pub_handle.await;
+    for node in nodes {
+        let _ = node.shutdown_tx.send(true);
+        let _ = node.pub_handle.await;
+        let _ = node.peer_handle.await;
+    }
 }

@@ -15,9 +15,12 @@ use scruple_cash_core::{
     min_bft_threshold, validate_federation_quorum, CustodyMode, Hash32, Network,
 };
 use scruple_mint_api::{
-    build_router, init_federation_dir, load_federation_engine, serve_listener,
-    spawn_background_tasks, ApiConfig, ApiState, BackgroundTaskConfig, InitFederationParams,
-    PolicyOverrides, DEFAULT_EXPLORER_BASE_URL, FEDERATION_CONFIG_FILE,
+    assemble_federation_dir, build_peer_router, build_router, build_router_with_peers,
+    init_federation_dir, init_guardian_dir, load_federation_auto, load_federation_engine,
+    serve_listener, spawn_background_tasks, spawn_distributed_background_tasks, ApiConfig,
+    ApiState, AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver,
+    InitFederationParams, InitGuardianParams, PolicyOverrides, DEFAULT_EXPLORER_BASE_URL,
+    FEDERATION_CONFIG_FILE,
 };
 use scruple_mint_fed::{HttpScrupleL1Rpc, ScrupleCashZkVerifier};
 
@@ -122,6 +125,44 @@ enum Commands {
         #[arg(long, default_value_t = false)]
         force: bool,
     },
+    /// Step 1 of v0.2 multi-server ceremony: generate ONLY this single guardian's keys locally
+    /// (Cold seed printed once, Hot + ML-DSA saved to local_guardian_key.json mode 0600, public bundle exported).
+    InitGuardian {
+        /// Unique guardian identifier (0..=14 or 1..=15; must match across all operators).
+        #[arg(long)]
+        guardian_id: u8,
+        /// Human-readable guardian name advertised in /v1/info.
+        #[arg(long)]
+        name: String,
+        /// Public client-facing API URL advertised in /v1/info (e.g. https://g1.example.com).
+        #[arg(long)]
+        api_url: String,
+        /// Private peer-to-peer BFT URL over WireGuard/LAN/Tor (e.g. http://10.0.0.1:4338).
+        #[arg(long)]
+        peer_url: String,
+        /// Output file path for the shareable GuardianPublicBundle JSON.
+        #[arg(long)]
+        public_out: PathBuf,
+        /// Number of pre-derived Cold Reserve deposit pubkey slots to generate.
+        #[arg(long, default_value_t = 64)]
+        cold_hd_count: u32,
+        /// Number of pre-derived Hot Payout Pool pubkey slots to generate.
+        #[arg(long, default_value_t = 64)]
+        hot_hd_count: u32,
+        /// Explicitly allow overwriting an existing local_guardian_key.json or --public-out file.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
+    /// Step 2 of v0.2 multi-server ceremony: assemble federation.json from all N guardians' public
+    /// bundles and this server's local_guardian_key.json (enforces 3M > 2N quorum safety).
+    AssembleFederation {
+        /// Paths to all N guardians' GuardianPublicBundle JSON files.
+        #[arg(long, num_args = 1.., required = true)]
+        public_files: Vec<PathBuf>,
+        /// Explicitly allow overwriting an existing federation.json.
+        #[arg(long, default_value_t = false)]
+        force: bool,
+    },
     /// Export an air-gapped Cold Reserve -> Hot Payout Pool refill PartialTx (JSON + xslms1:p: QR).
     ExportRefill {
         /// Amount in grains to transfer from Cold Reserve Vault into Hot Payout Pool.
@@ -151,6 +192,11 @@ enum Commands {
         /// Base URL of the Scruple block explorer linked from the mint home page.
         #[arg(long, default_value = DEFAULT_EXPLORER_BASE_URL)]
         explorer_url: String,
+        /// Optional dedicated private bind address for `/internal/v1/bft/*` peer-to-peer BFT traffic
+        /// (e.g. WireGuard interface `10.10.0.1:4338`). If omitted in distributed mode, peer routes
+        /// are mounted alongside public routes on `--bind`.
+        #[arg(long)]
+        peer_bind: Option<SocketAddr>,
     },
     /// Print local federation info and solvency snapshot from --data-dir.
     Status,
@@ -275,6 +321,80 @@ async fn run(cli: Cli) -> Result<(), String> {
             eprintln!(
                 "NOTE: Back up cold_master_seeds_once_hex offline immediately; cold private seeds were NOT saved to {}.",
                 cli.data_dir.display()
+            );
+            Ok(())
+        }
+        Commands::InitGuardian {
+            guardian_id,
+            name,
+            api_url,
+            peer_url,
+            public_out,
+            cold_hd_count,
+            hot_hd_count,
+            force,
+        } => {
+            let output = init_guardian_dir(
+                &cli.data_dir,
+                public_out,
+                InitGuardianParams {
+                    network,
+                    guardian_id: *guardian_id,
+                    name: name.clone(),
+                    api_url: api_url.clone(),
+                    peer_url: peer_url.clone(),
+                    cold_hd_count: *cold_hd_count,
+                    hot_hd_count: *hot_hd_count,
+                    force: *force,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
+            println!("{json}");
+            eprintln!(
+                "NOTE: Back up cold_master_seed_once_hex offline immediately; your Cold Reserve private seed was NOT written to {}.",
+                cli.data_dir.display()
+            );
+            Ok(())
+        }
+        Commands::AssembleFederation {
+            public_files,
+            force,
+        } => {
+            let n = u8::try_from(public_files.len())
+                .map_err(|_| "too many public_files (max 15 guardians)".to_string())?;
+            let threshold = cli
+                .threshold
+                .unwrap_or_else(|| min_bft_threshold(n).unwrap_or(n));
+            validate_federation_quorum(CustodyMode::FederatedXsl2Tiered, threshold, n).map_err(
+                |err| {
+                    if let Some(min_m) = min_bft_threshold(n) {
+                        format!(
+                            "{err} (for {n} guardians in distributed mode, use --threshold >= {min_m})"
+                        )
+                    } else {
+                        err.to_string()
+                    }
+                },
+            )?;
+            let output = assemble_federation_dir(
+                &cli.data_dir,
+                public_files,
+                AssembleFederationParams {
+                    network,
+                    threshold,
+                    hot_pool_cap_grains: cli.hot_cap,
+                    hot_hourly_rate_limit_grains: cli.hourly_limit,
+                    hot_daily_rate_limit_grains: cli.daily_limit,
+                    force: *force,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
+            println!("{json}");
+            eprintln!(
+                "Verify federation_id {} out-of-band across all {} guardian operators before starting `scruple-mint serve`.",
+                output.federation_id, output.guardians_total
             );
             Ok(())
         }
@@ -408,6 +528,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             trust_forwarded_for,
             auto_init,
             explorer_url,
+            peer_bind,
         } => {
             if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
                 let (threshold, guardians_total) =
@@ -436,39 +557,78 @@ async fn run(cli: Cli) -> Result<(), String> {
                 hot_hourly_rate_limit_grains: Some(cli.hourly_limit),
                 hot_daily_rate_limit_grains: Some(cli.daily_limit),
             };
-            let engine = Arc::new(
-                load_federation_engine(&cli.data_dir, rpc, Some(network), Some(overrides))
-                    .map_err(|e| e.to_string())?,
-            );
+            let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), Some(overrides))
+                .map_err(|e| e.to_string())?;
+            let engine = Arc::new(loaded.engine);
 
             let api_cfg = ApiConfig {
                 trust_forwarded_for: *trust_forwarded_for,
                 explorer_base_url: explorer_url.clone(),
                 ..ApiConfig::default()
             };
-            let state = ApiState::<HttpScrupleL1Rpc, ScrupleCashZkVerifier>::new(
-                Arc::clone(&engine),
-                api_cfg,
-            );
-            let router = build_router(state);
 
             let (shutdown_tx, shutdown_rx) = watch::channel(false);
-            let bg = spawn_background_tasks(
-                Arc::clone(&engine),
-                BackgroundTaskConfig {
-                    l1_sync_interval: Duration::from_secs(*l1_sync_interval_secs),
-                    melt_batch_interval: Duration::from_secs(*melt_batch_interval_secs),
-                },
-                shutdown_rx.clone(),
-            );
+            let bg_cfg = BackgroundTaskConfig {
+                l1_sync_interval: Duration::from_secs(*l1_sync_interval_secs),
+                melt_batch_interval: Duration::from_secs(*melt_batch_interval_secs),
+            };
+
+            let (router, peer_task, bg) = if loaded.distributed {
+                let driver = Arc::new(
+                    DistributedBftDriver::new(Arc::clone(&engine), loaded.peer_urls, None)
+                        .map_err(|e| e.to_string())?,
+                );
+                let state = ApiState::<HttpScrupleL1Rpc, ScrupleCashZkVerifier>::new(
+                    Arc::clone(&engine),
+                    api_cfg,
+                )
+                .with_bft_driver(Arc::clone(&driver));
+
+                let (public_router, peer_handle) = if let Some(p_addr) = *peer_bind {
+                    let peer_listener = TcpListener::bind(p_addr)
+                        .await
+                        .map_err(|e| format!("failed to bind --peer-bind {p_addr}: {e}"))?;
+                    let bound_peer = peer_listener.local_addr().map_err(|e| e.to_string())?;
+                    eprintln!(
+                        "[scruple-mint] distributed BFT peer RPC listening on http://{bound_peer}"
+                    );
+                    let peer_router = build_peer_router(Arc::clone(&driver));
+                    let peer_rx = shutdown_rx.clone();
+                    let handle = tokio::spawn(async move {
+                        serve_listener(peer_listener, peer_router, peer_rx).await
+                    });
+                    (build_router(state), Some(handle))
+                } else {
+                    (build_router_with_peers(state, true), None)
+                };
+
+                let bg = spawn_distributed_background_tasks(
+                    Arc::clone(&driver),
+                    bg_cfg,
+                    shutdown_rx.clone(),
+                );
+                (public_router, peer_handle, bg)
+            } else {
+                let state = ApiState::<HttpScrupleL1Rpc, ScrupleCashZkVerifier>::new(
+                    Arc::clone(&engine),
+                    api_cfg,
+                );
+                let bg = spawn_background_tasks(Arc::clone(&engine), bg_cfg, shutdown_rx.clone());
+                (build_router(state), None, bg)
+            };
 
             let listener = TcpListener::bind(cli.bind)
                 .await
                 .map_err(|e| format!("failed to bind {}: {e}", cli.bind))?;
             let bound = listener.local_addr().map_err(|e| e.to_string())?;
             eprintln!(
-                "[scruple-mint] serving federation {} ({network}) on http://{bound} (L1 RPC: {rpc_url})",
-                hex::encode(engine.federation_id())
+                "[scruple-mint] serving federation {} ({network}, {}) on http://{bound} (L1 RPC: {rpc_url})",
+                hex::encode(engine.federation_id()),
+                if loaded.distributed {
+                    "distributed-bft"
+                } else {
+                    "single-host"
+                }
             );
 
             let sig_tx = shutdown_tx.clone();
@@ -483,6 +643,9 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(|e| e.to_string());
             let _ = shutdown_tx.send(true);
+            if let Some(handle) = peer_task {
+                let _ = handle.await;
+            }
             bg.join().await;
             serve_res
         }

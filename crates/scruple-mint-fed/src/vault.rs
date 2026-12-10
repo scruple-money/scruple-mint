@@ -5,19 +5,23 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use scruple_cash_core::{
-    derive_multisig_keypair, derive_multisig_pubkey, format_address_bech32m, multisig_address_hash,
-    validate_bft_quorum_numbers, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR,
-    MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, PK_LEN, SIG_LEN,
+    check_signature_hints_fast, derive_multisig_keypair, derive_multisig_pubkey,
+    format_address_bech32m, multisig_address_hash, sign_message, validate_bft_quorum_numbers,
+    verify_signature, GuardianDescriptor, Hash32, Network, ADDR_VERSION_MULTISIG_SQISIGN_L1,
+    DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS, PK_LEN, SIG_LEN,
 };
 
+use crate::bft::{GuardianBftKeypair, GuardianQuorum};
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{
     build_multisig_rbf_bump, MultisigDescriptor, OutPoint, Output, PartialInput, PartialTx,
-    Transaction, TxBump, Utxo,
+    Transaction, TxAuth, TxBump, Utxo,
 };
 
 /// Account index for Tier 1: Air-gapped Offline Cold Reserve `xsl2:` Vault (`scruple-ms-hd-v1`).
@@ -153,13 +157,19 @@ pub struct VaultKeyManager {
     /// Pre-derived Cold Reserve pubkeys per index: `index -> Vec<[u8; PK_LEN]>` (one per guardian).
     cold_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
     /// Online Hot Payout Pool guardian master seeds (`64 B` BIP-39 seeds; zeroized on drop).
-    /// Length must be `>= threshold` for local quorum signing; `cold_master_seeds` is NEVER stored.
+    /// Populated with all `N` seeds ONLY in legacy single-host mode; empty in distributed single-key mode.
     hot_master_seeds: Vec<Zeroizing<[u8; 64]>>,
+    /// In v0.2 distributed single-key mode: ONLY this guardian's `(guardian_id, hot_master_seed)`.
+    /// Zero other guardians' hot seeds and zero cold seeds ever exist in memory!
+    local_hot_signer: Option<(u8, Zeroizing<[u8; 64]>)>,
     /// Pre-derived Hot Payout Pool pubkeys per index (for guardians whose hot seeds are remote).
     hot_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
     /// Reverse lookup `addr_hash -> DerivedVaultAddress`.
     by_addr_hash: BTreeMap<Hash32, DerivedVaultAddress>,
 }
+
+/// Partial SQIsign signatures contributed by a single guardian (`(guardian_id, Vec<(signer_idx, sig_176)>)`).
+pub type GuardianPartialSigs = (u8, Vec<(u8, [u8; SIG_LEN])>);
 
 impl std::fmt::Debug for VaultKeyManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -198,6 +208,7 @@ impl VaultKeyManager {
             guardians_total,
             cold_pubkey_batches,
             hot_master_seeds: hot_master_seeds.into_iter().map(Zeroizing::new).collect(),
+            local_hot_signer: None,
             hot_pubkey_batches: BTreeMap::new(),
             by_addr_hash: BTreeMap::new(),
         };
@@ -207,6 +218,221 @@ impl VaultKeyManager {
         }
         let _ = mgr.derive_address(VaultTier::HotPayoutPool, 0)?;
         Ok(mgr)
+    }
+
+    /// Construct a v0.2 distributed single-key `VaultKeyManager` holding **ONLY** this guardian's
+    /// 1 Hot SQIsign master seed (`0` other hot seeds, `0` cold seeds) plus pre-derived Cold &
+    /// Hot pubkey batches exchanged during guardian ceremony setup.
+    pub fn from_single_guardian_hot_seed(
+        network: Network,
+        threshold: u8,
+        guardians_total: u8,
+        cold_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
+        hot_pubkey_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>>,
+        local_guardian_id: u8,
+        local_hot_seed: [u8; 64],
+    ) -> FedResult<Self> {
+        validate_bft_quorum_numbers(threshold, guardians_total)?;
+        let hot0 = hot_pubkey_batches.get(&0).ok_or_else(|| {
+            FedError::InvalidRequest("hot_pubkey_batches must contain at least index 0".into())
+        })?;
+        if hot0.len() != guardians_total as usize {
+            return Err(FedError::InvalidRequest(format!(
+                "hot_pubkey_batches[0] has {} keys, expected {guardians_total}",
+                hot0.len()
+            )));
+        }
+        let local_hot_pk0 = derive_multisig_pubkey(&local_hot_seed, HOT_POOL_ACCOUNT, 0);
+        if !hot0.contains(&local_hot_pk0) {
+            return Err(FedError::InvalidRequest(format!(
+                "local hot seed pubkey for guardian {local_guardian_id} not present in hot_pubkey_batches[0]"
+            )));
+        }
+
+        let cold_indices: Vec<u32> = cold_pubkey_batches.keys().copied().collect();
+        let hot_indices: Vec<u32> = hot_pubkey_batches.keys().copied().collect();
+
+        let mut mgr = Self {
+            network,
+            threshold,
+            guardians_total,
+            cold_pubkey_batches,
+            hot_master_seeds: Vec::new(),
+            local_hot_signer: Some((local_guardian_id, Zeroizing::new(local_hot_seed))),
+            hot_pubkey_batches,
+            by_addr_hash: BTreeMap::new(),
+        };
+        // Eagerly register index 0 (and cache descriptors for all pre-derived indices).
+        for idx in cold_indices {
+            let _ = mgr.derive_address(VaultTier::ColdReserve, idx)?;
+        }
+        for idx in hot_indices {
+            let _ = mgr.derive_address(VaultTier::HotPayoutPool, idx)?;
+        }
+        Ok(mgr)
+    }
+
+    pub fn is_single_guardian_mode(&self) -> bool {
+        self.local_hot_signer.is_some()
+    }
+
+    pub fn local_guardian_id(&self) -> Option<u8> {
+        self.local_hot_signer.as_ref().map(|(id, _)| *id)
+    }
+
+    /// Register an additional pre-derived Hot Payout Pool pubkey batch for `index`.
+    pub fn register_hot_pubkey_batch(
+        &mut self,
+        index: u32,
+        pubkeys: Vec<[u8; PK_LEN]>,
+    ) -> FedResult<DerivedVaultAddress> {
+        if pubkeys.len() != self.guardians_total as usize {
+            return Err(FedError::InvalidRequest(format!(
+                "expected {} hot pubkeys, got {}",
+                self.guardians_total,
+                pubkeys.len()
+            )));
+        }
+        self.hot_pubkey_batches.insert(index, pubkeys);
+        self.derive_address(VaultTier::HotPayoutPool, index)
+    }
+
+    /// Produce ONLY this guardian's 176-byte SQIsign partial signature(s) for a canonical unsigned
+    /// Hot Pool `Transaction`, returning one `(signer_idx_in_sorted_pubkeys, sig_176)` entry per
+    /// unique spent `(addr_version, addr_hash)` in canonical `tx.auth` ascending order.
+    pub fn sign_partial_hot_tx(
+        &self,
+        tx: &Transaction,
+        spent_utxos: &[Utxo],
+        utxo_key_indices: &[u32],
+    ) -> FedResult<Vec<(u8, [u8; SIG_LEN])>> {
+        let (_, local_seed) = self.local_hot_signer.as_ref().ok_or_else(|| {
+            FedError::Quorum("sign_partial_hot_tx requires single-guardian hot signer mode".into())
+        })?;
+        if spent_utxos.len() != tx.inputs.len() || utxo_key_indices.len() != spent_utxos.len() {
+            return Err(FedError::InvalidRequest(
+                "spent_utxos and utxo_key_indices must match tx.inputs length".into(),
+            ));
+        }
+        let sh = tx.sighash(spent_utxos)?;
+
+        // Map each unique spent `(addr_version, addr_hash)` in canonical ascending order to its derivation index.
+        let mut addr_to_index: BTreeMap<(u8, Hash32), u32> = BTreeMap::new();
+        for (utxo, &key_idx) in spent_utxos.iter().zip(utxo_key_indices.iter()) {
+            if utxo.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                return Err(FedError::InvalidRequest(
+                    "Hot Pool tx inputs must be v2 xsl2: multisig UTXOs".into(),
+                ));
+            }
+            addr_to_index.insert((utxo.output.addr_version, utxo.output.addr_hash), key_idx);
+        }
+
+        let mut out = Vec::with_capacity(addr_to_index.len());
+        for ((_, addr_hash), key_idx) in addr_to_index {
+            let derived = self.lookup_by_hash(&addr_hash).ok_or_else(|| {
+                FedError::InvalidRequest(format!(
+                    "missing Hot Pool descriptor for addr_hash {}",
+                    hex::encode(addr_hash)
+                ))
+            })?;
+            if derived.tier != VaultTier::HotPayoutPool || derived.index != key_idx {
+                return Err(FedError::PolicyViolation(
+                    "attempted partial hot sign on non-Hot-Pool or mismatched derivation index"
+                        .into(),
+                ));
+            }
+            let (local_pk, local_sk) =
+                derive_multisig_keypair(local_seed, HOT_POOL_ACCOUNT, key_idx);
+            let signer_idx = derived
+                .descriptor
+                .pubkeys
+                .iter()
+                .position(|pk| pk == &local_pk)
+                .ok_or_else(|| {
+                    FedError::Quorum(format!(
+                        "local hot pubkey at index {key_idx} not in multisig descriptor"
+                    ))
+                })? as u8;
+            let sig = sign_message(&local_sk, &sh)?;
+            out.push((signer_idx, sig));
+        }
+        Ok(out)
+    }
+
+    /// Verify `>= M` valid SQIsign partial signatures from distinct guardians and assemble a
+    /// canonical Scruple L1 `Transaction` with `TxAuth::Multisig` entries.
+    ///
+    /// `partial_sigs_by_guardian` maps `guardian_id -> Vec<(signer_idx, sig_176)>` aligned 1-to-1
+    /// with the unique spent `(addr_version, addr_hash)` entries in canonical ascending order.
+    pub fn assemble_hot_tx_with_partial_sigs(
+        &self,
+        unsigned_tx: &Transaction,
+        spent_utxos: &[Utxo],
+        partial_sigs_by_guardian: &[GuardianPartialSigs],
+    ) -> FedResult<Transaction> {
+        if spent_utxos.len() != unsigned_tx.inputs.len() {
+            return Err(FedError::InvalidRequest(
+                "spent_utxos length != unsigned_tx.inputs length".into(),
+            ));
+        }
+        let sh = unsigned_tx.sighash(spent_utxos)?;
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
+        for u in spent_utxos {
+            if u.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                return Err(FedError::InvalidRequest(
+                    "assemble_hot_tx_with_partial_sigs expects v2 xsl2: multisig UTXOs".into(),
+                ));
+            }
+            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
+        }
+        let required_list: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
+        let mut auth_entries = Vec::with_capacity(required_list.len());
+
+        for (pos, &(_, addr_hash)) in required_list.iter().enumerate() {
+            let derived = self.lookup_by_hash(&addr_hash).ok_or_else(|| {
+                FedError::InvalidRequest(format!(
+                    "missing Hot Pool descriptor for addr_hash {}",
+                    hex::encode(addr_hash)
+                ))
+            })?;
+            let desc = &derived.descriptor;
+            let mut valid_by_signer: BTreeMap<u8, [u8; SIG_LEN]> = BTreeMap::new();
+            for (_gid, sig_list) in partial_sigs_by_guardian {
+                let Some(&(signer_idx, sig)) = sig_list.get(pos) else {
+                    continue;
+                };
+                if valid_by_signer.contains_key(&signer_idx) {
+                    continue;
+                }
+                let Some(pk) = desc.pubkeys.get(signer_idx as usize) else {
+                    continue;
+                };
+                if check_signature_hints_fast(pk, &sig).is_ok()
+                    && verify_signature(pk, &sh, &sig).is_ok()
+                {
+                    valid_by_signer.insert(signer_idx, sig);
+                }
+            }
+            if valid_by_signer.len() < desc.threshold as usize {
+                return Err(FedError::Quorum(format!(
+                    "insufficient valid SQIsign partial signatures for {}: have {}, need {}",
+                    hex::encode(addr_hash),
+                    valid_by_signer.len(),
+                    desc.threshold
+                )));
+            }
+            let chosen: Vec<(u8, [u8; SIG_LEN])> = valid_by_signer
+                .into_iter()
+                .take(desc.threshold as usize)
+                .collect();
+            let entry = TxAuth::multisig(desc.threshold, desc.pubkeys.clone(), chosen);
+            entry.validate_structure()?;
+            auth_entries.push(entry);
+        }
+
+        let mut tx = unsigned_tx.clone();
+        tx.auth = auth_entries;
+        Ok(tx)
     }
 
     /// Convenience constructor for Devnet/Testnet/testing: pre-derives `cold_pool_size` Cold
@@ -282,13 +508,17 @@ impl VaultKeyManager {
             VaultTier::HotPayoutPool => {
                 if let Some(cached) = self.hot_pubkey_batches.get(&index) {
                     cached.clone()
-                } else {
+                } else if !self.hot_master_seeds.is_empty() {
                     let mut pks = Vec::with_capacity(self.hot_master_seeds.len());
                     for seed in &self.hot_master_seeds {
                         pks.push(derive_multisig_pubkey(seed, HOT_POOL_ACCOUNT, index));
                     }
                     self.hot_pubkey_batches.insert(index, pks.clone());
                     pks
+                } else {
+                    return Err(FedError::InvalidRequest(format!(
+                        "hot pool pubkey batch not pre-derived for index {index}"
+                    )));
                 }
             }
         };
@@ -435,6 +665,89 @@ impl IsolatedHotSigner {
             }
         }
         (hourly, daily)
+    }
+
+    /// Read-only policy & conservation check for distributed BFT melt proposals (`ProposeMeltBatch`)
+    /// and single-guardian partial signing (`sign_local_melt_batch`).
+    ///
+    /// When `include_pending_payout` is `true`, verifies `rolling + total_payout <= limit`.
+    /// When `false` (already recorded at BFT commit), verifies `rolling <= limit`.
+    pub fn check_melt_batch_policy(
+        &self,
+        now_unix: u64,
+        conservation: ConservationInputs,
+        approved_melts: &[ApprovedMeltPayout],
+        include_pending_payout: bool,
+    ) -> FedResult<u64> {
+        if let Some(reason) = &self.circuit_breaker_reason {
+            return Err(FedError::CircuitBreakerTripped(reason.clone()));
+        }
+        if approved_melts.is_empty() {
+            return Err(FedError::InvalidRequest("empty melt batch".into()));
+        }
+        if approved_melts.len() > MAX_MELTS_PER_BATCH {
+            return Err(FedError::InvalidRequest(format!(
+                "melt batch size {} exceeds MAX_MELTS_PER_BATCH ({MAX_MELTS_PER_BATCH})",
+                approved_melts.len()
+            )));
+        }
+        if !conservation.is_solvent() {
+            return Err(FedError::PolicyViolation(format!(
+                "global conservation invariant violated: deficit {} grains (vault={} < liabilities={})",
+                conservation.deficit_grains(),
+                conservation.total_confirmed_vault_grains(),
+                conservation.outstanding_liabilities_grains()
+            )));
+        }
+        let mut total_payout = 0u64;
+        for m in approved_melts {
+            if !m.nullifiers_locked {
+                return Err(FedError::PolicyViolation(format!(
+                    "melt {} missing locked nullifiers in PENDING_NULLIFIERS_TABLE",
+                    m.quote_id
+                )));
+            }
+            if m.bind_digest == [0u8; 32] {
+                return Err(FedError::PolicyViolation(format!(
+                    "melt {} has zero bind_digest",
+                    m.quote_id
+                )));
+            }
+            if m.payout_amount_grains < DUST_FLOOR {
+                return Err(FedError::PolicyViolation(format!(
+                    "melt {} payout {} below DUST_FLOOR {DUST_FLOOR}",
+                    m.quote_id, m.payout_amount_grains
+                )));
+            }
+            total_payout = total_payout
+                .checked_add(m.payout_amount_grains)
+                .ok_or_else(|| FedError::PolicyViolation("melt batch payout overflow".into()))?;
+        }
+        let (hourly, daily) = self.rolling_outflows(now_unix);
+        let add = if include_pending_payout {
+            total_payout
+        } else {
+            0
+        };
+        if hourly.saturating_add(add) > self.policy.hot_hourly_rate_limit_grains {
+            return Err(FedError::PolicyViolation(format!(
+                "hot hourly outflow rate limit exceeded: {} + {} > {}",
+                hourly, add, self.policy.hot_hourly_rate_limit_grains
+            )));
+        }
+        if daily.saturating_add(add) > self.policy.hot_daily_rate_limit_grains {
+            return Err(FedError::PolicyViolation(format!(
+                "hot daily outflow rate limit exceeded: {} + {} > {}",
+                daily, add, self.policy.hot_daily_rate_limit_grains
+            )));
+        }
+        Ok(total_payout)
+    }
+
+    /// Deterministically prune and record a BFT-committed melt batch outflow in the rolling window.
+    pub fn record_approved_outflow(&mut self, now_unix: u64, total_payout: u64) {
+        self.prune_outflow_log(now_unix);
+        self.outflow_log.push((now_unix, total_payout));
     }
 
     /// Independently validate all policy invariants, conservation invariant, and rate limits,
@@ -969,6 +1282,302 @@ pub fn estimate_multisig_tx_fee(
     let est_bytes = 16 + num_inputs * 8 + num_outputs * 38 + num_inputs.max(1) * auth_entry_bytes;
     let fee = (est_bytes as u64).saturating_mul(policy.fee_rate_grains_per_byte);
     fee.max(policy.min_tx_fee_grains)
+}
+
+// ---------------------------------------------------------------------------
+// v0.2 Distributed Single-Guardian Key Ceremony Helpers
+// ---------------------------------------------------------------------------
+
+mod serde_pk_hex {
+    use scruple_cash_core::PK_LEN;
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(pk: &[u8; PK_LEN], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(pk))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<[u8; PK_LEN], D::Error> {
+        let raw = String::deserialize(d)?;
+        let bytes = hex::decode(raw.trim()).map_err(serde::de::Error::custom)?;
+        bytes
+            .try_into()
+            .map_err(|_| serde::de::Error::custom("SQIsign pubkey must be 83 bytes"))
+    }
+}
+
+mod serde_pk_vec_hex {
+    use scruple_cash_core::PK_LEN;
+    use serde::{Deserialize, Deserializer, Serialize, Serializer};
+
+    pub fn serialize<S: Serializer>(list: &[[u8; PK_LEN]], s: S) -> Result<S::Ok, S::Error> {
+        let hexes: Vec<String> = list.iter().map(hex::encode).collect();
+        hexes.serialize(s)
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<[u8; PK_LEN]>, D::Error> {
+        let hexes = Vec::<String>::deserialize(d)?;
+        let mut out = Vec::with_capacity(hexes.len());
+        for h in hexes {
+            let bytes = hex::decode(h.trim()).map_err(serde::de::Error::custom)?;
+            let arr: [u8; PK_LEN] = bytes
+                .try_into()
+                .map_err(|_| serde::de::Error::custom("SQIsign pubkey must be 83 bytes"))?;
+            out.push(arr);
+        }
+        Ok(out)
+    }
+}
+
+mod serde_bytes_hex {
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    pub fn serialize<S: Serializer>(bytes: &[u8], s: S) -> Result<S::Ok, S::Error> {
+        s.serialize_str(&hex::encode(bytes))
+    }
+
+    pub fn deserialize<'de, D: Deserializer<'de>>(d: D) -> Result<Vec<u8>, D::Error> {
+        let raw = String::deserialize(d)?;
+        hex::decode(raw.trim()).map_err(serde::de::Error::custom)
+    }
+}
+
+/// Public bundle exported by an individual guardian server during the distributed setup ceremony.
+///
+/// Contains ZERO secret material; `N` independent guardian operators exchange their
+/// `GuardianPublicBundle` JSON files to deterministically assemble identical federation configs,
+/// `federation_id`, Cold Reserve `xsl2:` vault addresses, and Hot Payout Pool `xsl2:` addresses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GuardianPublicBundle {
+    pub guardian_id: u8,
+    pub name: String,
+    pub api_url: String,
+    pub peer_url: String,
+    #[serde(with = "serde_bytes_hex")]
+    pub mldsa65_pk: Vec<u8>,
+    #[serde(with = "serde_pk_hex")]
+    pub cold_master_pk: [u8; PK_LEN],
+    #[serde(with = "serde_pk_hex")]
+    pub hot_master_pk: [u8; PK_LEN],
+    #[serde(with = "serde_pk_vec_hex")]
+    pub cold_pubkey_batch: Vec<[u8; PK_LEN]>,
+    #[serde(with = "serde_pk_vec_hex")]
+    pub hot_pubkey_batch: Vec<[u8; PK_LEN]>,
+    pub hot_hd_count: u32,
+    pub cold_hd_count: u32,
+}
+
+impl GuardianPublicBundle {
+    /// Convert to the canonical SIP-0002 `GuardianDescriptor` (using `api_url` for client discovery).
+    pub fn to_descriptor(&self) -> GuardianDescriptor {
+        GuardianDescriptor {
+            guardian_id: self.guardian_id,
+            name: self.name.clone(),
+            url: self.api_url.clone(),
+            mldsa65_pk: self.mldsa65_pk.clone(),
+            cold_master_pk: self.cold_master_pk,
+            hot_master_pk: self.hot_master_pk,
+        }
+    }
+}
+
+/// Private online key file persisted ONLY on this guardian's own server (`chmod 600`).
+///
+/// Contains ONLY this guardian's 1 ML-DSA-65 BFT seed and 1 Hot SQIsign master seed.
+/// NEVER contains Cold Reserve seeds or any other guardian's keys!
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalGuardianSecretFile {
+    pub guardian_id: u8,
+    pub name: String,
+    pub api_url: String,
+    pub peer_url: String,
+    pub mldsa65_seed_hex: String,
+    pub hot_master_seed_hex: String,
+}
+
+impl LocalGuardianSecretFile {
+    pub fn decode_mldsa65_keypair(&self) -> FedResult<GuardianBftKeypair> {
+        let raw = hex::decode(self.mldsa65_seed_hex.trim())
+            .map_err(|e| FedError::Quorum(format!("bad mldsa65_seed_hex: {e}")))?;
+        let seed: [u8; 32] = raw
+            .try_into()
+            .map_err(|_| FedError::Quorum("mldsa65_seed_hex must decode to 32 bytes".into()))?;
+        Ok(GuardianBftKeypair::from_seed(self.guardian_id, &seed))
+    }
+
+    pub fn decode_hot_master_seed(&self) -> FedResult<Zeroizing<[u8; 64]>> {
+        let raw = hex::decode(self.hot_master_seed_hex.trim())
+            .map_err(|e| FedError::InvalidRequest(format!("bad hot_master_seed_hex: {e}")))?;
+        let seed: [u8; 64] = raw
+            .try_into()
+            .map_err(|_| FedError::InvalidRequest("hot_master_seed_hex must be 64 bytes".into()))?;
+        Ok(Zeroizing::new(seed))
+    }
+}
+
+/// Generate ONLY this single guardian's 3 post-quantum keys locally using OS entropy:
+/// 1. Air-gapped Cold SQIsign master seed (returned as `Zeroizing<[u8; 64]>` for offline backup
+///    and NEVER written into `LocalGuardianSecretFile`),
+/// 2. Online Hot SQIsign master seed (`LocalGuardianSecretFile`),
+/// 3. Online ML-DSA-65 BFT consensus seed (`LocalGuardianSecretFile`).
+///
+/// Also returns the shareable `GuardianPublicBundle` containing pre-derived Cold & Hot pubkey batches.
+pub fn generate_local_guardian_keys(
+    guardian_id: u8,
+    name: impl Into<String>,
+    api_url: impl Into<String>,
+    peer_url: impl Into<String>,
+    cold_hd_count: u32,
+    hot_hd_count: u32,
+) -> FedResult<(
+    Zeroizing<[u8; 64]>,
+    LocalGuardianSecretFile,
+    GuardianPublicBundle,
+)> {
+    let mut cold_seed = Zeroizing::new([0u8; 64]);
+    let mut hot_seed = Zeroizing::new([0u8; 64]);
+    let mut mldsa_seed = Zeroizing::new([0u8; 32]);
+    OsRng.fill_bytes(cold_seed.as_mut());
+    OsRng.fill_bytes(hot_seed.as_mut());
+    OsRng.fill_bytes(mldsa_seed.as_mut());
+    generate_local_guardian_keys_from_seeds(
+        guardian_id,
+        name,
+        api_url,
+        peer_url,
+        cold_hd_count,
+        hot_hd_count,
+        *cold_seed,
+        *hot_seed,
+        *mldsa_seed,
+    )
+}
+
+/// Deterministic variant of [`generate_local_guardian_keys`] for reproducible ceremonies & tests.
+#[allow(clippy::too_many_arguments)]
+pub fn generate_local_guardian_keys_from_seeds(
+    guardian_id: u8,
+    name: impl Into<String>,
+    api_url: impl Into<String>,
+    peer_url: impl Into<String>,
+    cold_hd_count: u32,
+    hot_hd_count: u32,
+    cold_seed: [u8; 64],
+    hot_seed: [u8; 64],
+    mldsa_seed: [u8; 32],
+) -> FedResult<(
+    Zeroizing<[u8; 64]>,
+    LocalGuardianSecretFile,
+    GuardianPublicBundle,
+)> {
+    let cold_count = cold_hd_count.max(1);
+    let hot_count = hot_hd_count.max(1);
+    let name = name.into();
+    let api_url = api_url.into();
+    let peer_url = peer_url.into();
+
+    let bft_kp = GuardianBftKeypair::from_seed(guardian_id, &mldsa_seed);
+    let mut cold_pubkey_batch = Vec::with_capacity(cold_count as usize);
+    for idx in 0..cold_count {
+        cold_pubkey_batch.push(derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, idx));
+    }
+    let mut hot_pubkey_batch = Vec::with_capacity(hot_count as usize);
+    for idx in 0..hot_count {
+        hot_pubkey_batch.push(derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, idx));
+    }
+
+    let secret_file = LocalGuardianSecretFile {
+        guardian_id,
+        name: name.clone(),
+        api_url: api_url.clone(),
+        peer_url: peer_url.clone(),
+        mldsa65_seed_hex: hex::encode(mldsa_seed),
+        hot_master_seed_hex: hex::encode(hot_seed),
+    };
+    let bundle = GuardianPublicBundle {
+        guardian_id,
+        name,
+        api_url,
+        peer_url,
+        mldsa65_pk: bft_kp.public_key.to_vec(),
+        cold_master_pk: cold_pubkey_batch[0],
+        hot_master_pk: hot_pubkey_batch[0],
+        cold_pubkey_batch,
+        hot_pubkey_batch,
+        hot_hd_count: hot_count,
+        cold_hd_count: cold_count,
+    };
+    Ok((Zeroizing::new(cold_seed), secret_file, bundle))
+}
+
+/// Combine all `N` exchanged `GuardianPublicBundle`s + this server's `LocalGuardianSecretFile`
+/// into `(Vec<GuardianDescriptor>, GuardianQuorum, VaultKeyManager)` ready to construct a
+/// distributed single-key `FederationEngine`.
+pub fn build_single_guardian_setup(
+    network: Network,
+    threshold: u8,
+    bundles: &[GuardianPublicBundle],
+    local_secret: &LocalGuardianSecretFile,
+) -> FedResult<(Vec<GuardianDescriptor>, GuardianQuorum, VaultKeyManager)> {
+    let n = u8::try_from(bundles.len())
+        .map_err(|_| FedError::InvalidRequest("guardian bundle count exceeds u8::MAX".into()))?;
+    validate_bft_quorum_numbers(threshold, n)?;
+
+    let mut sorted_bundles = bundles.to_vec();
+    sorted_bundles.sort_by_key(|b| b.guardian_id);
+
+    let min_cold = sorted_bundles
+        .iter()
+        .map(|b| b.cold_pubkey_batch.len())
+        .min()
+        .unwrap_or(0);
+    let min_hot = sorted_bundles
+        .iter()
+        .map(|b| b.hot_pubkey_batch.len())
+        .min()
+        .unwrap_or(0);
+    if min_cold == 0 || min_hot == 0 {
+        return Err(FedError::InvalidRequest(
+            "every GuardianPublicBundle must include at least 1 cold and 1 hot pre-derived pubkey"
+                .into(),
+        ));
+    }
+
+    let mut cold_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>> = BTreeMap::new();
+    for idx in 0..min_cold {
+        let pks: Vec<[u8; PK_LEN]> = sorted_bundles
+            .iter()
+            .map(|b| b.cold_pubkey_batch[idx])
+            .collect();
+        cold_batches.insert(idx as u32, pks);
+    }
+
+    let mut hot_batches: BTreeMap<u32, Vec<[u8; PK_LEN]>> = BTreeMap::new();
+    for idx in 0..min_hot {
+        let pks: Vec<[u8; PK_LEN]> = sorted_bundles
+            .iter()
+            .map(|b| b.hot_pubkey_batch[idx])
+            .collect();
+        hot_batches.insert(idx as u32, pks);
+    }
+
+    let descriptors: Vec<GuardianDescriptor> = sorted_bundles
+        .iter()
+        .map(GuardianPublicBundle::to_descriptor)
+        .collect();
+    let local_bft_kp = local_secret.decode_mldsa65_keypair()?;
+    let quorum = GuardianQuorum::new_single_local(threshold, &descriptors, local_bft_kp)?;
+    let local_hot_seed = local_secret.decode_hot_master_seed()?;
+    let vault_keys = VaultKeyManager::from_single_guardian_hot_seed(
+        network,
+        threshold,
+        n,
+        cold_batches,
+        hot_batches,
+        local_secret.guardian_id,
+        *local_hot_seed,
+    )?;
+
+    Ok((descriptors, quorum, vault_keys))
 }
 
 #[cfg(test)]
