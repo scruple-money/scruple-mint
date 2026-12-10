@@ -590,6 +590,78 @@ async fn per_ip_rate_limiting_returns_429_and_background_sync_marks_paid() {
     let _ = srv.shutdown_tx.send(true);
 }
 
+#[tokio::test]
+async fn background_l1_sync_advances_consensus_clock_monotonically() {
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    let network = Network::Devnet;
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    // Initialize with a stale epoch_timestamp (450s in the past) so clamped +300s steps
+    // must advance it cleanly toward real UTC wall clock.
+    let stale_ts = now_unix.saturating_sub(450);
+
+    let bft = GuardianBftKeypair::from_seed(0, &[77u8; 32]);
+    let cold_seed = [88u8; 64];
+    let hot_seed = [99u8; 64];
+    let desc = GuardianDescriptor {
+        guardian_id: 0,
+        name: "g0".into(),
+        url: "http://127.0.0.1:0".into(),
+        mldsa65_pk: bft.public_key.to_vec(),
+        cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+        hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
+    };
+    let quorum = GuardianQuorum::new(1, std::slice::from_ref(&desc), vec![bft]).unwrap();
+    let vault_keys =
+        VaultKeyManager::from_seeds_for_setup(network, 1, &[cold_seed], vec![hot_seed], 4).unwrap();
+    let cfg = FederationConfig::default_for_network(network, 1, vec![desc], stale_ts);
+    let rpc = MockScrupleL1Rpc::new(network);
+    let storage = FedStorage::in_memory().unwrap();
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            storage,
+            rpc,
+            TestDigestStarkVerifier,
+        )
+        .unwrap(),
+    );
+    assert_eq!(engine.info().unwrap().epoch_timestamp, stale_ts);
+
+    let (bg_tx, bg_rx) = watch::channel(false);
+    let bg = spawn_background_tasks(
+        Arc::clone(&engine),
+        BackgroundTaskConfig {
+            l1_sync_interval: Duration::from_millis(50),
+            melt_batch_interval: Duration::from_secs(60),
+        },
+        bg_rx,
+    );
+
+    let mut caught_up = false;
+    for _ in 0..30 {
+        tokio::time::sleep(Duration::from_millis(40)).await;
+        let ts = engine.info().unwrap().epoch_timestamp;
+        if ts >= now_unix {
+            caught_up = true;
+            break;
+        }
+    }
+    let final_ts = engine.info().unwrap().epoch_timestamp;
+    assert!(
+        caught_up,
+        "expected background task to advance epoch_timestamp from {stale_ts} to >= {now_unix}, got {final_ts}"
+    );
+
+    let _ = bg_tx.send(true);
+    bg.join().await;
+}
+
 #[test]
 fn init_federation_dir_persists_no_cold_private_seeds_and_reloads_engine() {
     let dir = tempfile::tempdir().unwrap();

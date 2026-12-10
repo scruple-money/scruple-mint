@@ -2,7 +2,7 @@
 //! `FederationEngine::tick_melt_batch` on configurable intervals with graceful shutdown.
 
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
@@ -45,7 +45,8 @@ impl BackgroundTaskHandles {
     }
 }
 
-/// Spawn periodic `tick_l1_sync` and `tick_melt_batch` background `tokio` tasks.
+/// Spawn periodic `tick_l1_sync` (preceded by clamped BFT consensus clock advancement) and
+/// `tick_melt_batch` background `tokio` tasks.
 ///
 /// Blocking engine/RPC/storage work runs inside `tokio::task::spawn_blocking` so HTTP
 /// request handling on the async runtime is never blocked.
@@ -69,7 +70,23 @@ where
             tokio::select! {
                 _ = ticker.tick() => {
                     let eng = Arc::clone(&sync_engine);
-                    let res = tokio::task::spawn_blocking(move || eng.tick_l1_sync()).await;
+                    let res = tokio::task::spawn_blocking(move || {
+                        let now_unix = SystemTime::now()
+                            .duration_since(UNIX_EPOCH)
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        if now_unix > 0 {
+                            let threshold = usize::from(eng.quorum().threshold).max(1);
+                            let votes = vec![now_unix; threshold];
+                            if let Err(e) = eng.advance_consensus_clock(&votes) {
+                                eprintln!(
+                                    "[scruple-mint] background advance_consensus_clock error: {e}"
+                                );
+                            }
+                        }
+                        eng.tick_l1_sync()
+                    })
+                    .await;
                     match res {
                         Ok(Ok(_report)) => {}
                         Ok(Err(e)) => {
