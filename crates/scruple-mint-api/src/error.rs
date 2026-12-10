@@ -1,0 +1,193 @@
+//! Structured HTTP/JSON error responses (`{ "code": u32, "detail": String }`) and
+//! JSON extractor wrapper for `scruple-mint-api`.
+
+use axum::extract::rejection::JsonRejection;
+use axum::extract::{FromRequest, Request};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use scruple_mint_fed::FedError;
+
+/// Canonical JSON error payload returned by all `scruple-mint-api` endpoints.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ErrorBody {
+    pub code: u32,
+    pub detail: String,
+}
+
+/// Stable numeric error codes for SIP-0002 HTTP/JSON gateway responses.
+pub mod codes {
+    pub const INVALID_REQUEST: u32 = 1000;
+    pub const STARK_VERIFICATION_FAILED: u32 = 1001;
+    pub const PROOF_TOO_LARGE: u32 = 1002;
+    pub const BODY_TOO_LARGE: u32 = 1003;
+    pub const LOCK_VERIFICATION_FAILED: u32 = 1004;
+    pub const QUOTE_EXPIRED: u32 = 1005;
+    pub const INVALID_ANCHOR_ROOT: u32 = 1006;
+
+    pub const PAYMENT_REQUIRED: u32 = 2001;
+
+    pub const NOT_FOUND: u32 = 3001;
+
+    pub const CONFLICT: u32 = 4001;
+    pub const NULLIFIER_ALREADY_SPENT: u32 = 4002;
+    pub const NULLIFIER_PENDING: u32 = 4003;
+    pub const TREE_PRUNED: u32 = 4010;
+
+    pub const RATE_LIMITED: u32 = 4290;
+
+    pub const INTERNAL_ERROR: u32 = 5000;
+    pub const SERVICE_UNAVAILABLE: u32 = 5001;
+    pub const FEDERATION_MIGRATING: u32 = 5002;
+    pub const INSUFFICIENT_HOT_LIQUIDITY: u32 = 5003;
+    pub const CIRCUIT_BREAKER_TRIPPED: u32 = 5004;
+}
+
+/// Gateway HTTP error pairing an HTTP status code with a structured `{ code, detail }` body.
+#[derive(Debug, Clone)]
+pub struct ApiError {
+    pub status: StatusCode,
+    pub code: u32,
+    pub detail: String,
+}
+
+impl ApiError {
+    pub fn new(status: StatusCode, code: u32, detail: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            detail: detail.into(),
+        }
+    }
+
+    pub fn bad_request(code: u32, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::BAD_REQUEST, code, detail)
+    }
+
+    pub fn payment_required(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYMENT_REQUIRED, codes::PAYMENT_REQUIRED, detail)
+    }
+
+    pub fn not_found(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::NOT_FOUND, codes::NOT_FOUND, detail)
+    }
+
+    pub fn conflict(code: u32, detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::CONFLICT, code, detail)
+    }
+
+    pub fn rate_limited(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::TOO_MANY_REQUESTS, codes::RATE_LIMITED, detail)
+    }
+
+    pub fn payload_too_large(detail: impl Into<String>) -> Self {
+        Self::new(StatusCode::PAYLOAD_TOO_LARGE, codes::BODY_TOO_LARGE, detail)
+    }
+
+    pub fn internal(detail: impl Into<String>) -> Self {
+        Self::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            codes::INTERNAL_ERROR,
+            detail,
+        )
+    }
+}
+
+impl From<FedError> for ApiError {
+    fn from(err: FedError) -> Self {
+        let detail = err.to_string();
+        match err {
+            FedError::InvalidRequest(_) | FedError::Core(_) | FedError::MultisigQr(_) => {
+                Self::bad_request(codes::INVALID_REQUEST, detail)
+            }
+            FedError::StarkVerificationFailed(_) => {
+                Self::bad_request(codes::STARK_VERIFICATION_FAILED, detail)
+            }
+            FedError::LockVerificationFailed(_) => {
+                Self::bad_request(codes::LOCK_VERIFICATION_FAILED, detail)
+            }
+            FedError::InvalidAnchorRoot(_) => {
+                Self::bad_request(codes::INVALID_ANCHOR_ROOT, detail)
+            }
+            FedError::QuoteExpired => Self::bad_request(codes::QUOTE_EXPIRED, detail),
+            FedError::QuoteNotPaid(_) => Self::payment_required(detail),
+            FedError::NotFound(_) => Self::not_found(detail),
+            FedError::Conflict(_) => Self::conflict(codes::CONFLICT, detail),
+            FedError::NullifierAlreadySpent => {
+                Self::conflict(codes::NULLIFIER_ALREADY_SPENT, detail)
+            }
+            FedError::NullifierPending => Self::conflict(codes::NULLIFIER_PENDING, detail),
+            FedError::PrunedTree(_) => Self::new(StatusCode::GONE, codes::TREE_PRUNED, detail),
+            FedError::FederationMigrating => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                codes::FEDERATION_MIGRATING,
+                detail,
+            ),
+            FedError::InsufficientHotLiquidity { .. } => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                codes::INSUFFICIENT_HOT_LIQUIDITY,
+                detail,
+            ),
+            FedError::CircuitBreakerTripped(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                codes::CIRCUIT_BREAKER_TRIPPED,
+                detail,
+            ),
+            FedError::PolicyViolation(_) => Self::new(
+                StatusCode::SERVICE_UNAVAILABLE,
+                codes::SERVICE_UNAVAILABLE,
+                detail,
+            ),
+            FedError::Storage(_) | FedError::Rpc(_) | FedError::Quorum(_) => {
+                Self::internal(detail)
+            }
+        }
+    }
+}
+
+impl IntoResponse for ApiError {
+    fn into_response(self) -> Response {
+        let body = ErrorBody {
+            code: self.code,
+            detail: self.detail,
+        };
+        (self.status, Json(body)).into_response()
+    }
+}
+
+/// JSON request body extractor that formats all deserialization and body-limit rejections
+/// into our canonical `{ "code": u32, "detail": String }` JSON error envelope.
+pub struct ApiJson<T>(pub T);
+
+impl<S, T> FromRequest<S> for ApiJson<T>
+where
+    T: DeserializeOwned,
+    S: Send + Sync,
+{
+    type Rejection = ApiError;
+
+    async fn from_request(req: Request, state: &S) -> Result<Self, Self::Rejection> {
+        match Json::<T>::from_request(req, state).await {
+            Ok(Json(val)) => Ok(Self(val)),
+            Err(rej) => {
+                let err = match rej {
+                    JsonRejection::BytesRejection(ref b) => {
+                        let msg = b.body_text();
+                        if msg.to_ascii_lowercase().contains("length limit")
+                            || b.status() == StatusCode::PAYLOAD_TOO_LARGE
+                        {
+                            ApiError::payload_too_large(msg)
+                        } else {
+                            ApiError::bad_request(codes::INVALID_REQUEST, msg)
+                        }
+                    }
+                    other => ApiError::bad_request(codes::INVALID_REQUEST, other.body_text()),
+                };
+                Err(err)
+            }
+        }
+    }
+}

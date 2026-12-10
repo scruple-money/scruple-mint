@@ -1,0 +1,38 @@
+[workspace]
+resolver = "2"
+members = [
+    "crates/scruple-cash-core",
+    "crates/scruple-cash-zk",
+    "crates/scruple-mint-fed",
+    "crates/scruple-mint-api",
+    "crates/scruple-cash-wallet",
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2021"
+authors = ["Scruple Developers"]
+license = "MIT"
+repository = "https://github.com/scruple-money/scruple-mint"
+homepage = "https://scruple.money"
+
+[workspace.dependencies]
+base64 = "0.22"
+bip39 = "2"
+blake3 = { version = "1.5", features = ["pure"] }
+chacha20poly1305 = "0.10"
+hex = "0.4"
+rand = "0.8"
+rand_chacha = "0.3"
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+# Pinned to exact patch versions to match Scruple L1 deterministic SQIsign HD derivation bit-for-bit.
+sqisign-rs = "=0.6.1"
+sqisign-verify = "=0.6.1"
+thiserror = "2.0"
+zeroize = { version = "1", features = ["derive"] }
+scruple-cash-core = { path = "crates/scruple-cash-core" }
+scruple-cash-zk = { path = "crates/scruple-cash-zk" }
+scruple-mint-fed = { path = "crates/scruple-mint-fed" }
+scruple-mint-api = { path = "crates/scruple-mint-api" }
+scruple-cash-wallet = { path = "crates/scruple-cash-wallet" }

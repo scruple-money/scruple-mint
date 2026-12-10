@@ -1,0 +1,472 @@
+use serde::{Deserialize, Serialize};
+
+use crate::codec::{Decoder, Encoder};
+use crate::crypto::{Hash32, DOMAIN_HTLC, DOMAIN_P2PK};
+use crate::error::{CoreError, CoreResult};
+use crate::serde_hex::{hex176, hex32, hex83};
+use crate::sqisign::{check_signature_hints_fast, verify_signature, PK_LEN, SIG_LEN};
+
+/// Wire tag for `LockDescriptor::P2pk`.
+pub const LOCK_TAG_P2PK: u8 = 0x01;
+/// Wire tag for `LockDescriptor::Htlc`.
+pub const LOCK_TAG_HTLC: u8 = 0x02;
+
+/// Post-Quantum P2PK lock using native SQIsign Round-3 Level 1 keys.
+///
+/// ```text
+/// lock_hash = BLAKE3("scruple-ecash-p2pk-v1" || receiver_pk_83 || u64_le(locktime) || refund_pk_83)
+/// ```
+///
+/// Evaluated strictly against the federation's BFT consensus `epoch_timestamp` (never local wall clock):
+/// - If `locktime == 0` or `epoch_timestamp < locktime`: requires valid SQIsign sig from `receiver_pk`.
+/// - If `locktime > 0` and `epoch_timestamp >= locktime`: accepts valid SQIsign sig from either `receiver_pk` or `refund_pk`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct P2pkLock {
+    #[serde(with = "hex83")]
+    pub receiver_pk: [u8; PK_LEN],
+    pub locktime: u64,
+    #[serde(with = "hex83")]
+    pub refund_pk: [u8; PK_LEN],
+}
+
+impl P2pkLock {
+    pub fn lock_hash(&self) -> Hash32 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_P2PK);
+        hasher.update(&self.receiver_pk);
+        hasher.update(&self.locktime.to_le_bytes());
+        hasher.update(&self.refund_pk);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn verify_spend(
+        &self,
+        spend_digest: &Hash32,
+        witness: &P2pkWitness,
+        epoch_timestamp: u64,
+    ) -> CoreResult<()> {
+        match witness {
+            P2pkWitness::Receiver { sig } => {
+                check_signature_hints_fast(&self.receiver_pk, sig)?;
+                verify_signature(&self.receiver_pk, spend_digest, sig)
+            }
+            P2pkWitness::Refund { sig } => {
+                if self.locktime == 0 || epoch_timestamp < self.locktime {
+                    return Err(CoreError::LocktimeNotReached {
+                        epoch_timestamp,
+                        locktime: self.locktime,
+                    });
+                }
+                check_signature_hints_fast(&self.refund_pk, sig)?;
+                verify_signature(&self.refund_pk, spend_digest, sig)
+            }
+        }
+    }
+
+    pub fn encode(&self, enc: &mut Encoder) {
+        enc.write_u8(LOCK_TAG_P2PK);
+        enc.write_bytes(&self.receiver_pk);
+        enc.write_u64_le(self.locktime);
+        enc.write_bytes(&self.refund_pk);
+    }
+
+    pub fn decode_body(dec: &mut Decoder<'_>) -> CoreResult<Self> {
+        let receiver_pk = dec.read_array::<PK_LEN>()?;
+        let locktime = dec.read_u64_le()?;
+        let refund_pk = dec.read_array::<PK_LEN>()?;
+        Ok(Self {
+            receiver_pk,
+            locktime,
+            refund_pk,
+        })
+    }
+}
+
+/// Authorization witness for spending a `P2pkLock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "path", rename_all = "snake_case")]
+pub enum P2pkWitness {
+    Receiver {
+        #[serde(with = "hex176")]
+        sig: [u8; SIG_LEN],
+    },
+    Refund {
+        #[serde(with = "hex176")]
+        sig: [u8; SIG_LEN],
+    },
+}
+
+/// Compute a BLAKE3 HTLC preimage commitment:
+///
+/// `htlc_digest = BLAKE3("scruple-ecash-htlc-v1" || preimage_32)`
+pub fn compute_htlc_digest(preimage: &Hash32) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_HTLC);
+    hasher.update(preimage);
+    *hasher.finalize().as_bytes()
+}
+
+/// Post-Quantum BLAKE3 HTLC lock with native SQIsign Round-3 Level 1 keys.
+///
+/// ```text
+/// htlc_digest = BLAKE3("scruple-ecash-htlc-v1" || preimage_32)
+/// lock_hash   = BLAKE3("scruple-ecash-htlc-v1" || htlc_digest || receiver_pk_83 || u64_le(locktime) || refund_pk_83)
+/// ```
+///
+/// Evaluated strictly against BFT consensus `epoch_timestamp`:
+/// - **Claim path (`locktime == 0 || epoch_timestamp < locktime`):** requires `preimage` matching `htlc_digest`
+///   and a valid SQIsign signature from `receiver_pk` over `spend_digest`.
+/// - **Refund path (`locktime > 0 && epoch_timestamp >= locktime`):** requires a valid SQIsign signature
+///   from `refund_pk` over `spend_digest`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HtlcLock {
+    #[serde(with = "hex32")]
+    pub htlc_digest: Hash32,
+    #[serde(with = "hex83")]
+    pub receiver_pk: [u8; PK_LEN],
+    pub locktime: u64,
+    #[serde(with = "hex83")]
+    pub refund_pk: [u8; PK_LEN],
+}
+
+impl HtlcLock {
+    pub fn lock_hash(&self) -> Hash32 {
+        let mut hasher = blake3::Hasher::new();
+        hasher.update(DOMAIN_HTLC);
+        hasher.update(&self.htlc_digest);
+        hasher.update(&self.receiver_pk);
+        hasher.update(&self.locktime.to_le_bytes());
+        hasher.update(&self.refund_pk);
+        *hasher.finalize().as_bytes()
+    }
+
+    pub fn verify_spend(
+        &self,
+        spend_digest: &Hash32,
+        witness: &HtlcWitness,
+        epoch_timestamp: u64,
+    ) -> CoreResult<()> {
+        match witness {
+            HtlcWitness::Claim { preimage, sig } => {
+                if self.locktime > 0 && epoch_timestamp >= self.locktime {
+                    return Err(CoreError::LocktimeExpired {
+                        epoch_timestamp,
+                        locktime: self.locktime,
+                    });
+                }
+                if compute_htlc_digest(preimage) != self.htlc_digest {
+                    return Err(CoreError::HtlcPreimageMismatch);
+                }
+                check_signature_hints_fast(&self.receiver_pk, sig)?;
+                verify_signature(&self.receiver_pk, spend_digest, sig)
+            }
+            HtlcWitness::Refund { sig } => {
+                if self.locktime == 0 || epoch_timestamp < self.locktime {
+                    return Err(CoreError::LocktimeNotReached {
+                        epoch_timestamp,
+                        locktime: self.locktime,
+                    });
+                }
+                check_signature_hints_fast(&self.refund_pk, sig)?;
+                verify_signature(&self.refund_pk, spend_digest, sig)
+            }
+        }
+    }
+
+    pub fn encode(&self, enc: &mut Encoder) {
+        enc.write_u8(LOCK_TAG_HTLC);
+        enc.write_bytes(&self.htlc_digest);
+        enc.write_bytes(&self.receiver_pk);
+        enc.write_u64_le(self.locktime);
+        enc.write_bytes(&self.refund_pk);
+    }
+
+    pub fn decode_body(dec: &mut Decoder<'_>) -> CoreResult<Self> {
+        let htlc_digest = dec.read_array::<32>()?;
+        let receiver_pk = dec.read_array::<PK_LEN>()?;
+        let locktime = dec.read_u64_le()?;
+        let refund_pk = dec.read_array::<PK_LEN>()?;
+        Ok(Self {
+            htlc_digest,
+            receiver_pk,
+            locktime,
+            refund_pk,
+        })
+    }
+}
+
+/// Authorization witness for spending an `HtlcLock`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "path", rename_all = "snake_case")]
+pub enum HtlcWitness {
+    Claim {
+        #[serde(with = "hex32")]
+        preimage: Hash32,
+        #[serde(with = "hex176")]
+        sig: [u8; SIG_LEN],
+    },
+    Refund {
+        #[serde(with = "hex176")]
+        sig: [u8; SIG_LEN],
+    },
+}
+
+/// Canonical serializable lock descriptor carried inside `scashA` tokens and spend authorizations.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LockDescriptor {
+    P2pk(P2pkLock),
+    Htlc(HtlcLock),
+}
+
+impl LockDescriptor {
+    pub fn lock_hash(&self) -> Hash32 {
+        match self {
+            Self::P2pk(p) => p.lock_hash(),
+            Self::Htlc(h) => h.lock_hash(),
+        }
+    }
+
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut enc = Encoder::with_capacity(210);
+        match self {
+            Self::P2pk(p) => p.encode(&mut enc),
+            Self::Htlc(h) => h.encode(&mut enc),
+        }
+        enc.into_bytes()
+    }
+
+    pub fn from_bytes(bytes: &[u8]) -> CoreResult<Self> {
+        let mut dec = Decoder::new(bytes);
+        let tag = dec.read_u8()?;
+        let desc = match tag {
+            LOCK_TAG_P2PK => Self::P2pk(P2pkLock::decode_body(&mut dec)?),
+            LOCK_TAG_HTLC => Self::Htlc(HtlcLock::decode_body(&mut dec)?),
+            other => {
+                return Err(CoreError::InvalidLockDescriptor(format!(
+                    "unsupported lock descriptor tag 0x{other:02x}"
+                )))
+            }
+        };
+        dec.ensure_eof()?;
+        Ok(desc)
+    }
+}
+
+/// Combined witness enum corresponding to `LockDescriptor`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum LockWitness {
+    P2pk(P2pkWitness),
+    Htlc(HtlcWitness),
+}
+
+/// Complete external authorization entry attached to a `/v1/swap` or `/v1/melt/xsl` request
+/// for an input index whose `in_lock_hashes[input_index] != [0u8; 32]`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LockAuthorization {
+    pub input_index: usize,
+    pub descriptor: LockDescriptor,
+    pub witness: LockWitness,
+}
+
+impl LockAuthorization {
+    /// Verify that `descriptor.lock_hash() == expected_lock_hash` and that `witness` satisfies
+    /// the descriptor against `spend_digest` and BFT consensus `epoch_timestamp`.
+    pub fn verify(
+        &self,
+        expected_lock_hash: &Hash32,
+        spend_digest: &Hash32,
+        epoch_timestamp: u64,
+    ) -> CoreResult<()> {
+        verify_lock_spend(
+            expected_lock_hash,
+            &self.descriptor,
+            &self.witness,
+            spend_digest,
+            epoch_timestamp,
+        )
+    }
+}
+
+/// Verify a conditional lock spend against `expected_lock_hash`, `spend_digest`, and consensus `epoch_timestamp`.
+pub fn verify_lock_spend(
+    expected_lock_hash: &Hash32,
+    descriptor: &LockDescriptor,
+    witness: &LockWitness,
+    spend_digest: &Hash32,
+    epoch_timestamp: u64,
+) -> CoreResult<()> {
+    if descriptor.lock_hash() != *expected_lock_hash {
+        return Err(CoreError::LockHashMismatch);
+    }
+    match (descriptor, witness) {
+        (LockDescriptor::P2pk(lock), LockWitness::P2pk(w)) => {
+            lock.verify_spend(spend_digest, w, epoch_timestamp)
+        }
+        (LockDescriptor::Htlc(lock), LockWitness::Htlc(w)) => {
+            lock.verify_spend(spend_digest, w, epoch_timestamp)
+        }
+        _ => Err(CoreError::InvalidLockDescriptor(
+            "lock witness type does not match lock descriptor".into(),
+        )),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sqisign::{generate_keypair_from_seed, sign_message};
+
+    #[test]
+    fn p2pk_receiver_and_refund_respect_epoch_timestamp() {
+        let (rx_pk, rx_sk) = generate_keypair_from_seed([0x01u8; 32]);
+        let (rf_pk, rf_sk) = generate_keypair_from_seed([0x02u8; 32]);
+        let lock = P2pkLock {
+            receiver_pk: rx_pk,
+            locktime: 1_800_000_000,
+            refund_pk: rf_pk,
+        };
+        let desc = LockDescriptor::P2pk(lock.clone());
+        let encoded = desc.to_bytes();
+        assert_eq!(LockDescriptor::from_bytes(&encoded).unwrap(), desc);
+
+        let spend_digest = [0xABu8; 32];
+        let rx_sig = sign_message(&rx_sk, &spend_digest).unwrap();
+        let rf_sig = sign_message(&rf_sk, &spend_digest).unwrap();
+
+        let lock_hash = lock.lock_hash();
+
+        // Before locktime: receiver succeeds, refund fails.
+        verify_lock_spend(
+            &lock_hash,
+            &desc,
+            &LockWitness::P2pk(P2pkWitness::Receiver { sig: rx_sig }),
+            &spend_digest,
+            1_799_999_999,
+        )
+        .expect("receiver before locktime");
+        assert!(matches!(
+            verify_lock_spend(
+                &lock_hash,
+                &desc,
+                &LockWitness::P2pk(P2pkWitness::Refund { sig: rf_sig }),
+                &spend_digest,
+                1_799_999_999,
+            ),
+            Err(CoreError::LocktimeNotReached { .. })
+        ));
+
+        // At/after locktime: both receiver and refund succeed.
+        verify_lock_spend(
+            &lock_hash,
+            &desc,
+            &LockWitness::P2pk(P2pkWitness::Receiver { sig: rx_sig }),
+            &spend_digest,
+            1_800_000_000,
+        )
+        .expect("receiver at locktime");
+        verify_lock_spend(
+            &lock_hash,
+            &desc,
+            &LockWitness::P2pk(P2pkWitness::Refund { sig: rf_sig }),
+            &spend_digest,
+            1_800_000_000,
+        )
+        .expect("refund at locktime");
+
+        // Tampered spend_digest fails.
+        assert!(verify_lock_spend(
+            &lock_hash,
+            &desc,
+            &LockWitness::P2pk(P2pkWitness::Receiver { sig: rx_sig }),
+            &[0xCDu8; 32],
+            1_799_999_999,
+        )
+        .is_err());
+    }
+
+    #[test]
+    fn htlc_claim_and_refund_enforce_preimage_and_epoch_timestamp() {
+        let (rx_pk, rx_sk) = generate_keypair_from_seed([0x03u8; 32]);
+        let (rf_pk, rf_sk) = generate_keypair_from_seed([0x04u8; 32]);
+        let preimage = [0x99u8; 32];
+        let htlc_digest = compute_htlc_digest(&preimage);
+        let lock = HtlcLock {
+            htlc_digest,
+            receiver_pk: rx_pk,
+            locktime: 1_800_000_600,
+            refund_pk: rf_pk,
+        };
+        let desc = LockDescriptor::Htlc(lock.clone());
+        assert_eq!(LockDescriptor::from_bytes(&desc.to_bytes()).unwrap(), desc);
+
+        let spend_digest = [0xEEu8; 32];
+        let rx_sig = sign_message(&rx_sk, &spend_digest).unwrap();
+        let rf_sig = sign_message(&rf_sk, &spend_digest).unwrap();
+        let lock_hash = lock.lock_hash();
+
+        // Claim before locktime with valid preimage succeeds.
+        verify_lock_spend(
+            &lock_hash,
+            &desc,
+            &LockWitness::Htlc(HtlcWitness::Claim {
+                preimage,
+                sig: rx_sig,
+            }),
+            &spend_digest,
+            1_800_000_599,
+        )
+        .expect("valid HTLC claim");
+
+        // Wrong preimage rejected.
+        assert!(matches!(
+            verify_lock_spend(
+                &lock_hash,
+                &desc,
+                &LockWitness::Htlc(HtlcWitness::Claim {
+                    preimage: [0x00u8; 32],
+                    sig: rx_sig,
+                }),
+                &spend_digest,
+                1_800_000_599,
+            ),
+            Err(CoreError::HtlcPreimageMismatch)
+        ));
+
+        // Claim at/after locktime rejected.
+        assert!(matches!(
+            verify_lock_spend(
+                &lock_hash,
+                &desc,
+                &LockWitness::Htlc(HtlcWitness::Claim {
+                    preimage,
+                    sig: rx_sig,
+                }),
+                &spend_digest,
+                1_800_000_600,
+            ),
+            Err(CoreError::LocktimeExpired { .. })
+        ));
+
+        // Refund before locktime rejected, at/after locktime succeeds.
+        assert!(matches!(
+            verify_lock_spend(
+                &lock_hash,
+                &desc,
+                &LockWitness::Htlc(HtlcWitness::Refund { sig: rf_sig }),
+                &spend_digest,
+                1_800_000_599,
+            ),
+            Err(CoreError::LocktimeNotReached { .. })
+        ));
+        verify_lock_spend(
+            &lock_hash,
+            &desc,
+            &LockWitness::Htlc(HtlcWitness::Refund { sig: rf_sig }),
+            &spend_digest,
+            1_800_000_600,
+        )
+        .expect("valid HTLC refund");
+    }
+}

@@ -1,0 +1,28 @@
+[package]
+name = "scruple-mint-api"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "HTTP/JSON guardian gateway API and daemon for SIP-0002 Scruple eCash"
+
+[dependencies]
+scruple-cash-core.workspace = true
+scruple-cash-zk.workspace = true
+scruple-mint-fed.workspace = true
+axum = "0.8"
+base64.workspace = true
+bip39.workspace = true
+blake3.workspace = true
+clap = { version = "4", features = ["derive"] }
+hex.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+tempfile = "3"

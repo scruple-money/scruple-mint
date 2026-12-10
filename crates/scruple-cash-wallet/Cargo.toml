@@ -1,0 +1,30 @@
+[package]
+name = "scruple-cash-wallet"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Multi-federation wallet SDK and CLI for SIP-0002 Scruple eCash"
+
+[dependencies]
+scruple-cash-core.workspace = true
+scruple-cash-zk.workspace = true
+base64.workspace = true
+bip39.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+clap = { version = "4", features = ["derive"] }
+fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
+hex.workspace = true
+rand.workspace = true
+reqwest = { version = "0.12", default-features = false, features = ["json"] }
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "time", "sync"] }
+zeroize.workspace = true
+
+[dev-dependencies]
+scruple-mint-api.workspace = true
+scruple-mint-fed.workspace = true
+tempfile = "3"

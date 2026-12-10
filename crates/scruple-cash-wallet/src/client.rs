@@ -1,0 +1,244 @@
+//! Multi-guardian failover HTTP/JSON client for SIP-0002 guardian gateways.
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::Duration;
+
+use reqwest::Client;
+use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+
+use scruple_cash_core::{
+    CheckStateRequest, CheckStateResponse, FederationInfo, MeltQuote, MeltQuoteRequest,
+    MeltRequest, MeltResponse, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
+    MintQuote, MintQuoteRequest, MintRequest, MintResponse, RestoreRequest, RestoreResponse,
+    SwapRequest, SwapResponse,
+};
+
+use crate::error::{WalletError, WalletResult};
+
+#[derive(Debug, Deserialize)]
+struct GatewayErrorBody {
+    code: u32,
+    detail: String,
+}
+
+/// Multi-guardian HTTP client supporting automatic failover across all `N` guardian URLs
+/// and targeted guardian routing for split-guardian privacy queries (§8.5).
+#[derive(Debug)]
+pub struct FederationClient {
+    http: Client,
+    urls: Vec<String>,
+    cursor: AtomicUsize,
+}
+
+impl Clone for FederationClient {
+    fn clone(&self) -> Self {
+        Self {
+            http: self.http.clone(),
+            urls: self.urls.clone(),
+            cursor: AtomicUsize::new(self.cursor.load(Ordering::Relaxed)),
+        }
+    }
+}
+
+impl FederationClient {
+    pub fn new(urls: Vec<String>) -> WalletResult<Self> {
+        let cleaned: Vec<String> = urls
+            .into_iter()
+            .map(|u| u.trim().trim_end_matches('/').to_string())
+            .filter(|u| !u.is_empty())
+            .collect();
+        if cleaned.is_empty() {
+            return Err(WalletError::InvalidArgument(
+                "at least one guardian URL is required".into(),
+            ));
+        }
+        let http = Client::builder()
+            .timeout(Duration::from_secs(30))
+            .connect_timeout(Duration::from_secs(10))
+            .build()
+            .map_err(|e| WalletError::Transport(format!("failed to build HTTP client: {e}")))?;
+        Ok(Self {
+            http,
+            urls: cleaned,
+            cursor: AtomicUsize::new(0),
+        })
+    }
+
+    pub fn urls(&self) -> &[String] {
+        &self.urls
+    }
+
+    fn ordered_indices(&self, preferred: Option<usize>) -> Vec<usize> {
+        let n = self.urls.len();
+        let start = preferred.unwrap_or_else(|| self.cursor.fetch_add(1, Ordering::Relaxed)) % n;
+        (0..n).map(|offset| (start + offset) % n).collect()
+    }
+
+    async fn get_json<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<T> {
+        let mut last_err = None;
+        for idx in self.ordered_indices(preferred_guardian) {
+            let url = format!("{}{path}", self.urls[idx]);
+            match self.http.get(&url).send().await {
+                Ok(resp) => match decode_response(resp).await {
+                    Ok(val) => return Ok(val),
+                    Err(err) if is_failover_error(&err) => {
+                        last_err = Some(format!("{url}: {err}"));
+                    }
+                    Err(err) => return Err(err),
+                },
+                Err(e) => {
+                    last_err = Some(format!("{url}: {e}"));
+                }
+            }
+        }
+        Err(WalletError::Transport(
+            last_err.unwrap_or_else(|| "no guardian URLs available".into()),
+        ))
+    }
+
+    async fn post_json<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<Resp> {
+        let mut last_err = None;
+        for idx in self.ordered_indices(preferred_guardian) {
+            let url = format!("{}{path}", self.urls[idx]);
+            match self.http.post(&url).json(body).send().await {
+                Ok(resp) => match decode_response(resp).await {
+                    Ok(val) => return Ok(val),
+                    Err(err) if is_failover_error(&err) => {
+                        last_err = Some(format!("{url}: {err}"));
+                    }
+                    Err(err) => return Err(err),
+                },
+                Err(e) => {
+                    last_err = Some(format!("{url}: {e}"));
+                }
+            }
+        }
+        Err(WalletError::Transport(
+            last_err.unwrap_or_else(|| "no guardian URLs available".into()),
+        ))
+    }
+
+    pub async fn info(&self) -> WalletResult<FederationInfo> {
+        self.get_json("/v1/info", None).await
+    }
+
+    pub async fn merkle_root(&self, tree_id: u32) -> WalletResult<MerkleRootResponse> {
+        self.get_json(&format!("/v1/merkle/root/{tree_id}"), None)
+            .await
+    }
+
+    pub async fn merkle_subtree(
+        &self,
+        tree_id: u32,
+        bucket_index: u32,
+    ) -> WalletResult<MerkleSubtreeResponse> {
+        self.get_json(
+            &format!("/v1/merkle/subtree/{tree_id}/{bucket_index}"),
+            None,
+        )
+        .await
+    }
+
+    pub async fn merkle_path(
+        &self,
+        tree_id: u32,
+        leaf_index: u32,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<MerklePathResponse> {
+        self.get_json(
+            &format!("/v1/merkle/path/{tree_id}/{leaf_index}"),
+            preferred_guardian,
+        )
+        .await
+    }
+
+    pub async fn create_mint_quote(&self, req: &MintQuoteRequest) -> WalletResult<MintQuote> {
+        self.post_json("/v1/mint/quote/xsl", req, None).await
+    }
+
+    pub async fn get_mint_quote(&self, quote_id: &str) -> WalletResult<MintQuote> {
+        self.get_json(&format!("/v1/mint/quote/xsl/{quote_id}"), None)
+            .await
+    }
+
+    pub async fn mint(&self, req: &MintRequest) -> WalletResult<MintResponse> {
+        self.post_json("/v1/mint/xsl", req, None).await
+    }
+
+    pub async fn swap(&self, req: &SwapRequest) -> WalletResult<SwapResponse> {
+        self.post_json("/v1/swap", req, None).await
+    }
+
+    pub async fn create_melt_quote(&self, req: &MeltQuoteRequest) -> WalletResult<MeltQuote> {
+        self.post_json("/v1/melt/quote/xsl", req, None).await
+    }
+
+    pub async fn get_melt_quote(&self, quote_id: &str) -> WalletResult<MeltQuote> {
+        self.get_json(&format!("/v1/melt/quote/xsl/{quote_id}"), None)
+            .await
+    }
+
+    pub async fn melt(&self, req: &MeltRequest) -> WalletResult<MeltResponse> {
+        self.post_json("/v1/melt/xsl", req, None).await
+    }
+
+    pub async fn check_state(
+        &self,
+        req: &CheckStateRequest,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<CheckStateResponse> {
+        self.post_json("/v1/checkstate", req, preferred_guardian)
+            .await
+    }
+
+    pub async fn restore(
+        &self,
+        req: &RestoreRequest,
+        preferred_guardian: Option<usize>,
+    ) -> WalletResult<RestoreResponse> {
+        self.post_json("/v1/restore", req, preferred_guardian).await
+    }
+}
+
+fn is_failover_error(err: &WalletError) -> bool {
+    match err {
+        WalletError::Transport(_) => true,
+        WalletError::Api { status, .. } => *status >= 500 || *status == 429,
+        _ => false,
+    }
+}
+
+async fn decode_response<T: DeserializeOwned>(resp: reqwest::Response) -> WalletResult<T> {
+    let status = resp.status();
+    let bytes = resp
+        .bytes()
+        .await
+        .map_err(|e| WalletError::Transport(format!("failed reading response body: {e}")))?;
+    if status.is_success() {
+        serde_json::from_slice(&bytes)
+            .map_err(|e| WalletError::Transport(format!("failed decoding JSON response: {e}")))
+    } else if let Ok(err_body) = serde_json::from_slice::<GatewayErrorBody>(&bytes) {
+        Err(WalletError::Api {
+            status: status.as_u16(),
+            code: err_body.code,
+            detail: err_body.detail,
+        })
+    } else {
+        let detail = String::from_utf8_lossy(&bytes).into_owned();
+        Err(WalletError::Api {
+            status: status.as_u16(),
+            code: u32::from(status.as_u16()),
+            detail,
+        })
+    }
+}

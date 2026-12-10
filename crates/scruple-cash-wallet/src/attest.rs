@@ -1,0 +1,280 @@
+//! Post-quantum `$M$-of-$N$` NIST FIPS-204 ML-DSA-65 root attestation verification and
+//! 1,024-leaf privacy subtree Merkle path reconstruction per SIP-0002 §5.1, §6.1, & §8.5.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use fips204::ml_dsa_65;
+use fips204::traits::{SerDes, Verifier};
+
+use scruple_cash_core::{
+    blake3_domain, compute_federation_id, merkle_leaf_hash, merkle_node_hash, FederationInfo,
+    GuardianDescriptor, GuardianSignature, Hash32, MerklePath, MerkleRootResponse,
+    MerkleSubtreeResponse, MintResponse, SwapResponse, TREE_DEPTH,
+};
+
+use crate::error::{WalletError, WalletResult};
+
+/// Must match `scruple_mint_fed::bft::DOMAIN_EPOCH_ATTEST` bit-for-bit.
+pub const DOMAIN_EPOCH_ATTEST: &[u8] = b"scruple-ecash-epoch-v1";
+
+/// Must match `scruple_mint_fed::bft::MLDSA65_BFT_CONTEXT` bit-for-bit.
+pub const MLDSA65_BFT_CONTEXT: &[u8] = b"scruple-ecash-bft-v1";
+
+/// Compute the canonical 32-byte `EpochAttestation` digest matching `scruple-mint-fed` bit-for-bit.
+pub fn epoch_attestation_digest(
+    federation_id: &Hash32,
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    tree_id: u32,
+    leaf_count: u32,
+    anchor_root: &Hash32,
+) -> Hash32 {
+    let mut buf = Vec::with_capacity(32 + 8 + 8 + 4 + 4 + 32);
+    buf.extend_from_slice(federation_id);
+    buf.extend_from_slice(&epoch_id.to_le_bytes());
+    buf.extend_from_slice(&epoch_timestamp.to_le_bytes());
+    buf.extend_from_slice(&tree_id.to_le_bytes());
+    buf.extend_from_slice(&leaf_count.to_le_bytes());
+    buf.extend_from_slice(anchor_root);
+    blake3_domain(DOMAIN_EPOCH_ATTEST, &buf)
+}
+
+/// Verify a single FIPS-204 ML-DSA-65 guardian signature over `digest`.
+pub fn verify_mldsa65_sig(pk_bytes: &[u8], digest: &[u8], sig_bytes: &[u8]) -> bool {
+    let Ok(pk_arr) = <[u8; ml_dsa_65::PK_LEN]>::try_from(pk_bytes) else {
+        return false;
+    };
+    let Ok(sig_arr) = <[u8; ml_dsa_65::SIG_LEN]>::try_from(sig_bytes) else {
+        return false;
+    };
+    let Ok(pk) = ml_dsa_65::PublicKey::try_from_bytes(pk_arr) else {
+        return false;
+    };
+    pk.verify(digest, &sig_arr, MLDSA65_BFT_CONTEXT)
+}
+
+/// Verify that `info.federation_id` matches the deterministic BLAKE3 commitment over
+/// `(threshold, guardians_total, suite_id, sorted_guardian_descriptors)` per SIP-0002 §5.1.
+pub fn verify_federation_info(info: &FederationInfo) -> WalletResult<()> {
+    let computed = compute_federation_id(
+        info.custody.threshold,
+        info.custody.guardians_total,
+        info.suite_id,
+        &info.custody.guardians,
+    )
+    .map_err(|e| WalletError::InvalidFederation(e.to_string()))?;
+    if computed != info.federation_id {
+        return Err(WalletError::InvalidFederation(format!(
+            "federation_id mismatch: info declared {}, computed {}",
+            hex::encode(info.federation_id),
+            hex::encode(computed)
+        )));
+    }
+    for g in &info.custody.guardians {
+        if g.mldsa65_pk.len() != ml_dsa_65::PK_LEN {
+            return Err(WalletError::InvalidFederation(format!(
+                "guardian {} has invalid ML-DSA-65 pubkey length {}",
+                g.guardian_id,
+                g.mldsa65_pk.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Verify at least `threshold` distinct registered guardians produced valid ML-DSA-65 signatures
+/// over the canonical `EpochAttestation` digest.
+#[allow(clippy::too_many_arguments)]
+pub fn verify_quorum_epoch_attestation(
+    info: &FederationInfo,
+    epoch_id: u64,
+    epoch_timestamp: u64,
+    tree_id: u32,
+    leaf_count: u32,
+    anchor_root: &Hash32,
+    sigs: &[GuardianSignature],
+) -> WalletResult<()> {
+    let digest = epoch_attestation_digest(
+        &info.federation_id,
+        epoch_id,
+        epoch_timestamp,
+        tree_id,
+        leaf_count,
+        anchor_root,
+    );
+    let guardian_map: BTreeMap<u8, &GuardianDescriptor> = info
+        .custody
+        .guardians
+        .iter()
+        .map(|g| (g.guardian_id, g))
+        .collect();
+
+    let mut valid_signers = BTreeSet::new();
+    for s in sigs {
+        if valid_signers.contains(&s.guardian_id) {
+            continue;
+        }
+        if let Some(desc) = guardian_map.get(&s.guardian_id) {
+            if verify_mldsa65_sig(&desc.mldsa65_pk, &digest, &s.signature) {
+                valid_signers.insert(s.guardian_id);
+            }
+        }
+    }
+    if valid_signers.len() < info.custody.threshold as usize {
+        return Err(WalletError::InvalidAttestation(format!(
+            "valid ML-DSA-65 guardian signatures {} < threshold {}",
+            valid_signers.len(),
+            info.custody.threshold
+        )));
+    }
+    Ok(())
+}
+
+/// Verify the `$M$-of-$N$` ML-DSA-65 attestation on `GET /v1/merkle/root/{tree_id}`.
+pub fn verify_merkle_root_response(
+    info: &FederationInfo,
+    resp: &MerkleRootResponse,
+) -> WalletResult<()> {
+    verify_quorum_epoch_attestation(
+        info,
+        resp.epoch_id,
+        resp.epoch_timestamp,
+        resp.tree_id,
+        resp.leaf_count,
+        &resp.anchor_root,
+        &resp.guardian_sigs,
+    )
+}
+
+/// Verify the `$M$-of-$N$` ML-DSA-65 attestation on `POST /v1/mint/xsl`.
+pub fn verify_mint_response(info: &FederationInfo, resp: &MintResponse) -> WalletResult<()> {
+    let Some(&last_idx) = resp.leaf_indices.iter().max() else {
+        return Err(WalletError::InvalidAttestation(
+            "mint response contained no leaf_indices".into(),
+        ));
+    };
+    let leaf_count = last_idx
+        .checked_add(1)
+        .ok_or_else(|| WalletError::InvalidAttestation("leaf_count overflow".into()))?;
+    verify_quorum_epoch_attestation(
+        info,
+        resp.epoch_id,
+        resp.epoch_timestamp,
+        resp.tree_id,
+        leaf_count,
+        &resp.new_root,
+        &resp.guardian_sigs,
+    )
+}
+
+/// Verify the `$M$-of-$N$` ML-DSA-65 attestation on a non-empty `POST /v1/swap` response.
+pub fn verify_swap_response(info: &FederationInfo, resp: &SwapResponse) -> WalletResult<()> {
+    if let Some(&last_idx) = resp.leaf_indices.iter().max() {
+        let leaf_count = last_idx
+            .checked_add(1)
+            .ok_or_else(|| WalletError::InvalidAttestation("leaf_count overflow".into()))?;
+        verify_quorum_epoch_attestation(
+            info,
+            resp.epoch_id,
+            resp.epoch_timestamp,
+            resp.out_tree_id,
+            leaf_count,
+            &resp.new_root,
+            &resp.guardian_sigs,
+        )?;
+    }
+    Ok(())
+}
+
+/// Verify that a `MerkleSubtreeResponse` is internally consistent with `resp.anchor_root`, and
+/// extract the full depth-28 `MerklePath` for `leaf_index` committing to `expected_cm`.
+///
+/// If `attested_root` is provided (from a verified `GET /v1/merkle/root/{tree_id}`), also
+/// verifies the subtree's `$M$-of-$N$` ML-DSA-65 attestation against the quorum!
+pub fn verify_and_extract_subtree_path(
+    info: &FederationInfo,
+    subtree: &MerkleSubtreeResponse,
+    attested_root: Option<&MerkleRootResponse>,
+    leaf_index: u32,
+    expected_cm: &Hash32,
+) -> WalletResult<MerklePath> {
+    if (subtree.bucket_height as usize) > TREE_DEPTH {
+        return Err(WalletError::InvalidSubtree(format!(
+            "bucket_height {} > TREE_DEPTH {TREE_DEPTH}",
+            subtree.bucket_height
+        )));
+    }
+    let bucket_size = 1u32 << subtree.bucket_height;
+    if subtree.leaves.len() != bucket_size as usize {
+        return Err(WalletError::InvalidSubtree(format!(
+            "subtree leaves len {} != bucket_size {bucket_size}",
+            subtree.leaves.len()
+        )));
+    }
+    let expected_upper = TREE_DEPTH - subtree.bucket_height as usize;
+    if subtree.upper_siblings.len() != expected_upper {
+        return Err(WalletError::InvalidSubtree(format!(
+            "upper_siblings len {} != expected {expected_upper}",
+            subtree.upper_siblings.len()
+        )));
+    }
+    let expected_bucket = leaf_index / bucket_size;
+    if expected_bucket != subtree.bucket_index {
+        return Err(WalletError::InvalidSubtree(format!(
+            "leaf_index {leaf_index} belongs to bucket {expected_bucket}, not {}",
+            subtree.bucket_index
+        )));
+    }
+
+    if let Some(root_resp) = attested_root {
+        verify_merkle_root_response(info, root_resp)?;
+        if root_resp.anchor_root != subtree.anchor_root {
+            return Err(WalletError::InvalidSubtree(format!(
+                "subtree anchor_root {} does not match attested root {}",
+                hex::encode(subtree.anchor_root),
+                hex::encode(root_resp.anchor_root)
+            )));
+        }
+        verify_quorum_epoch_attestation(
+            info,
+            subtree.epoch_id,
+            subtree.epoch_timestamp,
+            subtree.tree_id,
+            root_resp.leaf_count,
+            &subtree.anchor_root,
+            &subtree.guardian_sigs,
+        )?;
+    }
+
+    let local_idx = (leaf_index % bucket_size) as usize;
+    let expected_leaf_hash = merkle_leaf_hash(expected_cm);
+    if subtree.leaves[local_idx] != expected_leaf_hash {
+        return Err(WalletError::InvalidSubtree(format!(
+            "leaf {leaf_index} in bucket {} does not match expected note commitment",
+            subtree.bucket_index
+        )));
+    }
+
+    // Build bottom `bucket_height` levels locally to extract the lower sibling path.
+    let mut siblings = Vec::with_capacity(TREE_DEPTH);
+    let mut level_nodes = subtree.leaves.clone();
+    let mut cur_idx = local_idx;
+    for _ in 0..subtree.bucket_height {
+        siblings.push(level_nodes[cur_idx ^ 1]);
+        let mut next_level = Vec::with_capacity(level_nodes.len() / 2);
+        for [left, right] in level_nodes.as_chunks::<2>().0 {
+            next_level.push(merkle_node_hash(left, right));
+        }
+        level_nodes = next_level;
+        cur_idx >>= 1;
+    }
+    siblings.extend_from_slice(&subtree.upper_siblings);
+
+    let path = MerklePath { siblings };
+    if !path.verify(expected_cm, leaf_index, &subtree.anchor_root) {
+        return Err(WalletError::InvalidSubtree(
+            "reconstructed depth-28 Merkle path does not verify against anchor_root".into(),
+        ));
+    }
+    Ok(path)
+}

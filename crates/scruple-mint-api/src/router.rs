@@ -1,0 +1,613 @@
+//! Axum HTTP/JSON router exposing every SIP-0002 §6 guardian gateway endpoint backed by
+//! `Arc<FederationEngine<R, V>>`, with per-IP token-bucket rate limiting, strict JSON body
+//! limits, and parallel off-lock STARK pre-verification via `tokio::task::spawn_blocking`.
+
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::sync::Arc;
+
+use axum::extract::{ConnectInfo, DefaultBodyLimit, FromRequestParts, Path, State};
+use axum::http::request::Parts;
+use axum::http::HeaderMap;
+use axum::routing::{get, post};
+use axum::{Json, Router};
+use base64::engine::general_purpose::STANDARD as BASE64_STD;
+use base64::Engine;
+use serde::{Deserialize, Serialize};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use scruple_cash_core::{
+    compute_melt_bind_digest, compute_swap_bind_digest, parse_bech32m_for_network,
+    CheckStateRequest, CheckStateResponse, FederationInfo, MeltQuote, MeltQuoteRequest,
+    MeltRequest, MeltResponse, MeltState, MerklePathResponse, MerkleRootResponse,
+    MerkleSubtreeResponse, MintQuote, MintQuoteRequest, MintRequest, MintResponse, RestoreRequest,
+    RestoreResponse, SwapRequest, SwapResponse, BEARER_LOCK_HASH, MAX_STARK_PROOF_BYTES,
+    MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MIN_SWAP_INPUTS,
+};
+use scruple_mint_fed::{FederationEngine, ScrupleL1Rpc, StarkVerifier, SwapMeltStatement};
+
+use crate::error::{codes, ApiError, ApiJson};
+use crate::rate_limit::{IpRateLimiter, RateLimitClass, RateLimitConfig};
+
+/// Default hard HTTP JSON request body cap (`256 KiB`, comfortably above a `64 KiB` base64 STARK).
+pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
+
+/// Configuration for the HTTP/JSON gateway router.
+#[derive(Debug, Clone)]
+pub struct ApiConfig {
+    pub max_body_bytes: usize,
+    pub max_stark_proof_bytes: usize,
+    pub rate_limit: RateLimitConfig,
+    /// When `true`, extract client IP from `X-Forwarded-For` (only enable behind a trusted proxy).
+    pub trust_forwarded_for: bool,
+}
+
+impl Default for ApiConfig {
+    fn default() -> Self {
+        Self {
+            max_body_bytes: DEFAULT_MAX_BODY_BYTES,
+            max_stark_proof_bytes: MAX_STARK_PROOF_BYTES,
+            rate_limit: RateLimitConfig::default(),
+            trust_forwarded_for: false,
+        }
+    }
+}
+
+/// Shared Axum router state holding the federation engine, off-lock STARK verifier,
+/// per-IP rate limiter, and gateway configuration.
+pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
+    pub engine: Arc<FederationEngine<R, V>>,
+    pub pre_verifier: Arc<V>,
+    pub rate_limiter: Arc<IpRateLimiter>,
+    pub config: ApiConfig,
+}
+
+impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
+    fn clone(&self) -> Self {
+        Self {
+            engine: Arc::clone(&self.engine),
+            pre_verifier: Arc::clone(&self.pre_verifier),
+            rate_limiter: Arc::clone(&self.rate_limiter),
+            config: self.config.clone(),
+        }
+    }
+}
+
+impl<R: ScrupleL1Rpc, V: StarkVerifier + Default> ApiState<R, V> {
+    pub fn new(engine: Arc<FederationEngine<R, V>>, config: ApiConfig) -> Self {
+        Self::with_verifier(engine, Arc::new(V::default()), config)
+    }
+}
+
+impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
+    pub fn with_verifier(
+        engine: Arc<FederationEngine<R, V>>,
+        pre_verifier: Arc<V>,
+        config: ApiConfig,
+    ) -> Self {
+        let rate_limiter = Arc::new(IpRateLimiter::new(config.rate_limit.clone()));
+        Self {
+            engine,
+            pre_verifier,
+            rate_limiter,
+            config,
+        }
+    }
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+pub struct HealthResponse {
+    pub status: &'static str,
+}
+
+/// Build the complete SIP-0002 §6 `axum::Router`.
+pub fn build_router<R, V>(state: ApiState<R, V>) -> Router
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let max_body = state.config.max_body_bytes;
+    Router::new()
+        .route("/health", get(handle_health))
+        .route("/v1/info", get(handle_info::<R, V>))
+        .route("/v1/merkle/root/{tree_id}", get(handle_merkle_root::<R, V>))
+        .route(
+            "/v1/merkle/path/{tree_id}/{leaf_index}",
+            get(handle_merkle_path::<R, V>),
+        )
+        .route(
+            "/v1/merkle/subtree/{tree_id}/{bucket_index}",
+            get(handle_merkle_subtree::<R, V>),
+        )
+        .route(
+            "/v1/mint/quote/xsl",
+            post(handle_create_mint_quote::<R, V>),
+        )
+        .route(
+            "/v1/mint/quote/xsl/{quote_id}",
+            get(handle_get_mint_quote::<R, V>),
+        )
+        .route("/v1/mint/xsl", post(handle_mint::<R, V>))
+        .route("/v1/swap", post(handle_swap::<R, V>))
+        .route(
+            "/v1/melt/quote/xsl",
+            post(handle_create_melt_quote::<R, V>),
+        )
+        .route(
+            "/v1/melt/quote/xsl/{quote_id}",
+            get(handle_get_melt_quote::<R, V>),
+        )
+        .route("/v1/melt/xsl", post(handle_melt::<R, V>))
+        .route("/v1/checkstate", post(handle_checkstate::<R, V>))
+        .route("/v1/restore", post(handle_restore::<R, V>))
+        .layer(DefaultBodyLimit::max(max_body))
+        .with_state(state)
+}
+
+/// Serve a router on a pre-bound `TcpListener` with peer `ConnectInfo<SocketAddr>` and graceful
+/// shutdown via `shutdown_rx`.
+pub async fn serve_listener(
+    listener: TcpListener,
+    router: Router,
+    mut shutdown_rx: watch::Receiver<bool>,
+) -> std::io::Result<()> {
+    axum::serve(
+        listener,
+        router.into_make_service_with_connect_info::<SocketAddr>(),
+    )
+    .with_graceful_shutdown(async move {
+        while !*shutdown_rx.borrow() {
+            if shutdown_rx.changed().await.is_err() {
+                break;
+            }
+        }
+    })
+    .await
+}
+
+/// Optional peer socket address extractor that reads `ConnectInfo<SocketAddr>` from request
+/// extensions without failing when invoked via in-memory `Router::oneshot` tests.
+#[derive(Debug, Clone, Copy)]
+struct MaybePeerAddr(Option<SocketAddr>);
+
+impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
+    type Rejection = std::convert::Infallible;
+
+    async fn from_request_parts(parts: &mut Parts, _state: &S) -> Result<Self, Self::Rejection> {
+        let addr = parts
+            .extensions
+            .get::<ConnectInfo<SocketAddr>>()
+            .map(|ci| ci.0);
+        Ok(Self(addr))
+    }
+}
+
+fn extract_client_ip(
+    peer_addr: MaybePeerAddr,
+    headers: &HeaderMap,
+    trust_forwarded_for: bool,
+) -> IpAddr {
+    if trust_forwarded_for {
+        if let Some(val) = headers.get("x-forwarded-for").and_then(|v| v.to_str().ok()) {
+            if let Some(first) = val.split(',').next() {
+                if let Ok(ip) = first.trim().parse::<IpAddr>() {
+                    return ip;
+                }
+            }
+        }
+    }
+    peer_addr
+        .0
+        .map(|s| s.ip())
+        .unwrap_or(IpAddr::V4(Ipv4Addr::LOCALHOST))
+}
+
+fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
+    state: &ApiState<R, V>,
+    peer_addr: MaybePeerAddr,
+    headers: &HeaderMap,
+    class: RateLimitClass,
+) -> Result<(), ApiError> {
+    let ip = extract_client_ip(peer_addr, headers, state.config.trust_forwarded_for);
+    state
+        .rate_limiter
+        .check_and_consume(ip, class)
+        .map_err(|retry_secs| {
+            ApiError::rate_limited(format!(
+                "rate limit exceeded for {ip}; retry after {retry_secs}s"
+            ))
+        })
+}
+
+fn decode_and_cap_stark_proof(b64: &str, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let trimmed = b64.trim();
+    // Fast pre-check before allocating base64 decode buffer.
+    let max_b64_len = (max_bytes * 4).div_ceil(3) + 8;
+    if trimmed.len() > max_b64_len {
+        return Err(ApiError::bad_request(
+            codes::PROOF_TOO_LARGE,
+            format!("STARK proof exceeds maximum size of {max_bytes} bytes"),
+        ));
+    }
+    let decoded = BASE64_STD.decode(trimmed.as_bytes()).map_err(|e| {
+        ApiError::bad_request(codes::INVALID_REQUEST, format!("invalid stark_proof_b64: {e}"))
+    })?;
+    if decoded.is_empty() {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            "STARK proof cannot be empty",
+        ));
+    }
+    if decoded.len() > max_bytes {
+        return Err(ApiError::bad_request(
+            codes::PROOF_TOO_LARGE,
+            format!(
+                "STARK proof length {} exceeds maximum {max_bytes} bytes",
+                decoded.len()
+            ),
+        ));
+    }
+    Ok(decoded)
+}
+
+async fn handle_health() -> Json<HealthResponse> {
+    Json(HealthResponse { status: "ok" })
+}
+
+async fn handle_info<R, V>(
+    State(state): State<ApiState<R, V>>,
+) -> Result<Json<FederationInfo>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let info = tokio::task::spawn_blocking(move || engine.info())
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(info))
+}
+
+async fn handle_merkle_root<R, V>(
+    State(state): State<ApiState<R, V>>,
+    Path(tree_id): Path<u32>,
+) -> Result<Json<MerkleRootResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.merkle_root(tree_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_merkle_path<R, V>(
+    State(state): State<ApiState<R, V>>,
+    Path((tree_id, leaf_index)): Path<(u32, u32)>,
+) -> Result<Json<MerklePathResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.merkle_path(tree_id, leaf_index))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_merkle_subtree<R, V>(
+    State(state): State<ApiState<R, V>>,
+    Path((tree_id, bucket_index)): Path<(u32, u32)>,
+) -> Result<Json<MerkleSubtreeResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.merkle_subtree(tree_id, bucket_index))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_create_mint_quote<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<MintQuoteRequest>,
+) -> Result<Json<MintQuote>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    let engine = Arc::clone(&state.engine);
+    let quote = tokio::task::spawn_blocking(move || engine.create_mint_quote(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(quote))
+}
+
+async fn handle_get_mint_quote<R, V>(
+    State(state): State<ApiState<R, V>>,
+    Path(quote_id): Path<String>,
+) -> Result<Json<MintQuote>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let quote = tokio::task::spawn_blocking(move || engine.get_mint_quote(&quote_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(quote))
+}
+
+async fn handle_mint<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<MintRequest>,
+) -> Result<Json<MintResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.mint(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_swap<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<SwapRequest>,
+) -> Result<Json<SwapResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::SwapOrMelt)?;
+
+    // 1. Early size-cap & structural rejection BEFORE off-lock STARK verification or engine entry.
+    if req.nullifiers.len() < MIN_SWAP_INPUTS || req.nullifiers.len() > MAX_SWAP_INPUTS {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!(
+                "nullifier count {} out of range {MIN_SWAP_INPUTS}..={MAX_SWAP_INPUTS}",
+                req.nullifiers.len()
+            ),
+        ));
+    }
+    if req.out_commitments.len() > MAX_SWAP_OUTPUTS {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!(
+                "out_commitments count {} exceeds max {MAX_SWAP_OUTPUTS}",
+                req.out_commitments.len()
+            ),
+        ));
+    }
+    if req.in_lock_hashes.len() != req.nullifiers.len() {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            "in_lock_hashes length must equal nullifiers length",
+        ));
+    }
+    let proof_bytes =
+        decode_and_cap_stark_proof(&req.stark_proof_b64, state.config.max_stark_proof_bytes)?;
+    let expected_bind = compute_swap_bind_digest(&req.request_id, &req.recovery_hints);
+    if req.bind_digest != expected_bind {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            "bind_digest does not match canonical swap request payload",
+        ));
+    }
+
+    // 2. Parallel off-lock STARK pre-verification on blocking worker pool BEFORE calling `engine.swap`.
+    let statement = SwapMeltStatement {
+        federation_id: state.engine.federation_id(),
+        in_tree_id: req.in_tree_id,
+        out_tree_id: req.out_tree_id,
+        anchor_root: req.anchor_root,
+        nullifiers: req.nullifiers.clone(),
+        out_commitments: req.out_commitments.clone(),
+        in_lock_hashes: req.in_lock_hashes.clone(),
+        melt_amount: 0,
+        fee: req.fee,
+        bind_digest: req.bind_digest,
+    };
+    let verifier = Arc::clone(&state.pre_verifier);
+    tokio::task::spawn_blocking(move || verifier.verify_swap_melt(&statement, &proof_bytes))
+        .await
+        .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
+
+    // 3. Submit pre-verified request into BFT FederationEngine.
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.swap(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_create_melt_quote<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<MeltQuoteRequest>,
+) -> Result<Json<MeltQuote>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::Quote)?;
+    let engine = Arc::clone(&state.engine);
+    let quote = tokio::task::spawn_blocking(move || engine.create_melt_quote(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(quote))
+}
+
+async fn handle_get_melt_quote<R, V>(
+    State(state): State<ApiState<R, V>>,
+    Path(quote_id): Path<String>,
+) -> Result<Json<MeltQuote>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let engine = Arc::clone(&state.engine);
+    let quote = tokio::task::spawn_blocking(move || engine.get_melt_quote(&quote_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(quote))
+}
+
+async fn handle_melt<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<MeltRequest>,
+) -> Result<Json<MeltResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::SwapOrMelt)?;
+
+    // 1. Early size-cap & structural check before touching engine state.
+    if req.nullifiers.len() < MIN_SWAP_INPUTS || req.nullifiers.len() > MAX_SWAP_INPUTS {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!(
+                "nullifier count {} out of range {MIN_SWAP_INPUTS}..={MAX_SWAP_INPUTS}",
+                req.nullifiers.len()
+            ),
+        ));
+    }
+    if req.out_commitments.len() > MAX_SWAP_OUTPUTS {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            format!(
+                "out_commitments count {} exceeds max {MAX_SWAP_OUTPUTS}",
+                req.out_commitments.len()
+            ),
+        ));
+    }
+    if req.in_lock_hashes.len() != req.nullifiers.len() {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            "in_lock_hashes length must equal nullifiers length",
+        ));
+    }
+    let proof_bytes =
+        decode_and_cap_stark_proof(&req.stark_proof_b64, state.config.max_stark_proof_bytes)?;
+
+    // 2. Fetch melt quote snapshot; for fresh UNPAID quotes, validate `bind_digest` and run
+    //    parallel off-lock STARK pre-verification BEFORE calling `engine.melt`.
+    let quote_id = req.quote_id.clone();
+    let engine_lookup = Arc::clone(&state.engine);
+    let quote_res = tokio::task::spawn_blocking(move || engine_lookup.get_melt_quote(&quote_id))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?;
+
+    if let Ok(quote) = quote_res {
+        if quote.state == MeltState::Unpaid {
+            let (addr_ver, addr_hash) =
+                parse_bech32m_for_network(&quote.address, state.engine.network()).map_err(|e| {
+                    ApiError::bad_request(codes::INVALID_REQUEST, format!("quote address: {e}"))
+                })?;
+            let refund_note_id = req.refund_note_id.unwrap_or([0u8; 32]);
+            let refund_lock_hash = req.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
+            let expected_bind = compute_melt_bind_digest(
+                &req.request_id,
+                &req.quote_id,
+                addr_ver,
+                &addr_hash,
+                quote.amount_grains,
+                &refund_note_id,
+                &refund_lock_hash,
+                &req.recovery_hints,
+            );
+            if req.bind_digest != expected_bind {
+                return Err(ApiError::bad_request(
+                    codes::INVALID_REQUEST,
+                    "bind_digest does not match canonical melt request payload",
+                ));
+            }
+            let melt_amount = quote
+                .amount_grains
+                .checked_add(quote.fee_reserve_grains)
+                .ok_or_else(|| {
+                    ApiError::bad_request(codes::INVALID_REQUEST, "melt_amount overflow")
+                })?;
+
+            let statement = SwapMeltStatement {
+                federation_id: state.engine.federation_id(),
+                in_tree_id: req.in_tree_id,
+                out_tree_id: req.out_tree_id,
+                anchor_root: req.anchor_root,
+                nullifiers: req.nullifiers.clone(),
+                out_commitments: req.out_commitments.clone(),
+                in_lock_hashes: req.in_lock_hashes.clone(),
+                melt_amount,
+                fee: req.fee,
+                bind_digest: req.bind_digest,
+            };
+            let verifier = Arc::clone(&state.pre_verifier);
+            tokio::task::spawn_blocking(move || verifier.verify_swap_melt(&statement, &proof_bytes))
+                .await
+                .map_err(|e| ApiError::internal(format!("STARK pre-verify join error: {e}")))??;
+        }
+    }
+
+    // 3. Commit via BFT FederationEngine (handles idempotency, conflict, PENDING lock).
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.melt(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_checkstate<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<CheckStateRequest>,
+) -> Result<Json<CheckStateResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::RestoreOrCheck)?;
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.check_state(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}
+
+async fn handle_restore<R, V>(
+    State(state): State<ApiState<R, V>>,
+    connect_info: MaybePeerAddr,
+    headers: HeaderMap,
+    ApiJson(req): ApiJson<RestoreRequest>,
+) -> Result<Json<RestoreResponse>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    enforce_rate_limit(&state, connect_info, &headers, RateLimitClass::RestoreOrCheck)?;
+    let engine = Arc::clone(&state.engine);
+    let resp = tokio::task::spawn_blocking(move || engine.restore(req))
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(resp))
+}

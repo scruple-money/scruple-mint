@@ -1,0 +1,352 @@
+//! `scruple-mint` — SIP-0002 Post-Quantum Federated eCash Mint Gateway Daemon & Admin CLI.
+
+use std::fs;
+use std::net::SocketAddr;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+use std::time::Duration;
+
+use clap::{Parser, Subcommand, ValueEnum};
+use tokio::net::TcpListener;
+use tokio::sync::watch;
+
+use scruple_cash_core::{CustodyMode, Network};
+use scruple_mint_api::{
+    build_router, init_federation_dir, load_federation_engine, serve_listener,
+    spawn_background_tasks, ApiConfig, ApiState, BackgroundTaskConfig, InitFederationParams,
+    PolicyOverrides, FEDERATION_CONFIG_FILE,
+};
+use scruple_mint_fed::{HttpScrupleL1Rpc, ScrupleCashZkVerifier};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliNetwork {
+    Devnet,
+    Testnet,
+    Mainnet,
+}
+
+impl From<CliNetwork> for Network {
+    fn from(n: CliNetwork) -> Self {
+        match n {
+            CliNetwork::Devnet => Network::Devnet,
+            CliNetwork::Testnet => Network::Testnet,
+            CliNetwork::Mainnet => Network::Mainnet,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+enum CliMode {
+    Single,
+    Federated,
+}
+
+impl From<CliMode> for CustodyMode {
+    fn from(m: CliMode) -> Self {
+        match m {
+            CliMode::Single => CustodyMode::SingleNodeDev,
+            CliMode::Federated => CustodyMode::FederatedXsl2Tiered,
+        }
+    }
+}
+
+#[derive(Debug, Parser)]
+#[command(
+    name = "scruple-mint",
+    version,
+    about = "SIP-0002 Post-Quantum Federated Scruple eCash Mint Daemon"
+)]
+struct Cli {
+    /// Scruple L1 network (devnet, testnet, mainnet).
+    #[arg(long, value_enum, default_value_t = CliNetwork::Devnet, global = true)]
+    network: CliNetwork,
+
+    /// Scruple L1 full-node JSON-RPC URL (e.g. http://127.0.0.1:18332).
+    #[arg(long, global = true)]
+    rpc_url: Option<String>,
+
+    /// Scruple L1 RPC cookie file path or raw cookie token.
+    #[arg(long, global = true)]
+    rpc_cookie: Option<String>,
+
+    /// Persistent data directory for federation config, guardian keys, and redb state.
+    #[arg(long, default_value = "./scruple-mint-data", global = true)]
+    data_dir: PathBuf,
+
+    /// HTTP listen bind address (host:port).
+    #[arg(long, default_value = "127.0.0.1:3338", global = true)]
+    bind: SocketAddr,
+
+    /// Custody mode: single (1-of-1 dev) or federated (M-of-N Hot/Cold xsl2:).
+    #[arg(long, value_enum, default_value_t = CliMode::Single, global = true)]
+    mode: CliMode,
+
+    /// Total number of guardians N (<= 15). Defaults to 1 in single mode or 4 in federated mode.
+    #[arg(long, global = true)]
+    guardians: Option<u8>,
+
+    /// Quorum threshold M (1..=N). Defaults to 1 in single mode or 3 in federated mode.
+    #[arg(long, global = true)]
+    threshold: Option<u8>,
+
+    /// Hot Payout Pool target cap in grains (default 500 XSL = 50,000,000,000 grains).
+    #[arg(long, default_value_t = 50_000_000_000, global = true)]
+    hot_cap: u64,
+
+    /// Isolated Hot Signer rolling 1-hour outflow limit in grains.
+    #[arg(long, default_value_t = 5_000_000_000, global = true)]
+    hourly_limit: u64,
+
+    /// Isolated Hot Signer rolling 24-hour outflow limit in grains.
+    #[arg(long, default_value_t = 25_000_000_000, global = true)]
+    daily_limit: u64,
+
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Debug, Subcommand)]
+enum Commands {
+    /// Initialize a new federation configuration, ML-DSA-65 BFT keys, pre-derived Cold xsl2: pubkeys, and redb database.
+    InitFederation {
+        /// Public base URL advertised in /v1/info (defaults to http://<bind>).
+        #[arg(long)]
+        public_url: Option<String>,
+        /// Number of pre-derived Cold Reserve deposit pubkey slots to generate.
+        #[arg(long, default_value_t = 64)]
+        cold_pool_size: u32,
+    },
+    /// Export an air-gapped Cold Reserve -> Hot Payout Pool refill PartialTx (JSON + xslms1:p: QR).
+    ExportRefill {
+        /// Amount in grains to transfer from Cold Reserve Vault into Hot Payout Pool.
+        #[arg(long)]
+        amount: u64,
+        /// Optional file path to write the full JSON export.
+        #[arg(long)]
+        out: Option<PathBuf>,
+        /// Skip calling tick_l1_sync before exporting (use cached vault UTXOs only).
+        #[arg(long, default_value_t = false)]
+        skip_sync: bool,
+    },
+    /// Start the HTTP/JSON guardian gateway server and background L1 sync / melt batch tasks.
+    Serve {
+        /// Interval in seconds between background L1 deposit/confirmation sync ticks.
+        #[arg(long, default_value_t = 10)]
+        l1_sync_interval_secs: u64,
+        /// Interval in seconds between background batched L1 melt payout ticks.
+        #[arg(long, default_value_t = 120)]
+        melt_batch_interval_secs: u64,
+        /// Trust X-Forwarded-For headers for per-IP rate limiting (enable only behind a trusted proxy).
+        #[arg(long, default_value_t = false)]
+        trust_forwarded_for: bool,
+        /// Automatically initialize a fresh data-dir if federation.json does not yet exist.
+        #[arg(long, default_value_t = false)]
+        auto_init: bool,
+    },
+    /// Print local federation info and solvency snapshot from --data-dir.
+    Status,
+}
+
+fn resolve_rpc_url(cli: &Cli, network: Network) -> String {
+    cli.rpc_url
+        .clone()
+        .unwrap_or_else(|| format!("http://127.0.0.1:{}", network.params().default_rpc_port))
+}
+
+fn resolve_rpc_cookie(raw: Option<&str>) -> Option<String> {
+    let val = raw?.trim();
+    if val.is_empty() {
+        return None;
+    }
+    let path = Path::new(val);
+    if path.is_file() {
+        fs::read_to_string(path).ok().map(|s| s.trim().to_string())
+    } else {
+        Some(val.to_string())
+    }
+}
+
+fn resolve_quorum(cli: &Cli) -> (u8, u8) {
+    match cli.mode {
+        CliMode::Single => (cli.threshold.unwrap_or(1), cli.guardians.unwrap_or(1)),
+        CliMode::Federated => {
+            let n = cli.guardians.unwrap_or(4);
+            let default_m = ((n as usize * 2) / 3 + 1).min(n as usize) as u8;
+            let m = cli.threshold.unwrap_or(default_m);
+            (m, n)
+        }
+    }
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    let cli = Cli::parse();
+    if let Err(err) = run(cli).await {
+        eprintln!("error: {err}");
+        return ExitCode::FAILURE;
+    }
+    ExitCode::SUCCESS
+}
+
+async fn run(cli: Cli) -> Result<(), String> {
+    let network: Network = cli.network.into();
+    let rpc_url = resolve_rpc_url(&cli, network);
+    let rpc_cookie = resolve_rpc_cookie(cli.rpc_cookie.as_deref());
+
+    match &cli.command {
+        Commands::InitFederation {
+            public_url,
+            cold_pool_size,
+        } => {
+            let (threshold, guardians_total) = resolve_quorum(&cli);
+            let base_url = public_url
+                .clone()
+                .unwrap_or_else(|| format!("http://{}", cli.bind));
+            let output = init_federation_dir(
+                &cli.data_dir,
+                InitFederationParams {
+                    network,
+                    mode: cli.mode.into(),
+                    threshold,
+                    guardians_total,
+                    base_url,
+                    hot_pool_cap_grains: cli.hot_cap,
+                    hot_hourly_rate_limit_grains: cli.hourly_limit,
+                    hot_daily_rate_limit_grains: cli.daily_limit,
+                    cold_pool_size: *cold_pool_size,
+                },
+            )
+            .map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&output).map_err(|e| e.to_string())?;
+            println!("{json}");
+            eprintln!(
+                "NOTE: Back up cold_master_seeds_once_hex offline immediately; cold private seeds were NOT saved to {}.",
+                cli.data_dir.display()
+            );
+            Ok(())
+        }
+        Commands::ExportRefill {
+            amount,
+            out,
+            skip_sync,
+        } => {
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            if !*skip_sync {
+                if let Err(e) = engine.tick_l1_sync() {
+                    eprintln!("warning: tick_l1_sync failed before export-refill: {e}");
+                }
+            }
+            let export = engine
+                .export_cold_refill(*amount)
+                .map_err(|e| e.to_string())?;
+            let json = serde_json::to_string_pretty(&export).map_err(|e| e.to_string())?;
+            if let Some(out_path) = out {
+                fs::write(out_path, &json).map_err(|e| e.to_string())?;
+                println!("wrote refill export to {}", out_path.display());
+                println!("xslms_qr: {}", export.xslms_qr);
+            } else {
+                println!("{json}");
+            }
+            Ok(())
+        }
+        Commands::Status => {
+            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
+                .map_err(|e| e.to_string())?;
+            let info = engine.info().map_err(|e| e.to_string())?;
+            let solvency = engine.solvency_snapshot().map_err(|e| e.to_string())?;
+            let payload = serde_json::json!({
+                "info": info,
+                "solvency": solvency,
+            });
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&payload).map_err(|e| e.to_string())?
+            );
+            Ok(())
+        }
+        Commands::Serve {
+            l1_sync_interval_secs,
+            melt_batch_interval_secs,
+            trust_forwarded_for,
+            auto_init,
+        } => {
+            if *auto_init && !cli.data_dir.join(FEDERATION_CONFIG_FILE).exists() {
+                let (threshold, guardians_total) = resolve_quorum(&cli);
+                let _ = init_federation_dir(
+                    &cli.data_dir,
+                    InitFederationParams {
+                        network,
+                        mode: cli.mode.into(),
+                        threshold,
+                        guardians_total,
+                        base_url: format!("http://{}", cli.bind),
+                        hot_pool_cap_grains: cli.hot_cap,
+                        hot_hourly_rate_limit_grains: cli.hourly_limit,
+                        hot_daily_rate_limit_grains: cli.daily_limit,
+                        cold_pool_size: 64,
+                    },
+                )
+                .map_err(|e| e.to_string())?;
+            }
+
+            let rpc = HttpScrupleL1Rpc::new(rpc_url.clone(), rpc_cookie);
+            let overrides = PolicyOverrides {
+                hot_pool_cap_grains: Some(cli.hot_cap),
+                hot_hourly_rate_limit_grains: Some(cli.hourly_limit),
+                hot_daily_rate_limit_grains: Some(cli.daily_limit),
+            };
+            let engine = Arc::new(
+                load_federation_engine(&cli.data_dir, rpc, Some(network), Some(overrides))
+                    .map_err(|e| e.to_string())?,
+            );
+
+            let api_cfg = ApiConfig {
+                trust_forwarded_for: *trust_forwarded_for,
+                ..ApiConfig::default()
+            };
+            let state = ApiState::<HttpScrupleL1Rpc, ScrupleCashZkVerifier>::new(
+                Arc::clone(&engine),
+                api_cfg,
+            );
+            let router = build_router(state);
+
+            let (shutdown_tx, shutdown_rx) = watch::channel(false);
+            let bg = spawn_background_tasks(
+                Arc::clone(&engine),
+                BackgroundTaskConfig {
+                    l1_sync_interval: Duration::from_secs(*l1_sync_interval_secs),
+                    melt_batch_interval: Duration::from_secs(*melt_batch_interval_secs),
+                },
+                shutdown_rx.clone(),
+            );
+
+            let listener = TcpListener::bind(cli.bind)
+                .await
+                .map_err(|e| format!("failed to bind {}: {e}", cli.bind))?;
+            let bound = listener.local_addr().map_err(|e| e.to_string())?;
+            eprintln!(
+                "[scruple-mint] serving federation {} ({network}) on http://{bound} (L1 RPC: {rpc_url})",
+                hex::encode(engine.federation_id())
+            );
+
+            let sig_tx = shutdown_tx.clone();
+            tokio::spawn(async move {
+                if tokio::signal::ctrl_c().await.is_ok() {
+                    eprintln!("[scruple-mint] received shutdown signal, draining...");
+                    let _ = sig_tx.send(true);
+                }
+            });
+
+            let serve_res = serve_listener(listener, router, shutdown_rx)
+                .await
+                .map_err(|e| e.to_string());
+            let _ = shutdown_tx.send(true);
+            bg.join().await;
+            serve_res
+        }
+    }
+}

@@ -1,0 +1,22 @@
+[package]
+name = "scruple-cash-core"
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+description = "Core post-quantum primitives, Bech32m addresses, Merkle trees, locks, scashA codec, BIP-39 recovery, and protocol types for SIP-0002 Scruple eCash"
+
+[dependencies]
+base64.workspace = true
+bip39.workspace = true
+blake3.workspace = true
+chacha20poly1305.workspace = true
+hex.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sqisign-rs.workspace = true
+sqisign-verify.workspace = true
+thiserror.workspace = true
+zeroize.workspace = true
