@@ -1064,8 +1064,8 @@ impl Air for SwapMeltAir {
         }
 
         // 6. Per-output public commitment assertions: out_commitments[j]
-        for j in 0..k_out {
-            let out_cm_words = bytes32_to_words(&p.out_commitments[j]);
+        for (j, out_cm) in p.out_commitments.iter().enumerate() {
+            let out_cm_words = bytes32_to_words(out_cm);
             let out1_row = (k_in * SLOTS_PER_INPUT + j * SLOTS_PER_OUTPUT + 1) * SLOT_LEN + 232;
             for (w, &cw) in out_cm_words.iter().enumerate() {
                 a.push(Assertion::single(

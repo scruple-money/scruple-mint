@@ -4,7 +4,6 @@ use scruple_cash_core::crypto::{
     compute_commitment, compute_note_id, compute_nullifier, merkle_leaf_hash, merkle_node_hash,
 };
 use scruple_cash_core::merkle::verify_merkle_path;
-use scruple_cash_core::params::TREE_DEPTH;
 use winterfell::{
     math::{fields::f64::BaseElement, FieldElement},
     TraceTable,
@@ -363,9 +362,8 @@ pub fn build_swap_melt_trace(
 
         // 7..62. 28 Merkle levels
         let mut cur_node = merkle_leaf_hash(&cm);
-        for lvl in 0..TREE_DEPTH {
+        for (lvl, &sibling) in inp.merkle_path.iter().enumerate() {
             let dir_bit = (inp.leaf_index >> lvl) & 1;
-            let sibling = inp.merkle_path[lvl];
             let cur_w = bytes32_to_words(&cur_node);
             let sib_w = bytes32_to_words(&sibling);
             let (left_w, right_w) = if dir_bit == 0 {

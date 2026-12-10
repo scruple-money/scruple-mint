@@ -176,8 +176,8 @@ pub fn cm_b0_public_prefix(fed_id: &Hash32, tree_id: u32) -> ([u32; 13], u32) {
     buf[19..51].copy_from_slice(fed_id);
     buf[51..55].copy_from_slice(&tree_id.to_le_bytes());
     let mut words = [0u32; 13];
-    for i in 0..13 {
-        words[i] = u32::from_le_bytes([buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]]);
+    for (dst, chunk) in words.iter_mut().zip(buf.as_chunks::<4>().0.iter()) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     let w13_lo24 = u32::from_le_bytes([buf[52], buf[53], buf[54], 0]);
     (words, w13_lo24)
@@ -191,8 +191,8 @@ pub fn nf_b0_public_prefix(fed_id: &Hash32, in_tree_id: u32) -> ([u32; 13], u32)
     buf[19..51].copy_from_slice(fed_id);
     buf[51..55].copy_from_slice(&in_tree_id.to_le_bytes());
     let mut words = [0u32; 13];
-    for i in 0..13 {
-        words[i] = u32::from_le_bytes([buf[4 * i], buf[4 * i + 1], buf[4 * i + 2], buf[4 * i + 3]]);
+    for (dst, chunk) in words.iter_mut().zip(buf.as_chunks::<4>().0.iter()) {
+        *dst = u32::from_le_bytes(*chunk);
     }
     let w13_lo24 = u32::from_le_bytes([buf[52], buf[53], buf[54], 0]);
     (words, w13_lo24)
@@ -211,8 +211,8 @@ pub fn compress_block(cv_in: [u32; 8], m: [u32; 16], block_len: u32, flags: u32)
         v[q.z] = (v[q.z] ^ v[q.x]).rotate_right(q.rot);
     }
     let mut out = [0u32; 8];
-    for i in 0..8 {
-        out[i] = v[i] ^ v[i + 8];
+    for (i, dst) in out.iter_mut().enumerate() {
+        *dst = v[i] ^ v[i + 8];
     }
     out
 }
