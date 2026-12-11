@@ -1,6 +1,6 @@
 # scruple-mint
 
-[![Status: Highly Experimental (Testnet Only)](https://img.shields.io/badge/status-Highly%20Experimental%20(Testnet%20Only)-red.svg)](#)
+[![Status: Experimental (Mainnet Available)](https://img.shields.io/badge/status-Experimental%20(Mainnet%20Available)-orange.svg)](#)
 [![CI](https://github.com/scruple-money/scruple-mint/actions/workflows/ci.yml/badge.svg)](https://github.com/scruple-money/scruple-mint/actions/workflows/ci.yml)
 [![License: MIT](https://img.shields.io/badge/license-MIT-blue.svg)](LICENSE)
 [![100% Pure Rust](https://img.shields.io/badge/Rust-100%25%20Pure%20Rust-orange.svg)](#)
@@ -9,12 +9,12 @@
 
 **100% pure-Rust, 100% post-quantum federated eCash mint and multi-federation wallet stack for [Scruple (`XSL` / `℈`)](https://github.com/scruple-money/scruple)**, implementing **[SIP-0002 v1.1](https://github.com/scruple-money/sips/blob/master/sip-0002.md)** directly over unmodified Scruple L1 (`xsl2:` M-of-N SQIsign multisig) settlement.
 
-> [!CAUTION]
-> **HIGHLY EXPERIMENTAL, UNAUDITED SOFTWARE — DEVNET & TESTNET ONLY!**
+> [!WARNING]
+> **EXPERIMENTAL, UNAUDITED SOFTWARE — USE WITH CAUTION ON MAINNET!**
 >
-> `scruple-mint` is an early experimental reference implementation of SIP-0002. Its STARK AIR circuit, distributed BFT state machine, `xsl2:` vault management, and wallet have **NOT** undergone independent cryptographic or security audits.
+> `scruple-mint` is available for Scruple **Mainnet (`--network mainnet`)**, **Testnet (`--network testnet`)**, and **Devnet (`--network devnet`)**, but its STARK AIR circuit, distributed BFT state machine, `xsl2:` vault management, and wallet have **NOT** yet undergone independent cryptographic or security audits.
 >
-> **DO NOT deposit, custody, or risk real Mainnet `XSL` with this software.** Use **ONLY** on Scruple `devnet` or `testnet` until extensive real-world testing and independent cryptographic & security audits are completed.
+> **There is real risk of loss of funds.** On Mainnet, run true multi-server distributed BFT federations (`init-guardian` -> `assemble-federation` -> `serve --peer-bind ...`), configure conservative `--hot-cap`, `--hourly-limit`, `--daily-limit`, and wallet soft balance caps, and never deposit or custody more `XSL` than you are willing to lose.
 >
 > **v0.2 Multi-Server Distributed BFT:** `scruple-mint` now supports true multi-server distributed `3M > 2N` BFT consensus (`init-guardian` -> `assemble-federation` -> `serve --peer-bind ...`), where each guardian server holds **only its own single Hot SQIsign + ML-DSA-65 key** (zero Cold seeds on any server), runs 2-phase ML-DSA-65 `Prepare`/`Commit`/`CommitQc` consensus with durable equivocation locks, view-change failover, automatic `/internal/v1/bft/log` catch-up, independent per-guardian L1 deposit/confirmation consensus, and distributed `M-of-N` partial SQIsign `xsl2:` melt signing. See [`docs/MULTI_SERVER_FEDERATION.md`](docs/MULTI_SERVER_FEDERATION.md) for the full multi-server operator guide.
 
@@ -94,7 +94,7 @@ Measured in release mode (`cargo test --release -p scruple-cash-zk -- --nocaptur
 
 ---
 
-## Quickstart (Devnet & Testnet Only)
+## Quickstart (Devnet, Testnet & Mainnet)
 
 Build optimized release binaries (`target/release/scruple-mint` and `target/release/scruple-cash`):
 
@@ -163,9 +163,9 @@ Run an end-to-end flow with `scruple-cash` on `devnet`:
   restore --mnemonic "word1 word2 ... word24" --federations http://127.0.0.1:3338
 ```
 
-### 2. Public Testnet (`txsl1...`, L1 RPC default `127.0.0.1:28332`)
+### 2. Mainnet (`xsl1...`, RPC `127.0.0.1:18332`) & Testnet (`txsl1...`, RPC `127.0.0.1:28332`)
 
-> **Running across 4–7 independent servers?** Follow the step-by-step [**Multi-Server Distributed BFT Operator Guide (`docs/MULTI_SERVER_FEDERATION.md`)**](docs/MULTI_SERVER_FEDERATION.md) (`init-guardian` -> `assemble-federation` -> `serve --peer-bind <WIREGUARD_IP>:8081`).
+> **Deploying on Mainnet or across 4–7+ independent servers?** Follow the step-by-step [**Multi-Server Distributed BFT Operator Guide (`docs/MULTI_SERVER_FEDERATION.md`)**](docs/MULTI_SERVER_FEDERATION.md) (`init-guardian` -> `assemble-federation` -> `serve --peer-bind <WIREGUARD_IP>:8081`) with `--network mainnet` (or `--network testnet`). Never use single-host `init-federation` for a production Mainnet federation.
 
 For a quick single-host Testnet sandbox (`3-of-4` tiered Hot/Cold `txsl1z...`, cold seeds never written to online disk; air-gapped refills export `xslms1:p:` QR payloads compatible with Scruple's offline multisig signer):
 
@@ -201,7 +201,7 @@ For a quick single-host Testnet sandbox (`3-of-4` tiered Hot/Cold `txsl1z...`, c
   join https://g1.testnet.example.com https://g2.testnet.example.com https://g3.testnet.example.com https://g4.testnet.example.com
 ```
 
-### 3. Post-Quantum Cross-Federation HTLC Swaps (Devnet / Testnet)
+### 3. Post-Quantum Cross-Federation HTLC Swaps
 
 ```bash
 # Receiver generates a BLAKE3 HTLC invoice (saves 32-byte preimage locally)

@@ -3,7 +3,7 @@
 Thank you for your interest in contributing to **`scruple-mint`**, the 100% pure-Rust, 100% post-quantum reference implementation of [SIP-0002](https://github.com/scruple-money/sips/blob/master/sip-0002.md) for Scruple (`XSL` / `℈`).
 
 > [!NOTE]
-> `scruple-mint` is currently **highly experimental (Devnet/Testnet only)**. Adversarial reviews, STARK circuit audits, fuzzing, and state-machine hardening contributions are especially welcome.
+> `scruple-mint` is available for Mainnet, Testnet, and Devnet, but remains **experimental and unaudited**. Adversarial reviews, STARK circuit audits, fuzzing, and state-machine hardening contributions are especially welcome.
 
 ---
 

@@ -1,9 +1,11 @@
 # Multi-Server Distributed BFT Federation Operator Guide (`v0.2`)
 
-> [!CAUTION]
-> **HIGHLY EXPERIMENTAL, UNAUDITED SOFTWARE — DEVNET & TESTNET ONLY!**
+> [!WARNING]
+> **EXPERIMENTAL, UNAUDITED SOFTWARE — USE WITH CAUTION ON MAINNET!**
 >
-> `scruple-mint` v0.2 implements true multi-server distributed BFT consensus and single-key partial `xsl2:` multisig signing, but has **NOT** yet undergone independent cryptographic or security audits. Run multi-server federations **ONLY on `--network testnet` or `--network devnet`**. **DO NOT** deposit or custody real Mainnet `XSL`.
+> `scruple-mint` v0.2 supports true multi-server distributed BFT consensus and single-key partial `xsl2:` multisig signing on **Scruple Mainnet (`--network mainnet`)**, **Testnet (`--network testnet`)**, and **Devnet (`--network devnet`)**, but has **NOT** yet undergone independent cryptographic or security audits.
+>
+> **There is real risk of loss of funds.** When operating on Mainnet, enforce conservative `--hot-cap`, `--hourly-limit`, and `--daily-limit` guardrails, keep Cold Reserve seeds strictly air-gapped, and do not custody more `XSL` than operators and users are willing to risk.
 
 This guide walks **4 to 7 independent guardian operators** (`3-of-4` for `f = 1` or `5-of-7` for `f = 2`, strictly enforcing **`3M > 2N`**) through deploying a true multi-server Scruple eCash federation where:
 
@@ -17,7 +19,7 @@ This guide walks **4 to 7 independent guardian operators** (`3-of-4` for `f = 1`
 ## Network Topology & Prerequisites
 
 Each guardian server needs:
-1. A local synced **Scruple Testnet full node** (`scruple node --network testnet --rpc 127.0.0.1:28332`).
+1. A local synced **Scruple L1 full node** (Mainnet: `scruple node --rpc 127.0.0.1:18332`; Testnet: `scruple node --network testnet --rpc 127.0.0.1:28332`).
 2. The compiled release binary (`cargo build --release --bin scruple-mint`).
 3. Two network interfaces:
    - **Public client endpoint (`--bind 127.0.0.1:8080`):** Fronted by **Cloudflare Tunnel**, **Caddy**, or **Nginx** terminating HTTPS (TLS 1.3). Serves `/`, `/v1/*`, and `/v1/reserves` to `scruple-cash` wallets and browsers.
@@ -40,17 +42,17 @@ Each guardian server needs:
 
 Agree out-of-band on each operator's unique `--guardian-id` (`1..=N` or `0..=N-1`), `--cold-hd-count`, and `--hot-hd-count` (use matching HD pool sizes across all operators, e.g., `256` or `1000`).
 
-**Each operator runs `init-guardian` privately on their own server.** Example for a `3-of-4` Testnet federation (`10.10.0.1`..`10.10.0.4` on WireGuard):
+**Each operator runs `init-guardian` privately on their own server.** Example for a `3-of-4` Mainnet federation (`10.10.0.1`..`10.10.0.4` on WireGuard; swap `--network mainnet` -> `--network testnet`, RPC port `18332` -> `28332`, and your testnet RPC cookie path when staging on Testnet):
 
 ### Guardian 1 (`10.10.0.1`)
 ```bash
 ./target/release/scruple-mint \
-  --network testnet \
+  --network mainnet \
   --data-dir /var/lib/scruple-mint/g1 \
   init-guardian \
   --guardian-id 1 \
   --name "guardian-alpha" \
-  --api-url https://g1.testnet.example.com \
+  --api-url https://g1.example.com \
   --peer-url http://10.10.0.1:8081 \
   --cold-hd-count 256 \
   --hot-hd-count 256 \
@@ -60,12 +62,12 @@ Agree out-of-band on each operator's unique `--guardian-id` (`1..=N` or `0..=N-1
 ### Guardian 2 (`10.10.0.2`)
 ```bash
 ./target/release/scruple-mint \
-  --network testnet \
+  --network mainnet \
   --data-dir /var/lib/scruple-mint/g2 \
   init-guardian \
   --guardian-id 2 \
   --name "guardian-beta" \
-  --api-url https://g2.testnet.example.com \
+  --api-url https://g2.example.com \
   --peer-url http://10.10.0.2:8081 \
   --cold-hd-count 256 \
   --hot-hd-count 256 \
@@ -91,7 +93,7 @@ Once every operator has all `N` public bundle files (`guardian-public-1.json` ..
 ```bash
 # Run on Guardian 1 (replace --data-dir with /var/lib/scruple-mint/g2..g4 on each peer)
 ./target/release/scruple-mint \
-  --network testnet \
+  --network mainnet \
   --data-dir /var/lib/scruple-mint/g1 \
   --threshold 3 \
   --hot-cap 50000000000 \
@@ -108,8 +110,8 @@ Once every operator has all `N` public bundle files (`guardian-public-1.json` ..
 **Out-of-Band Verification (Mandatory Before Starting):**
 `assemble-federation` validates `3M > 2N`, validates every guardian's SQIsign supersingular curves and unique IDs, checks that `<data-dir>/local_guardian_key.json` matches one of the bundles, writes `<data-dir>/federation.json` (`"distributed": true`), and prints:
 - `federation_id`
-- `cold_vault_address` (`txsl1z...`)
-- `hot_pool_address` (`txsl1z...`)
+- `cold_vault_address` (`xsl1z...` on Mainnet, `txsl1z...` on Testnet)
+- `hot_pool_address` (`xsl1z...` on Mainnet, `txsl1z...` on Testnet)
 
 All `N` operators **MUST confirm out-of-band** (video call / signed chat) that `federation_id`, `cold_vault_address`, and `hot_pool_address` match **bit-for-bit** across every server!
 
@@ -119,15 +121,15 @@ All `N` operators **MUST confirm out-of-band** (video call / signed chat) that `
 
 ## Step 3: Start All Guardian Daemons (`serve --bind ... --peer-bind ...`)
 
-On each guardian server, start `scruple-mint serve` pointing at that server's **own local Scruple Testnet full node**, separating the public client API (`--bind 127.0.0.1:8080`) from the private WireGuard peer BFT mesh (`--peer-bind <WIREGUARD_IP>:8081`):
+On each guardian server, start `scruple-mint serve` pointing at that server's **own local Scruple L1 full node**, separating the public client API (`--bind 127.0.0.1:8080`) from the private WireGuard peer BFT mesh (`--peer-bind <WIREGUARD_IP>:8081`):
 
 ```bash
-# Example on Guardian 1 (10.10.0.1 on WireGuard):
+# Example on Guardian 1 (10.10.0.1 on WireGuard, Mainnet RPC 127.0.0.1:18332):
 ./target/release/scruple-mint \
-  --network testnet \
+  --network mainnet \
   --data-dir /var/lib/scruple-mint/g1 \
-  --rpc-url http://127.0.0.1:28332 \
-  --rpc-cookie ~/.scruple/testnet/.cookie \
+  --rpc-url http://127.0.0.1:18332 \
+  --rpc-cookie ~/.scruple/.cookie \
   --bind 127.0.0.1:8080 \
   serve \
   --peer-bind 10.10.0.1:8081 \
@@ -140,10 +142,10 @@ On each guardian server, start `scruple-mint serve` pointing at that server's **
 
 ### Fronting `--bind 127.0.0.1:8080` with HTTPS
 
-- **Cloudflare Tunnel (`cloudflared`):** Point `https://g1.testnet.example.com` -> `http://127.0.0.1:8080`.
+- **Cloudflare Tunnel (`cloudflared`):** Point `https://g1.example.com` -> `http://127.0.0.1:8080`.
 - **Caddy:**
   ```caddyfile
-  g1.testnet.example.com {
+  g1.example.com {
       reverse_proxy 127.0.0.1:8080
   }
   ```
@@ -154,12 +156,12 @@ On each guardian server, start `scruple-mint serve` pointing at that server's **
 Users join the federation by listing all `N` public guardian URLs:
 
 ```bash
-./target/release/scruple-cash --network testnet --wallet-dir ./alice-wallet \
+./target/release/scruple-cash --network mainnet --wallet-dir ./alice-wallet \
   join \
-    https://g1.testnet.example.com \
-    https://g2.testnet.example.com \
-    https://g3.testnet.example.com \
-    https://g4.testnet.example.com
+    https://g1.example.com \
+    https://g2.example.com \
+    https://g3.example.com \
+    https://g4.example.com
 ```
 
 Wallets automatically verify `3M > 2N`, `federation_id`, and `$M$-of-$N$` ML-DSA-65 root attestations across the federation and seamlessly fail over if any guardian gateway goes offline.
@@ -179,7 +181,7 @@ Every deposit quote checks whether the Hot Payout Pool balance is below `--hot-c
 - **Large federations:** Keep `--hot-cap` around `5–10%` of total TVL (12–24 hours of melt volume) so 90–95% of reserves overflow directly into air-gapped Cold storage. When a withdrawal surge temporarily puts melts into `AWAITING_REFILL`, any guardian exports an offline Cold -> Hot refill package:
   ```bash
   ./target/release/scruple-mint \
-    --network testnet \
+    --network mainnet \
     --data-dir /var/lib/scruple-mint/g1 \
     export-refill --amount 10000000000 --out ./refill-tx.json
   ```
@@ -201,17 +203,17 @@ With `3-of-4` (`f = 1`) or `5-of-7` (`f = 2`), up to $f$ guardians can crash, re
 
 ```bash
 # Inspect local federation status, epoch_seq, and solvency snapshot
-./target/release/scruple-mint --network testnet --data-dir /var/lib/scruple-mint/g1 status
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 status
 
 # Reset IsolatedHotSigner circuit breaker or fast-conf pause after investigating an alert
-./target/release/scruple-mint --network testnet --data-dir /var/lib/scruple-mint/g1 reset-circuit-breaker
-./target/release/scruple-mint --network testnet --data-dir /var/lib/scruple-mint/g1 reset-fast-confs
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 reset-circuit-breaker
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 reset-fast-confs
 
 # Check/force Merkle tree rotation or prune expired retired trees
-./target/release/scruple-mint --network testnet --data-dir /var/lib/scruple-mint/g1 rotate-tree
-./target/release/scruple-mint --network testnet --data-dir /var/lib/scruple-mint/g1 prune-trees
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 rotate-tree
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 prune-trees
 
 # Initiate 90-day guardian rotation migration into a successor federation_id
-./target/release/scruple-mint --network testnet --data-dir /var/lib/scruple-mint/g1 \
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 \
   enter-migrating --target-fed-id <NEW_FED_ID_64_HEX> --deadline-unix <UNIX_TS>
 ```

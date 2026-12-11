@@ -1,8 +1,8 @@
 # Security Policy
 
-> [!CAUTION]
-> **`scruple-mint` is HIGHLY EXPERIMENTAL, UNAUDITED SOFTWARE for DEVNET and TESTNET use ONLY.**
-> Do **NOT** deploy on Mainnet or deposit real `XSL` until extensive testing and independent cryptographic and security audits have been completed.
+> [!WARNING]
+> **`scruple-mint` is EXPERIMENTAL, UNAUDITED SOFTWARE — use with caution on Mainnet.**
+> While `scruple-mint` is available for Scruple Mainnet, Testnet, and Devnet, it has **NOT** yet undergone independent cryptographic or security audits. There is real risk of loss of funds — use conservative vault caps, outflow limits, and wallet soft caps, and never custody more `XSL` than you can afford to lose.
 
 We take every security report seriously and treat STARK soundness, BFT quorum/consensus, `xsl2:` vault custody, melt atomicity, and wallet key-management vulnerabilities with the highest priority.
 
@@ -22,7 +22,7 @@ Please report security vulnerabilities exclusively through **GitHub Private Vuln
 To help us reproduce, triage, and patch the issue promptly, please include:
 
 - **Affected crate / component:** e.g., `scruple-cash-core` (Bech32m, Merkle, locks, `scashA` codec, HD hints, `3M > 2N` quorum validation), `scruple-cash-zk` (BLAKE3 AIR constraints, Winterfell FRI prover/verifier, `bind_digest` binding), `scruple-mint-fed` (BFT quorum/clock, `redb` persistence, Hot/Cold `xsl2:` vaults, `IsolatedHotSigner`, confirmation-gated melt state machine, FSS-RBF), `scruple-mint-api` (HTTP router, rate limiting, off-lock verification), or `scruple-cash-wallet` (failover, attestation verification, swap-on-receipt, BIP-39 restore, HTLC swaps).
-- **Commit hash & environment:** Exact commit/tag, target OS/architecture, Rust toolchain version, and network (`devnet` or `testnet`).
+- **Commit hash & environment:** Exact commit/tag, target OS/architecture, Rust toolchain version, and network (`mainnet`, `testnet`, or `devnet`).
 - **Impact assessment:** What an attacker can achieve (e.g., STARK soundness break / value inflation, `bind_digest` bypass / melt redirection, nullifier double-spend or collision, `3M > 2N` quorum split, Hot Pool rate-limit / circuit-breaker bypass, unauthorized cold/hot spend, remote gateway DoS/OOM, wallet seed/key leak, query-privacy deanonymization).
 - **Reproduction steps or PoC:** Minimal unit/integration test case, malformed `scashA` or JSON payload, or trace/witness forgery script.
 
@@ -49,11 +49,11 @@ To help us reproduce, triage, and patch the issue promptly, please include:
 
 ## Supported Versions
 
-During the experimental `0.1.x` phase (Devnet/Testnet only), only the `master` branch receives security fixes:
+During the experimental `0.1.x` / `0.2` phase, only the `master` branch receives security fixes:
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` (`master`) | Yes (Devnet/Testnet only) |
+| `0.1.x` (`master`) | Yes (Mainnet, Testnet & Devnet) |
 | Older snapshots | No |
 
 ---
@@ -64,9 +64,9 @@ We support good-faith security research. If you test strictly against local `dev
 
 ---
 
-## Operational Security Notes (Testnet & Devnet Operators)
+## Operational Security Notes
 
-- **Never run on Mainnet** while this software is experimental and unaudited.
+- **Treat Mainnet deployments as experimental and unaudited:** Use multi-server distributed BFT (`init-guardian` -> `assemble-federation` -> `serve --peer-bind ...`, never single-host `init-federation` on Mainnet), enforce conservative `--hot-cap`, `--hourly-limit`, and `--daily-limit` guardrails, and limit TVL to risk-appropriate amounts.
 - **Never expose plain HTTP publicly:** Front `scruple-mint` with a Tor `.onion` hidden service or a TLS 1.3 (`X25519MLKEM768`) reverse proxy (Caddy/nginx/Envoy).
 - **Keep Cold Reserve seeds air-gapped:** `init-federation` intentionally omits cold private seeds from online `guardian_keys.json` (`0600`); store cold seeds strictly offline.
 - **Keep Scruple L1 JSON-RPC bound to `127.0.0.1`** and protect `.cookie` (`0600`).

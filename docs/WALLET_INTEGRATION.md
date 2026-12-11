@@ -1,9 +1,9 @@
 # Scruple eCash Wallet Developer Integration Guide (SIP-0002 v1.1)
 
-> [!CAUTION]
-> **HIGHLY EXPERIMENTAL & UNAUDITED SOFTWARE — DEVNET / TESTNET ONLY.**
+> [!WARNING]
+> **EXPERIMENTAL, UNAUDITED SOFTWARE — USE WITH CAUTION ON MAINNET.**
 >
-> `scruple-mint` and `scruple-cash-wallet` have **NOT** undergone independent cryptographic or security audits. Integrate and test **strictly on `--network devnet` or `--network testnet`** (`dxsl1...` / `txsl1...` addresses). **DO NOT** enable Mainnet (`xsl1...`) deposits or risk real `XSL` until full security audits are completed.
+> `scruple-mint` and `scruple-cash-wallet` are available for **Mainnet (`--network mainnet`, `xsl1...`)**, **Testnet (`--network testnet`, `txsl1...`)**, and **Devnet (`--network devnet`, `dxsl1...`)**, but have **NOT** yet undergone independent cryptographic or security audits. There is real risk of loss of funds — enforce conservative per-federation soft balance caps, stage integrations on `devnet`/`testnet` first, and warn users not to hold more `XSL` than they are willing to lose.
 
 This guide documents how to integrate **SIP-0002 v1.1 100% Post-Quantum Federated Scruple eCash** into wallets and applications (`scruple-gui`, `scruple-android`, `scruple-pay`, `scruple-talk`, and third-party clients). Every Rust method signature, HTTP route, JSON payload field, and error code below is verified directly against the current `scruple-mint` workspace.
 
@@ -41,7 +41,7 @@ Non-Rust wallets, `scruple-pay` HTTP `402` gateways, and web/mobile clients can 
 
 ## 2. Step-by-Step Wallet Lifecycle
 
-All examples below target **`Network::Testnet`** (`txsl1p...` v1 single-key, `txsl1z...` v2 multisig). Replace with `Network::Devnet` (`dxsl1...`) for local regtest/devnet testing.
+All examples below target **`Network::Testnet`** (`txsl1p...` v1 single-key, `txsl1z...` v2 multisig). Swap in **`Network::Mainnet`** (`xsl1p...` / `xsl1z...`) for Mainnet or **`Network::Devnet`** (`dxsl1...`) for local regtest/devnet testing.
 
 ### 2.1 Initialize & Restore a Multi-Federation Wallet
 
