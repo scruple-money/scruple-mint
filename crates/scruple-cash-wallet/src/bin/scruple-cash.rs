@@ -503,9 +503,16 @@ async fn run(cli: Cli) -> Result<(), String> {
             let mut wallet = Wallet::open(&cli.wallet_dir, network, cli.passphrase)
                 .map_err(|e| e.to_string())?;
             if invoice {
-                let (inv, preimage) = wallet
-                    .htlc_create_invoice(amount)
-                    .map_err(|e| e.to_string())?;
+                let (inv, preimage) = if let Some(ref fid_hex) = fed_id {
+                    let fid = parse_hash32(fid_hex, "fed_id")?;
+                    wallet
+                        .htlc_create_invoice_for_federation(&fid, amount)
+                        .map_err(|e| e.to_string())?
+                } else {
+                    wallet
+                        .htlc_create_invoice(amount)
+                        .map_err(|e| e.to_string())?
+                };
                 let out = serde_json::json!({
                     "invoice": inv,
                     "preimage_hex": hex::encode(preimage),

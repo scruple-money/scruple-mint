@@ -132,6 +132,12 @@ pub struct FederationRecord {
     /// Keyed by `"{tree_id}:{bucket_index}"` -> cached 1,024-leaf subtree bucket.
     #[serde(default)]
     pub cached_subtrees: BTreeMap<String, MerkleSubtreeResponse>,
+    /// Highest ML-DSA-65 quorum-attested `epoch_id` observed for this federation (anti-stale-root replay).
+    #[serde(default)]
+    pub last_attested_epoch_id: u64,
+    /// Highest ML-DSA-65 quorum-attested `epoch_timestamp` observed for this federation (monotonic).
+    #[serde(default)]
+    pub last_attested_epoch_timestamp: u64,
 }
 
 impl FederationRecord {
@@ -244,6 +250,9 @@ pub struct HtlcSecretRecord {
     #[serde(with = "hex_arr32")]
     pub preimage: Hash32,
     pub amount_grains: u64,
+    /// Optional lowercase-hex federation ID binding this HTLC invoice to a specific federation.
+    #[serde(default)]
+    pub fed_id: Option<String>,
 }
 
 /// Complete serializable multi-federation wallet database.

@@ -168,9 +168,13 @@ async fn full_e2e_live_http_real_stark_mint_send_receive_melt_confirm_restore() 
     assert_eq!(decoded.notes.len(), 1);
     assert_eq!(decoded.notes[0].amount, 50_000);
 
-    // 4. Bob receives via MANDATORY swap-on-receipt (real STARK `/v1/swap` into Bob's HD secret)!
+    // 4. Bob explicitly joins the federation (C8: no silent auto-join) and receives via
+    //    MANDATORY swap-on-receipt (real STARK `/v1/swap` into Bob's HD secret)!
     let (mut bob, _bob_mnemonic) =
         Wallet::init(bob_dir.path(), Network::Devnet, None, None).unwrap();
+    bob.join_federation(std::slice::from_ref(&fed.base_url), None)
+        .await
+        .unwrap();
     let (bob_note, _rx_swap) = bob.receive(&send_res.token).await.unwrap();
     assert_eq!(bob_note.amount, 49_999); // 50,000 - 1 grain swap fee
     assert_eq!(bob.balance_for_federation(&fed_id), 49_999);
@@ -526,7 +530,7 @@ async fn adversarial_wal_issued_mint_path_b_refund_restore_and_checked_leaves() 
         epoch_timestamp: info.epoch_timestamp,
         guardian_sigs: vec![],
     };
-    let swap_err = verify_swap_response(&info, &bad_swap_resp, 2).unwrap_err();
+    let swap_err = verify_swap_response(&info, &bad_swap_resp, 2, "req_bad", 0).unwrap_err();
     assert!(
         matches!(swap_err, WalletError::InvalidResponse(_)),
         "expected InvalidResponse for mismatched SwapResponse leaf_indices, got {swap_err:?}"

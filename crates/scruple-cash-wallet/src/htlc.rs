@@ -83,8 +83,9 @@ pub async fn cross_fed_htlc_swap(
         )));
     }
 
-    // 1. Bob creates invoice `(htlc_digest, bob_pk)` and keeps preimage secret.
-    let (invoice, preimage): (HtlcInvoice, Hash32) = bob.htlc_create_invoice(amount_grains)?;
+    // 1. Bob creates invoice `(htlc_digest, bob_pk)` bound to Federation B and keeps preimage secret.
+    let (invoice, preimage): (HtlcInvoice, Hash32) =
+        bob.htlc_create_invoice_for_federation(fed_b_id, amount_grains)?;
     let htlc_digest = compute_htlc_digest(&preimage);
     let bob_pk = bob.sqisign_pubkey();
     let router_pk = router.sqisign_pubkey();
@@ -104,10 +105,11 @@ pub async fn cross_fed_htlc_swap(
         )
         .await?;
 
-    // 3. Router independently fetches Fed A's `/v1/info` (`epoch_timestamp`) and verifies Alice's
-    //    HTLC token (checksum, lock terms, strict locktime safety margin, Merkle subtree inclusion,
-    //    and padded `/v1/checkstate == UNSPENT`) BEFORE locking funds on Fed B!
-    let fed_a_info = router.sync_federation(fed_a_id).await?;
+    // 3. Router independently fetches Fed A's ML-DSA-65 attested `epoch_timestamp` and verifies
+    //    Alice's HTLC token (checksum, lock terms, strict locktime safety margin, Merkle subtree
+    //    inclusion, and quorum-verified `/v1/checkstate == UNSPENT`) BEFORE locking funds on Fed B!
+    let _fed_a_info = router.sync_federation(fed_a_id).await?;
+    let fed_a_attested_ts = router.attested_epoch_timestamp(fed_a_id)?;
     let decoded_a = TokenV1::decode_string(&alice_send.token)?;
     if decoded_a.fed_id != *fed_a_id || decoded_a.notes.len() != 1 {
         return Err(WalletError::Htlc(
@@ -133,10 +135,10 @@ pub async fn cross_fed_htlc_swap(
             ));
         }
     };
-    // H3: Strictly enforce absolute locktime margin against Fed A's consensus `epoch_timestamp`!
+    // C9 / H3: Strictly enforce absolute locktime margin against Fed A's ML-DSA-65 attested `epoch_timestamp`!
     verify_htlc_locktime_margin(
         decoded_htlc_lock.locktime,
-        fed_a_info.epoch_timestamp,
+        fed_a_attested_ts,
         fed_b_locktime_secs,
         MIN_HTLC_LOCKTIME_MARGIN_SECS,
     )?;

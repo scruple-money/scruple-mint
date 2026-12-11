@@ -214,13 +214,27 @@ pub fn verify_mint_response(
     )
 }
 
-/// Verify the `$M$-of-$N$` ML-DSA-65 attestation and exact `leaf_indices` length on
-/// `POST /v1/swap`.
+/// Verify the `$M$-of-$N$` ML-DSA-65 attestation, `request_id`, `out_tree_id`, and exact
+/// `leaf_indices` length on `POST /v1/swap`.
 pub fn verify_swap_response(
     info: &FederationInfo,
     resp: &SwapResponse,
     expected_leaf_count: usize,
+    expected_request_id: &str,
+    expected_out_tree_id: u32,
 ) -> WalletResult<()> {
+    if resp.request_id != expected_request_id {
+        return Err(WalletError::InvalidResponse(format!(
+            "swap response request_id {:?} does not match expected {:?}",
+            resp.request_id, expected_request_id
+        )));
+    }
+    if resp.out_tree_id != expected_out_tree_id {
+        return Err(WalletError::InvalidResponse(format!(
+            "swap response out_tree_id {} does not match expected {expected_out_tree_id}",
+            resp.out_tree_id
+        )));
+    }
     if resp.leaf_indices.len() != expected_leaf_count {
         return Err(WalletError::InvalidResponse(format!(
             "swap response returned {} leaf_indices, expected {expected_leaf_count}",
