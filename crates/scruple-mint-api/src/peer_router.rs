@@ -17,8 +17,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use scruple_mint_fed::{
-    BftActionOutcome, BftLogEntry, BftProposal, CommitVote, DepositObservation, FedError,
-    MeltPartialSig, PrepareVote, ScrupleL1Rpc, StarkVerifier, TxConfirmObservation, ViewChangeMsg,
+    BftActionOutcome, BftLogEntry, BftProposal, CommitVote, DepositObservation,
+    FastConfReorgObservation, FedError, MeltPartialSig, PreCommitRequest, PreCommitVote,
+    PrepareVote, ScrupleL1Rpc, StarkVerifier, TxConfirmObservation, ViewChangeMsg,
 };
 
 use crate::bft_driver::{
@@ -76,6 +77,10 @@ where
             "/internal/v1/bft/prepare",
             post(handle_peer_prepare::<R, V>),
         )
+        .route(
+            "/internal/v1/bft/pre-commit",
+            post(handle_peer_pre_commit::<R, V>),
+        )
         .route("/internal/v1/bft/commit", post(handle_peer_commit::<R, V>))
         .route(
             "/internal/v1/bft/commit-qc",
@@ -89,6 +94,10 @@ where
         .route(
             "/internal/v1/bft/deposit-obs",
             get(handle_peer_deposit_obs::<R, V>),
+        )
+        .route(
+            "/internal/v1/bft/fast-reorg-observations",
+            get(handle_peer_fast_reorg_observations::<R, V>),
         )
         .route("/internal/v1/bft/tx-obs", post(handle_peer_tx_obs::<R, V>))
         .route(
@@ -156,6 +165,43 @@ where
     Ok(Json(vote))
 }
 
+async fn handle_peer_pre_commit<R, V>(
+    State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    ApiJson(req): ApiJson<PreCommitRequest>,
+) -> Result<Json<PreCommitVote>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    // C1 + M1: Verify proposer ML-DSA-65 signature & inspect replica state off the async runtime.
+    let engine = Arc::clone(driver.engine());
+    let eng_chk = Arc::clone(&engine);
+    let prop_chk = req.proposal.clone();
+    let replica = tokio::task::spawn_blocking(move || {
+        if prop_chk.federation_id != eng_chk.federation_id() {
+            return Err(FedError::Quorum(
+                "pre-commit proposal federation_id mismatch".into(),
+            ));
+        }
+        prop_chk.verify_proposer_sig(eng_chk.quorum())?;
+        eng_chk.bft_replica_state()
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))?
+    .map_err(map_auth_err)?;
+
+    if req.proposal.epoch_seq > replica.current_epoch_seq + 1 {
+        let _ = driver.sync_from_peers().await;
+    }
+
+    let vote = tokio::task::spawn_blocking(move || {
+        engine.handle_pre_commit(&req.proposal, &req.prepare_qc)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(vote))
+}
+
 async fn handle_peer_commit<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
     ApiJson(req): ApiJson<CommitRequest>,
@@ -184,21 +230,35 @@ where
         let _ = driver.sync_from_peers().await;
     }
 
-    let (vote, _outcome) =
-        tokio::task::spawn_blocking(move || engine.handle_commit(&req.proposal, &req.prepare_qc))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let (vote, _outcome) = tokio::task::spawn_blocking(move || {
+        engine.handle_commit(&req.proposal, &req.prepare_qc, &req.pre_commit_qc)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
     Ok(Json(vote))
 }
 
 async fn handle_peer_commit_qc<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
     ApiJson(req): ApiJson<FinalizeCommitQcRequest>,
 ) -> Result<Json<PeerOkResponse>, ApiError>
 where
     R: ScrupleL1Rpc + 'static,
     V: StarkVerifier + 'static,
 {
+    // M1C: Require authenticated peer headers on `/internal/v1/bft/commit-qc` before touching
+    // engine state or triggering catch-up sync!
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/internal/v1/bft/commit-qc");
+    driver
+        .verify_peer_auth_headers(&headers, pq)
+        .await
+        .map_err(map_auth_err)?;
+
     let engine = Arc::clone(driver.engine());
     if req.federation_id != engine.federation_id() {
         return Err(ApiError::bad_request(
@@ -294,6 +354,31 @@ where
     Ok(Json(obs))
 }
 
+async fn handle_peer_fast_reorg_observations<R, V>(
+    State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Json<Vec<FastConfReorgObservation>>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/internal/v1/bft/fast-reorg-observations");
+    driver
+        .verify_peer_auth_headers(&headers, pq)
+        .await
+        .map_err(map_auth_err)?;
+
+    let engine = Arc::clone(driver.engine());
+    let obs = tokio::task::spawn_blocking(move || engine.collect_local_fast_reorg_observations())
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(obs))
+}
+
 async fn handle_peer_tx_obs<R, V>(
     State(driver): State<Arc<DistributedBftDriver<R, V>>>,
     ApiJson(req): ApiJson<TxObsRequest>,
@@ -321,6 +406,12 @@ where
         .map_err(map_auth_err)?;
 
     let txids = req.txids;
+    if txids.len() > 256 {
+        return Err(ApiError::bad_request(
+            codes::INVALID_REQUEST,
+            "tx-obs txids length exceeds cap of 256",
+        ));
+    }
     let obs = tokio::task::spawn_blocking(move || engine.collect_local_tx_observations(&txids))
         .await
         .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;

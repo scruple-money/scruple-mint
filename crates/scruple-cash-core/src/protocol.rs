@@ -241,6 +241,9 @@ pub struct MintQuote {
     pub monitor_until_unix: u64,
     #[serde(default, with = "opt_hex32")]
     pub l1_txid: Option<Hash32>,
+    /// ML-DSA-65 guardian quorum signatures over `compute_mint_quote_attestation_digest` (C7).
+    #[serde(default)]
+    pub guardian_sigs: Vec<GuardianSignature>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

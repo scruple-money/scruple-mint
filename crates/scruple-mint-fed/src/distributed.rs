@@ -12,17 +12,28 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{
-    blake3_domain, GuardianSignature, Hash32, MeltQuote, MeltQuoteRequest, MeltRequest,
-    MeltResponse, MintQuote, MintRequest, MintResponse, SwapRequest, SwapResponse, SIG_LEN,
+    blake3_domain, compute_mint_quote_attestation_digest, GuardianSignature, Hash32, MeltQuote,
+    MeltQuoteRequest, MeltRequest, MeltResponse, MintQuote, MintRequest, MintResponse, SwapRequest,
+    SwapResponse, SIG_LEN,
 };
 
-use crate::bft::{EpochAttestation, GuardianQuorum};
+use crate::bft::{EpochAttestation, GuardianBftKeypair, GuardianQuorum};
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{Output, PartialInput};
 use crate::storage::PrunedTreeSnapshot;
 
 /// Domain separation tag for all v0.2 distributed BFT messages signed with ML-DSA-65.
 pub const DOMAIN_BFT_MSG: &[u8] = b"scruple-ecash-bft-msg-v1";
+
+/// Distinct domain separation tag for Phase-2 `PreCommit` follower-lock votes (C1).
+pub const DOMAIN_BFT_PRECOMMIT: &[u8] = b"scruple-bft-precommit-v1";
+
+/// Distinct domain separation tag for out-of-band operator-quorum governance certificates (C3).
+/// NEVER auto-signed by BFT prepare/pre-commit/commit handlers.
+pub const DOMAIN_GOV_CERT: &[u8] = b"scruple-ecash-gov-cert-v1";
+
+/// Distinct domain separation tag for distributed fast-confirmation reorg observations (H3).
+pub const DOMAIN_BFT_FAST_REORG: &[u8] = b"scruple-bft-fast-reorg-v1";
 
 /// Sub-tags inside [`DOMAIN_BFT_MSG`] preventing cross-type signature replay.
 pub const BFT_TAG_PROPOSAL: u8 = 0x01;
@@ -117,7 +128,35 @@ impl DepositObservation {
     }
 }
 
-/// Signed L1 transaction confirmation observation produced independently by a guardian polling
+/// Signed fast-confirmation reorg observation produced independently by a guardian polling its
+/// OWN local Scruple full node (`>= M` distinct valid observations required to commit
+/// `BftAction::RecordFastConfReorg`, H3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastConfReorgObservation {
+    pub federation_id: Hash32,
+    pub guardian_id: u8,
+    pub quote_id: String,
+    pub missing_l1_txid: Hash32,
+    pub amount_grains: u64,
+    pub sig: Vec<u8>,
+}
+
+impl FastConfReorgObservation {
+    pub fn digest(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(32 + 1 + 4 + self.quote_id.len() + 32 + 8);
+        buf.extend_from_slice(&self.federation_id);
+        buf.push(self.guardian_id);
+        buf.extend_from_slice(&(self.quote_id.len() as u32).to_le_bytes());
+        buf.extend_from_slice(self.quote_id.as_bytes());
+        buf.extend_from_slice(&self.missing_l1_txid);
+        buf.extend_from_slice(&self.amount_grains.to_le_bytes());
+        blake3_domain(DOMAIN_BFT_FAST_REORG, &buf)
+    }
+
+    pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
+        quorum.verify_single_sig(self.guardian_id, &self.digest(), &self.sig)
+    }
+}
 /// its OWN local Scruple full node (`>= M` distinct valid observations required to finalize or
 /// refund any melt batch!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -217,6 +256,206 @@ impl MeltPartialSig {
     }
 }
 
+/// Governance action kinds requiring an explicit out-of-band `$M$-of-$N$` ML-DSA-65
+/// [`GovernanceCert`] signed under [`DOMAIN_GOV_CERT`] (C3).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GovernanceActionKind {
+    EnterMigrating,
+    ResetCircuitBreaker,
+    ResetFastConfs,
+    ForceRotateTree,
+    PruneTree,
+}
+
+impl GovernanceActionKind {
+    pub fn tag(self) -> u8 {
+        match self {
+            Self::EnterMigrating => 0x01,
+            Self::ResetCircuitBreaker => 0x02,
+            Self::ResetFastConfs => 0x03,
+            Self::ForceRotateTree => 0x04,
+            Self::PruneTree => 0x05,
+        }
+    }
+}
+
+/// Single guardian's ML-DSA-65 signature inside an operator-quorum [`GovernanceCert`] (C3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceSig {
+    pub guardian_id: u8,
+    pub sig: Vec<u8>,
+}
+
+/// Out-of-band operator-quorum governance authorization certificate requiring `>= M` distinct
+/// valid ML-DSA-65 guardian signatures under [`DOMAIN_GOV_CERT`] (never auto-signed by BFT
+/// prepare/pre-commit/commit handlers, C3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GovernanceCert {
+    pub federation_id: Hash32,
+    pub action_kind: GovernanceActionKind,
+    pub payload_hash: Hash32,
+    /// Unique operator-chosen nonce binding this authorization certificate.
+    pub nonce: u64,
+    /// Maximum `epoch_seq` at which this certificate remains valid (`proposal_epoch_seq <= max_epoch_seq`).
+    pub max_epoch_seq: u64,
+    pub sigs: Vec<GovernanceSig>,
+}
+
+impl GovernanceCert {
+    pub fn payload_hash_enter_migrating(target_fed_id: &Hash32, deadline_unix: u64) -> Hash32 {
+        let mut buf = Vec::with_capacity(32 + 8);
+        buf.extend_from_slice(target_fed_id);
+        buf.extend_from_slice(&deadline_unix.to_le_bytes());
+        blake3_domain(DOMAIN_GOV_CERT, &buf)
+    }
+
+    pub fn payload_hash_reset_circuit_breaker() -> Hash32 {
+        blake3_domain(DOMAIN_GOV_CERT, b"reset_circuit_breaker")
+    }
+
+    pub fn payload_hash_reset_fast_confs() -> Hash32 {
+        blake3_domain(DOMAIN_GOV_CERT, b"reset_fast_confs")
+    }
+
+    pub fn payload_hash_force_rotate_tree() -> Hash32 {
+        blake3_domain(DOMAIN_GOV_CERT, b"force_rotate_tree")
+    }
+
+    pub fn payload_hash_prune_tree(tree_id: u32) -> Hash32 {
+        blake3_domain(DOMAIN_GOV_CERT, &tree_id.to_le_bytes())
+    }
+
+    /// Canonical BLAKE3 digest committed by every [`GovernanceSig`] in `self.sigs`.
+    pub fn digest(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(32 + 1 + 32 + 8 + 8);
+        buf.extend_from_slice(&self.federation_id);
+        buf.push(self.action_kind.tag());
+        buf.extend_from_slice(&self.payload_hash);
+        buf.extend_from_slice(&self.nonce.to_le_bytes());
+        buf.extend_from_slice(&self.max_epoch_seq.to_le_bytes());
+        blake3_domain(DOMAIN_GOV_CERT, &buf)
+    }
+
+    /// Sign a [`GovernanceCert`] using `>= M` guardian ML-DSA-65 keypairs (CLI / test helper).
+    pub fn sign_with_keypairs(
+        federation_id: Hash32,
+        action_kind: GovernanceActionKind,
+        payload_hash: Hash32,
+        nonce: u64,
+        max_epoch_seq: u64,
+        keypairs: &[&GuardianBftKeypair],
+    ) -> FedResult<Self> {
+        let mut cert = Self {
+            federation_id,
+            action_kind,
+            payload_hash,
+            nonce,
+            max_epoch_seq,
+            sigs: Vec::with_capacity(keypairs.len()),
+        };
+        let digest = cert.digest();
+        for kp in keypairs {
+            let gs = kp.sign(&digest)?;
+            cert.sigs.push(GovernanceSig {
+                guardian_id: gs.guardian_id,
+                sig: gs.signature,
+            });
+        }
+        Ok(cert)
+    }
+
+    /// Sign a [`GovernanceCert`] using `>= M` single-key guardian [`GuardianQuorum`] instances
+    /// (convenience helper for distributed operator ceremonies and integration tests).
+    pub fn sign_with_quorums(
+        federation_id: Hash32,
+        action_kind: GovernanceActionKind,
+        payload_hash: Hash32,
+        nonce: u64,
+        max_epoch_seq: u64,
+        quorums: &[&GuardianQuorum],
+    ) -> FedResult<Self> {
+        let mut cert = Self {
+            federation_id,
+            action_kind,
+            payload_hash,
+            nonce,
+            max_epoch_seq,
+            sigs: Vec::with_capacity(quorums.len()),
+        };
+        let digest = cert.digest();
+        for q in quorums {
+            let gs = q.sign_local_digest(&digest)?;
+            cert.sigs.push(GovernanceSig {
+                guardian_id: gs.guardian_id,
+                sig: gs.signature,
+            });
+        }
+        Ok(cert)
+    }
+
+    /// Verify that `self` binds `(expected_fed_id, expected_kind, expected_payload_hash)`, has
+    /// `max_epoch_seq >= proposal_epoch_seq`, caps `sigs.len() <= quorum.guardians.len()`, and
+    /// carries `>= M` distinct valid ML-DSA-65 guardian signatures.
+    pub fn verify(
+        &self,
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        expected_kind: GovernanceActionKind,
+        expected_payload_hash: &Hash32,
+        proposal_epoch_seq: u64,
+    ) -> FedResult<()> {
+        if &self.federation_id != expected_fed_id {
+            return Err(FedError::PolicyViolation(
+                "GovernanceCert federation_id mismatch".into(),
+            ));
+        }
+        if self.action_kind != expected_kind {
+            return Err(FedError::PolicyViolation(format!(
+                "GovernanceCert action_kind {:?} != expected {:?}",
+                self.action_kind, expected_kind
+            )));
+        }
+        if &self.payload_hash != expected_payload_hash {
+            return Err(FedError::PolicyViolation(
+                "GovernanceCert payload_hash mismatch".into(),
+            ));
+        }
+        if self.max_epoch_seq == 0 || proposal_epoch_seq > self.max_epoch_seq {
+            return Err(FedError::PolicyViolation(format!(
+                "GovernanceCert expired: proposal epoch_seq {proposal_epoch_seq} > max_epoch_seq {}",
+                self.max_epoch_seq
+            )));
+        }
+        if self.sigs.len() > quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "GovernanceCert sigs length {} exceeds guardian count {}",
+                self.sigs.len(),
+                quorum.guardians.len()
+            )));
+        }
+        let digest = self.digest();
+        let mut seen = BTreeSet::new();
+        for gs in &self.sigs {
+            if !seen.contains(&gs.guardian_id)
+                && quorum
+                    .verify_single_sig(gs.guardian_id, &digest, &gs.sig)
+                    .is_ok()
+            {
+                seen.insert(gs.guardian_id);
+            }
+        }
+        if seen.len() < quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "GovernanceCert has {} valid ML-DSA-65 operator signatures, need >= {}",
+                seen.len(),
+                quorum.threshold
+            )));
+        }
+        Ok(())
+    }
+}
+
 /// Deterministic replicated state-machine action proposed and committed by the `M`-of-`N` BFT quorum.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -238,6 +477,13 @@ pub enum BftAction {
         confirmed_grains: u64,
         confirmations: u64,
         observations: Vec<DepositObservation>,
+    },
+    /// Record an `$M$-of-$N$` guardian-attested fast-confirmation L1 reorg for an already-issued
+    /// fast-confirmed deposit quote: pauses fast confirmations, marks `fast_reorg_absorbed = true`,
+    /// and deducts the loss from `fee_reserve_grains` (tripping the circuit breaker if exceeded, H3).
+    RecordFastConfReorg {
+        quote_id: String,
+        observations: Vec<FastConfReorgObservation>,
     },
     Mint {
         req: MintRequest,
@@ -284,6 +530,9 @@ pub enum BftAction {
         outputs: Vec<Output>,
         fee_grains: u64,
         unsigned_tx_bytes: Vec<u8>,
+        /// `>= M` guardian observations confirming the original `batch.l1_txid` has `confirmations == 0` (C3).
+        #[serde(default)]
+        unconfirmed_observations: Vec<TxConfirmObservation>,
     },
     RefundMeltBatch {
         batch_id: String,
@@ -297,16 +546,25 @@ pub enum BftAction {
     },
     RotateTree {
         force: bool,
+        /// Mandatory when `force == true` (C3).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gov_cert: Option<GovernanceCert>,
     },
     PruneTree {
         tree_id: u32,
+        gov_cert: GovernanceCert,
     },
     EnterMigrating {
         target_fed_id: Hash32,
         deadline_unix: u64,
+        gov_cert: GovernanceCert,
     },
-    ResetCircuitBreaker,
-    ResetFastConfs,
+    ResetCircuitBreaker {
+        gov_cert: GovernanceCert,
+    },
+    ResetFastConfs {
+        gov_cert: GovernanceCert,
+    },
 }
 
 /// Typed outcome produced deterministically when a [`BftAction`] commits on a replica.
@@ -362,11 +620,9 @@ pub struct BftProposal {
     pub epoch_timestamp: u64,
     pub action: BftAction,
     /// Optional highest-view `PrepareQc` justifying a re-proposal after a view change (`view > 0`).
+    /// Its `action_digest` is cryptographically authenticated inside `PrepareVote::digest()` (C1).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub high_qc: Option<PrepareQc>,
-    /// Canonical `action_digest` committed by `high_qc` (independent of `view` and `proposer_id`).
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub high_qc_action_digest: Option<Hash32>,
     pub proposer_sig: Vec<u8>,
 }
 
@@ -377,7 +633,7 @@ impl BftProposal {
     ///   and is **strictly independent of `view`, `proposer_id`, and `high_qc`** so a higher-view
     ///   leader re-proposing the same locked action matches `locked_action_digest` without deadlocking!
     /// - `envelope_digest` binds `(action_digest, view, proposer_id, high_qc)` for `proposer_sig`,
-    ///   `PrepareVote`, and `CommitVote`.
+    ///   `PrepareVote`, `PreCommitVote`, and `CommitVote`.
     pub fn digests(&self) -> (Hash32, Hash32) {
         let action_json =
             serde_json::to_vec(&self.action).expect("BftAction serialization is infallible");
@@ -394,19 +650,14 @@ impl BftProposal {
         env_buf.extend_from_slice(&action_digest);
         env_buf.extend_from_slice(&self.view.to_le_bytes());
         env_buf.push(self.proposer_id);
-        match (&self.high_qc, &self.high_qc_action_digest) {
-            (Some(qc), Some(ad)) => {
+        match &self.high_qc {
+            Some(qc) => {
                 env_buf.push(1);
                 env_buf.extend_from_slice(&qc.view.to_le_bytes());
                 env_buf.extend_from_slice(&qc.proposal_hash);
-                env_buf.extend_from_slice(ad);
+                env_buf.extend_from_slice(&qc.action_digest);
             }
-            (Some(qc), None) => {
-                env_buf.push(2);
-                env_buf.extend_from_slice(&qc.view.to_le_bytes());
-                env_buf.extend_from_slice(&qc.proposal_hash);
-            }
-            _ => env_buf.push(0),
+            None => env_buf.push(0),
         }
         let envelope_digest = bft_msg_digest(BFT_TAG_PROPOSAL, &env_buf);
         (action_digest, envelope_digest)
@@ -443,23 +694,28 @@ impl BftProposal {
 
 /// Phase-1 Prepare vote cast by a single guardian after validating a [`BftProposal`] and
 /// persisting its anti-equivocation lock in `BFT_LOCK_TABLE`.
+///
+/// Cryptographically binds `action_digest` in [`PrepareVote::digest`] so any verified [`PrepareQc`]
+/// authenticates `action_digest` without relying on untrusted side-channels (C1).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrepareVote {
     pub federation_id: Hash32,
     pub epoch_seq: u64,
     pub view: u64,
     pub proposal_hash: Hash32,
+    pub action_digest: Hash32,
     pub voter_id: u8,
     pub sig: Vec<u8>,
 }
 
 impl PrepareVote {
     pub fn digest(&self) -> Hash32 {
-        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32);
+        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32 + 32);
         buf.extend_from_slice(&self.federation_id);
         buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
         buf.extend_from_slice(&self.view.to_le_bytes());
         buf.extend_from_slice(&self.proposal_hash);
+        buf.extend_from_slice(&self.action_digest);
         bft_msg_digest(BFT_TAG_PREPARE_VOTE, &buf)
     }
 
@@ -468,13 +724,15 @@ impl PrepareVote {
     }
 }
 
-/// Phase-1 Quorum Certificate (`>= M` distinct valid [`PrepareVote`]s for `(epoch_seq, view, proposal_hash)`).
+/// Phase-1 Quorum Certificate (`>= M` distinct valid [`PrepareVote`]s for `(epoch_seq, view,
+/// proposal_hash, action_digest)`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrepareQc {
     pub federation_id: Hash32,
     pub epoch_seq: u64,
     pub view: u64,
     pub proposal_hash: Hash32,
+    pub action_digest: Hash32,
     pub votes: Vec<PrepareVote>,
 }
 
@@ -486,13 +744,22 @@ impl PrepareQc {
         expected_epoch_seq: u64,
         expected_view: u64,
         expected_proposal_hash: &Hash32,
+        expected_action_digest: &Hash32,
     ) -> FedResult<()> {
         if &self.federation_id != expected_fed_id
             || self.epoch_seq != expected_epoch_seq
             || self.view != expected_view
             || &self.proposal_hash != expected_proposal_hash
+            || &self.action_digest != expected_action_digest
         {
             return Err(FedError::Quorum("PrepareQc header mismatch".into()));
+        }
+        if self.votes.len() > quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "PrepareQc votes length {} exceeds guardian count {}",
+                self.votes.len(),
+                quorum.guardians.len()
+            )));
         }
         let mut valid_voters = BTreeSet::new();
         for v in &self.votes {
@@ -500,6 +767,7 @@ impl PrepareQc {
                 || v.epoch_seq != self.epoch_seq
                 || v.view != self.view
                 || v.proposal_hash != self.proposal_hash
+                || v.action_digest != self.action_digest
             {
                 continue;
             }
@@ -510,6 +778,106 @@ impl PrepareQc {
         if valid_voters.len() < quorum.threshold as usize {
             return Err(FedError::Quorum(format!(
                 "PrepareQc has {} valid ML-DSA-65 votes, need >= {}",
+                valid_voters.len(),
+                quorum.threshold
+            )));
+        }
+        Ok(())
+    }
+}
+
+/// Phase-2 PreCommit request carrying a [`BftProposal`] and its verified Phase-1 [`PrepareQc`]
+/// so followers durably lock `locked_prepare_qc` + `locked_action_digest` in `redb` BEFORE any
+/// replica enters Phase-3 Commit (C1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreCommitRequest {
+    pub proposal: BftProposal,
+    pub prepare_qc: PrepareQc,
+}
+
+/// Phase-2 PreCommit vote cast by a guardian ONLY after verifying `PrepareQc` and durably
+/// persisting `lock_on_prepare_qc` in `BFT_LOCK_TABLE` (C1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreCommitVote {
+    pub federation_id: Hash32,
+    pub epoch_seq: u64,
+    pub view: u64,
+    pub proposal_hash: Hash32,
+    pub action_digest: Hash32,
+    pub voter_id: u8,
+    pub sig: Vec<u8>,
+}
+
+impl PreCommitVote {
+    pub fn digest(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(32 + 8 + 8 + 32 + 32);
+        buf.extend_from_slice(&self.federation_id);
+        buf.extend_from_slice(&self.epoch_seq.to_le_bytes());
+        buf.extend_from_slice(&self.view.to_le_bytes());
+        buf.extend_from_slice(&self.proposal_hash);
+        buf.extend_from_slice(&self.action_digest);
+        blake3_domain(DOMAIN_BFT_PRECOMMIT, &buf)
+    }
+
+    pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
+        quorum.verify_single_sig(self.voter_id, &self.digest(), &self.sig)
+    }
+}
+
+/// Phase-2 PreCommit Quorum Certificate (`>= M` distinct valid [`PreCommitVote`]s proving `>= M`
+/// guardians have durably locked on `PrepareQc` in `redb` before any state mutation in Phase 3, C1).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PreCommitQc {
+    pub federation_id: Hash32,
+    pub epoch_seq: u64,
+    pub view: u64,
+    pub proposal_hash: Hash32,
+    pub action_digest: Hash32,
+    pub votes: Vec<PreCommitVote>,
+}
+
+impl PreCommitQc {
+    pub fn verify(
+        &self,
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        expected_epoch_seq: u64,
+        expected_view: u64,
+        expected_proposal_hash: &Hash32,
+        expected_action_digest: &Hash32,
+    ) -> FedResult<()> {
+        if &self.federation_id != expected_fed_id
+            || self.epoch_seq != expected_epoch_seq
+            || self.view != expected_view
+            || &self.proposal_hash != expected_proposal_hash
+            || &self.action_digest != expected_action_digest
+        {
+            return Err(FedError::Quorum("PreCommitQc header mismatch".into()));
+        }
+        if self.votes.len() > quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "PreCommitQc votes length {} exceeds guardian count {}",
+                self.votes.len(),
+                quorum.guardians.len()
+            )));
+        }
+        let mut valid_voters = BTreeSet::new();
+        for v in &self.votes {
+            if v.federation_id != self.federation_id
+                || v.epoch_seq != self.epoch_seq
+                || v.view != self.view
+                || v.proposal_hash != self.proposal_hash
+                || v.action_digest != self.action_digest
+            {
+                continue;
+            }
+            if !valid_voters.contains(&v.voter_id) && v.verify(quorum).is_ok() {
+                valid_voters.insert(v.voter_id);
+            }
+        }
+        if valid_voters.len() < quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "PreCommitQc has {} valid ML-DSA-65 votes, need >= {}",
                 valid_voters.len(),
                 quorum.threshold
             )));
@@ -534,6 +902,10 @@ pub struct CommitVote {
     pub voter_id: u8,
     pub commit_sig: Vec<u8>,
     pub attestation_sig: Vec<u8>,
+    /// Optional ML-DSA-65 signature over `compute_mint_quote_attestation_digest` (populated on
+    /// `BftAction::CreateMintQuote` commits for C7 quorum-attested deposit addresses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint_quote_sig: Option<Vec<u8>>,
 }
 
 impl CommitVote {
@@ -603,6 +975,13 @@ impl CommitQc {
         {
             return Err(FedError::Quorum("CommitQc header mismatch".into()));
         }
+        if self.votes.len() > quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "CommitQc votes length {} exceeds guardian count {}",
+                self.votes.len(),
+                quorum.guardians.len()
+            )));
+        }
         let mut seen = BTreeSet::new();
         let mut att_sigs = Vec::with_capacity(quorum.threshold as usize);
         for v in &self.votes {
@@ -634,6 +1013,71 @@ impl CommitQc {
             )));
         }
         Ok(att_sigs)
+    }
+
+    /// Verify `>= M` distinct valid ML-DSA-65 [`MintQuote`] attestation signatures carried in
+    /// [`CommitVote::mint_quote_sig`] for a committed `BftAction::CreateMintQuote` (C7).
+    pub fn verify_and_extract_mint_quote_sigs(
+        &self,
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        quote_id: &str,
+        address: &str,
+        amount_grains: u64,
+        expiry_unix: u64,
+    ) -> FedResult<Vec<GuardianSignature>> {
+        if &self.federation_id != expected_fed_id {
+            return Err(FedError::Quorum(
+                "CommitQc federation_id mismatch for MintQuote attestation".into(),
+            ));
+        }
+        if self.votes.len() > quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "CommitQc votes length {} exceeds guardian count {}",
+                self.votes.len(),
+                quorum.guardians.len()
+            )));
+        }
+        let mq_digest = compute_mint_quote_attestation_digest(
+            expected_fed_id,
+            quote_id,
+            address,
+            amount_grains,
+            expiry_unix,
+        );
+        let mut seen = BTreeSet::new();
+        let mut mq_sigs = Vec::with_capacity(quorum.threshold as usize);
+        for v in &self.votes {
+            let Some(sig) = &v.mint_quote_sig else {
+                continue;
+            };
+            if v.federation_id != self.federation_id
+                || v.epoch_seq != self.epoch_seq
+                || v.view != self.view
+                || v.proposal_hash != self.proposal_hash
+            {
+                continue;
+            }
+            if !seen.contains(&v.voter_id)
+                && quorum
+                    .verify_single_sig(v.voter_id, &mq_digest, sig)
+                    .is_ok()
+            {
+                seen.insert(v.voter_id);
+                mq_sigs.push(GuardianSignature {
+                    guardian_id: v.voter_id,
+                    signature: sig.clone(),
+                });
+            }
+        }
+        if mq_sigs.len() < quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "CommitQc has {} valid ML-DSA-65 MintQuote attestation sigs, need >= {}",
+                mq_sigs.len(),
+                quorum.threshold
+            )));
+        }
+        Ok(mq_sigs)
     }
 }
 
@@ -708,6 +1152,13 @@ pub fn verify_view_change_quorum(
             current_view.saturating_add(MAX_VIEW_JUMP)
         )));
     }
+    if msgs.len() > quorum.guardians.len() {
+        return Err(FedError::Quorum(format!(
+            "view-change message count {} exceeds guardian count {}",
+            msgs.len(),
+            quorum.guardians.len()
+        )));
+    }
     let mut valid_senders = BTreeSet::new();
     let mut best_qc: Option<VerifiedHighQc> = None;
 
@@ -724,12 +1175,14 @@ pub fn verify_view_change_quorum(
         }
         valid_senders.insert(msg.sender_id);
 
-        if let (Some(qc), Some(prop_hash), Some(action_digest)) = (
-            &msg.locked_prepare_qc,
-            &msg.locked_proposal_hash,
-            &msg.locked_action_digest,
-        ) {
+        if let (Some(qc), Some(prop_hash)) = (&msg.locked_prepare_qc, &msg.locked_proposal_hash) {
+            let qc_ad = qc.action_digest;
+            let ad_matches = msg
+                .locked_action_digest
+                .map(|ad| ad == qc_ad)
+                .unwrap_or(true);
             if msg.locked_view < new_view
+                && ad_matches
                 && qc
                     .verify(
                         quorum,
@@ -737,12 +1190,13 @@ pub fn verify_view_change_quorum(
                         expected_epoch_seq,
                         msg.locked_view,
                         prop_hash,
+                        &qc_ad,
                     )
                     .is_ok()
             {
                 let verified_proposal = msg.locked_proposal.as_ref().and_then(|p| {
                     let (ad, env) = p.digests();
-                    if &ad == action_digest
+                    if ad == qc_ad
                         && &env == prop_hash
                         && p.epoch_seq == expected_epoch_seq
                         && p.view == msg.locked_view
@@ -764,7 +1218,7 @@ pub fn verify_view_change_quorum(
                 if take {
                     best_qc = Some(VerifiedHighQc {
                         prepare_qc: qc.clone(),
-                        action_digest: *action_digest,
+                        action_digest: qc_ad,
                         proposal: verified_proposal,
                     });
                 }
@@ -788,6 +1242,7 @@ pub struct BftLogEntry {
     pub epoch_seq: u64,
     pub proposal: BftProposal,
     pub prepare_qc: PrepareQc,
+    pub pre_commit_qc: PreCommitQc,
     pub commit_qc: CommitQc,
     pub result_epoch_id: u64,
     pub result_anchor_root: Hash32,

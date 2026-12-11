@@ -78,6 +78,11 @@ pub struct ConservationInputs {
     pub total_minted_grains: u64,
     pub total_confirmed_melted_grains: u64,
     pub total_swap_fees_grains: u64,
+    /// Liabilities (`payout + fee_reserve + fee`) of active unfinalized melt batches whose L1 tx
+    /// is verified `confirmed` (`>= 1` conf) on local L1 RPC, whose spent inputs are already absent
+    /// from the confirmed UTXO set, and whose melts' nullifiers are locked in `PENDING_NULLIFIERS_TABLE` (H2).
+    #[serde(default)]
+    pub inflight_mined_melt_liabilities_grains: u64,
 }
 
 impl ConservationInputs {
@@ -85,11 +90,13 @@ impl ConservationInputs {
         u128::from(self.confirmed_cold_utxos_grains) + u128::from(self.confirmed_hot_utxos_grains)
     }
 
-    /// Outstanding eCash liabilities: `max(0, minted - confirmed_melted - swap_fees)`.
+    /// Outstanding eCash liabilities:
+    /// `max(0, minted - confirmed_melted - swap_fees - inflight_mined_melt_liabilities)`.
     pub fn outstanding_liabilities_grains(&self) -> u128 {
         u128::from(self.total_minted_grains)
             .saturating_sub(u128::from(self.total_confirmed_melted_grains))
             .saturating_sub(u128::from(self.total_swap_fees_grains))
+            .saturating_sub(u128::from(self.inflight_mined_melt_liabilities_grains))
     }
 
     /// Returns `true` iff `sum(Confirmed L1 Vault UTXOs) >= Minted - ConfirmedMelted - SwapFees`.
@@ -369,6 +376,84 @@ impl VaultKeyManager {
         Ok(out)
     }
 
+    /// Verify a single guardian's inner SQIsign partial signature(s) against the canonical
+    /// `sighash` and expected Hot Pool pubkey(s) (H4: called BEFORE inserting into the partial-sig
+    /// quorum set / calling `set.abort_all()` so a fast Byzantine peer returning empty or invalid
+    /// SQIsign bytes can NEVER win the race and abort honest peers!).
+    pub fn verify_partial_hot_sigs(
+        &self,
+        unsigned_tx: &Transaction,
+        spent_utxos: &[Utxo],
+        partial_sigs: &[(u8, [u8; SIG_LEN])],
+        expected_guardian_pos: Option<usize>,
+    ) -> FedResult<()> {
+        if spent_utxos.len() != unsigned_tx.inputs.len() {
+            return Err(FedError::InvalidRequest(
+                "spent_utxos length != unsigned_tx.inputs length".into(),
+            ));
+        }
+        let sh = unsigned_tx.sighash(spent_utxos)?;
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
+        for u in spent_utxos {
+            if u.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                return Err(FedError::InvalidRequest(
+                    "verify_partial_hot_sigs expects v2 xsl2: multisig UTXOs".into(),
+                ));
+            }
+            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
+        }
+        let required_list: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
+        if partial_sigs.len() != required_list.len() {
+            return Err(FedError::Quorum(format!(
+                "partial SQIsign count {} != required unique spent addresses {}",
+                partial_sigs.len(),
+                required_list.len()
+            )));
+        }
+
+        for (pos, &(_, addr_hash)) in required_list.iter().enumerate() {
+            let derived = self.lookup_by_hash(&addr_hash).ok_or_else(|| {
+                FedError::InvalidRequest(format!(
+                    "missing Hot Pool descriptor for addr_hash {}",
+                    hex::encode(addr_hash)
+                ))
+            })?;
+            if derived.tier != VaultTier::HotPayoutPool {
+                return Err(FedError::PolicyViolation(
+                    "partial SQIsign verification attempted on non-Hot-Pool address".into(),
+                ));
+            }
+            let (signer_idx, sig) = partial_sigs[pos];
+            let pk = derived
+                .descriptor
+                .pubkeys
+                .get(signer_idx as usize)
+                .ok_or_else(|| {
+                    FedError::Quorum(format!("invalid SQIsign signer_idx {signer_idx}"))
+                })?;
+            if let (Some(gpos), Some(batch_pks)) = (
+                expected_guardian_pos,
+                self.hot_pubkey_batches.get(&derived.index),
+            ) {
+                let expected_pk = batch_pks.get(gpos).ok_or_else(|| {
+                    FedError::Quorum(format!(
+                        "guardian position {gpos} out of bounds for hot pubkey batch {}",
+                        derived.index
+                    ))
+                })?;
+                if pk != expected_pk {
+                    return Err(FedError::Quorum(format!(
+                        "partial SQIsign signer_idx {signer_idx} does not match guardian's expected Hot pubkey at index {}",
+                        derived.index
+                    )));
+                }
+            }
+            check_signature_hints_fast(pk, &sig)?;
+            verify_signature(pk, &sh, &sig)?;
+        }
+        Ok(())
+    }
+
     /// Verify `>= M` valid SQIsign partial signatures from distinct guardians and assemble a
     /// canonical Scruple L1 `Transaction` with `TxAuth::Multisig` entries.
     ///
@@ -594,11 +679,12 @@ impl VaultKeyManager {
     }
 
     /// Decide whether a new deposit quote routes directly to Cold Reserve Vault or Hot Payout Pool
-    /// per SIP-0002 v1.1 §5.2:
-    /// - Whenever `hot_pool_balance >= hot_pool_cap_grains`, ALL new deposits route directly to
-    ///   air-gapped Cold Reserve Vault.
-    /// - If Cold Reserve has pre-derived pubkeys available and `hot_pool_balance + amount > cap`,
-    ///   route to Cold Reserve.
+    /// per SIP-0002 v1.1 §5.2 & H1:
+    /// - Whenever `hot_pool_balance >= hot_pool_cap_grains` or `hot_pool_balance + amount > cap`,
+    ///   new deposits MUST route directly to air-gapped Cold Reserve Vault.
+    /// - If Cold Reserve pre-derived HD slots are exhausted at `next_cold_index`, returns
+    ///   `Err(FedError::PolicyViolation)` (HTTP 503) rather than silently spilling Cold deposits
+    ///   into the online Hot Payout Pool!
     /// - Otherwise, small deposits may route to Hot Payout Pool to replenish hot liquidity.
     pub fn select_deposit_tier(
         &self,
@@ -606,20 +692,19 @@ impl VaultKeyManager {
         deposit_amount_grains: u64,
         policy: &HotSignerPolicy,
         next_cold_index: u32,
-    ) -> VaultTier {
-        let has_cold_slot = self.cold_pubkey_batches.contains_key(&next_cold_index);
-        if !has_cold_slot {
-            return VaultTier::HotPayoutPool;
+    ) -> FedResult<VaultTier> {
+        let should_route_cold = hot_pool_balance_grains >= policy.hot_pool_cap_grains
+            || hot_pool_balance_grains.saturating_add(deposit_amount_grains)
+                > policy.hot_pool_cap_grains;
+        if should_route_cold {
+            if !self.cold_pubkey_batches.contains_key(&next_cold_index) {
+                return Err(FedError::PolicyViolation(format!(
+                    "cold reserve HD address pool exhausted at index {next_cold_index}; refusing to spill Cold deposit into Hot Payout Pool"
+                )));
+            }
+            return Ok(VaultTier::ColdReserve);
         }
-        if hot_pool_balance_grains >= policy.hot_pool_cap_grains {
-            return VaultTier::ColdReserve;
-        }
-        if hot_pool_balance_grains.saturating_add(deposit_amount_grains)
-            > policy.hot_pool_cap_grains
-        {
-            return VaultTier::ColdReserve;
-        }
-        VaultTier::HotPayoutPool
+        Ok(VaultTier::HotPayoutPool)
     }
 }
 
@@ -793,8 +878,10 @@ impl IsolatedHotSigner {
                 );
             }
         }
-        if change_address.tier != VaultTier::HotPayoutPool {
-            return Err(self.trip("melt batch change address is not in Hot Payout Pool"));
+        if change_address.tier != VaultTier::HotPayoutPool || change_address.index != 0 {
+            return Err(
+                self.trip("melt batch change address must be reserved Hot Payout Pool index 0")
+            );
         }
 
         // 5. Assemble deterministic canonical outputs (<= 63 melt payouts + optional 1 Hot change).
@@ -966,11 +1053,14 @@ impl IsolatedHotSigner {
             ));
         }
         if sweep_dest.tier != VaultTier::HotPayoutPool
+            || sweep_dest.index != 0
             || sweep_inputs
                 .iter()
                 .any(|u| u.tier != VaultTier::HotPayoutPool)
         {
-            return Err(self.trip("anti-zombie sweep must operate strictly within Hot Payout Pool"));
+            return Err(self.trip(
+                "anti-zombie sweep must operate strictly within Hot Payout Pool and return to reserved index 0",
+            ));
         }
 
         let fee = estimate_multisig_tx_fee(
@@ -1585,7 +1675,6 @@ mod tests {
                 .unwrap();
 
         let hot0 = vault.derive_address(VaultTier::HotPayoutPool, 0).unwrap();
-        let hot1 = vault.derive_address(VaultTier::HotPayoutPool, 1).unwrap();
         assert!(hot0.address.starts_with("txsl1z"));
 
         let hot_utxo = VaultUtxoRecord {
@@ -1630,6 +1719,7 @@ mod tests {
             total_minted_grains: 100_000_000,
             total_confirmed_melted_grains: 0,
             total_swap_fees_grains: 0,
+            inflight_mined_melt_liabilities_grains: 0,
         };
         let signed = signer
             .authorize_and_sign_melt_batch(
@@ -1637,7 +1727,7 @@ mod tests {
                 solvent,
                 std::slice::from_ref(&ok_melt),
                 std::slice::from_ref(&hot_utxo),
-                &hot1,
+                &hot0,
                 &vault,
             )
             .unwrap();
@@ -1656,7 +1746,7 @@ mod tests {
                 solvent,
                 &[over_limit_melt],
                 std::slice::from_ref(&hot_utxo),
-                &hot1,
+                &hot0,
                 &vault,
             )
             .unwrap_err();
@@ -1671,6 +1761,7 @@ mod tests {
             total_minted_grains: 100_000_000,
             total_confirmed_melted_grains: 0,
             total_swap_fees_grains: 0,
+            inflight_mined_melt_liabilities_grains: 0,
         };
         let err2 = signer
             .authorize_and_sign_melt_batch(
@@ -1678,7 +1769,7 @@ mod tests {
                 insolvent,
                 &[ok_melt],
                 &[hot_utxo],
-                &hot1,
+                &hot0,
                 &vault,
             )
             .unwrap_err();

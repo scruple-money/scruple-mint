@@ -1,10 +1,15 @@
 //! Winterfell FRI-based STARK prover and verifier for SIP-0002 Swap & Melt transactions.
 
+use std::panic::{catch_unwind, AssertUnwindSafe};
+
 use winterfell::{
     crypto::{hashers::Blake3_256, DefaultRandomCoin, MerkleTree},
-    math::{fields::f64::BaseElement, FieldElement},
+    math::{
+        fields::{f64::BaseElement, QuadExtension},
+        FieldElement, StarkField,
+    },
     matrix::ColMatrix,
-    verify, AcceptableOptions, AuxRandElements, BatchingMethod, CompositionPoly,
+    verify, AcceptableOptions, Air, AuxRandElements, BatchingMethod, ByteWriter, CompositionPoly,
     CompositionPolyTrace, ConstraintCompositionCoefficients, DefaultConstraintCommitment,
     DefaultConstraintEvaluator, DefaultTraceLde, FieldExtension, PartitionOptions, Proof,
     ProofOptions, Prover, StarkDomain, TraceInfo, TracePolyTable, TraceTable,
@@ -136,10 +141,26 @@ pub(crate) fn prove_swap_melt_with_options(
     StarkProofBytes::new(bytes)
 }
 
-/// Validate `TraceInfo` and `ProofOptions` strictly before passing untrusted proofs
-/// into `winterfell::verify`, preventing out-of-bounds panics on malformed trace widths
-/// and rejecting weakened FRI/STARK parameters.
-fn validate_proof_header(proof: &Proof, expected_len: usize) -> Result<(), ZkError> {
+/// Validate `Context`, `TraceInfo`, `ProofOptions`, `num_unique_queries`, `OodFrame`, and
+/// `FriProof` strictly before passing untrusted proofs into `winterfell::verify`, preventing
+/// out-of-bounds / assertion / overflow panics in Winterfell 0.13.1 and rejecting weakened
+/// FRI/STARK parameters.
+fn validate_proof_header(
+    proof: &Proof,
+    public_inputs: &SwapMeltPublicInputs,
+    expected_len: usize,
+) -> Result<(), ZkError> {
+    // 1. Validate base field modulus BEFORE `conjectured_security()` or `Context::to_elements()`
+    //    (prevents 0-modulus u32 underflow in `ConjecturedSecurity::compute` and >=15-byte
+    //    `from_bytes_with_padding` panic in `winter-math`).
+    let expected_modulus = BaseElement::get_modulus_le_bytes();
+    if proof.context.field_modulus_bytes() != expected_modulus.as_slice() {
+        return Err(ZkError::VerificationFailed(format!(
+            "unexpected field modulus bytes (len {}): expected Goldilocks base field",
+            proof.context.field_modulus_bytes().len()
+        )));
+    }
+
     let trace_info = proof.trace_info();
     if trace_info.width() != NUM_COLS || trace_info.main_trace_width() != NUM_COLS {
         return Err(ZkError::VerificationFailed(format!(
@@ -223,7 +244,117 @@ fn validate_proof_header(proof: &Proof, expected_len: usize) -> Result<(), ZkErr
             sec.bits()
         )));
     }
+
+    // 2. Construct the expected SwapMeltAir to verify exact constraint count, OOD quotient count,
+    //    and expected FRI layer count (all inputs to `SwapMeltAir::new` are already validated above).
+    let air = SwapMeltAir::new(
+        trace_info.clone(),
+        AirPublicInputs {
+            inner: public_inputs.clone(),
+        },
+        opts.clone(),
+    );
+    let expected_num_constraints =
+        air.context().num_assertions() + air.context().num_transition_constraints();
+    if proof.context.num_constraints() != expected_num_constraints {
+        return Err(ZkError::VerificationFailed(format!(
+            "unexpected num_constraints {}: expected {expected_num_constraints}",
+            proof.context.num_constraints()
+        )));
+    }
+
+    // 3. Enforce `0 < num_unique_queries <= opts.num_queries()` (prevents `num_queries > 0`
+    //    assertion panic in `Queries::parse`) and single-segment trace query layout.
+    let num_unique_queries = proof.num_unique_queries as usize;
+    if num_unique_queries == 0 || num_unique_queries > opts.num_queries() {
+        return Err(ZkError::VerificationFailed(format!(
+            "invalid num_unique_queries {num_unique_queries}: expected 1..={}",
+            opts.num_queries()
+        )));
+    }
+    if proof.trace_queries.len() != 1 {
+        return Err(ZkError::VerificationFailed(format!(
+            "unexpected trace query segments {}: expected 1",
+            proof.trace_queries.len()
+        )));
+    }
+
+    // 4. Validate `OodFrame` wire layout (`frame_size == 2` and exact row byte lengths for both
+    //    trace states and quotient states) before `OodFrame::parse` asserts `frame_size == 2`.
+    let mut ood_bytes = Vec::new();
+    ood_bytes.write(&proof.ood_frame);
+    if ood_bytes.len() < 4 {
+        return Err(ZkError::VerificationFailed("truncated OOD frame".into()));
+    }
+    let trace_states_len = u16::from_le_bytes([ood_bytes[0], ood_bytes[1]]) as usize;
+    let trace_states_end = 2 + trace_states_len;
+    if trace_states_end + 2 > ood_bytes.len() {
+        return Err(ZkError::VerificationFailed(
+            "malformed OOD trace frame length".into(),
+        ));
+    }
+    let trace_states = &ood_bytes[2..trace_states_end];
+    let ext_elem_bytes = QuadExtension::<BaseElement>::ELEMENT_BYTES;
+    let expected_trace_states_len = 1 + NUM_COLS * 2 * ext_elem_bytes;
+    if trace_states.first() != Some(&2) || trace_states.len() != expected_trace_states_len {
+        return Err(ZkError::VerificationFailed(format!(
+            "invalid OOD trace frame (frame_size={:?}, len={}, expected len={expected_trace_states_len})",
+            trace_states.first(),
+            trace_states.len()
+        )));
+    }
+    let quotient_states_len =
+        u16::from_le_bytes([ood_bytes[trace_states_end], ood_bytes[trace_states_end + 1]]) as usize;
+    let quotient_states_start = trace_states_end + 2;
+    let quotient_states_end = quotient_states_start + quotient_states_len;
+    if quotient_states_end != ood_bytes.len() {
+        return Err(ZkError::VerificationFailed(
+            "malformed OOD quotient frame length".into(),
+        ));
+    }
+    let quotient_states = &ood_bytes[quotient_states_start..quotient_states_end];
+    let num_quotients = air.context().num_constraint_composition_columns();
+    let expected_quotient_states_len = 1 + num_quotients * 2 * ext_elem_bytes;
+    if quotient_states.first() != Some(&2) || quotient_states.len() != expected_quotient_states_len
+    {
+        return Err(ZkError::VerificationFailed(format!(
+            "invalid OOD quotient frame (frame_size={:?}, len={}, expected len={expected_quotient_states_len})",
+            quotient_states.first(),
+            quotient_states.len()
+        )));
+    }
+
+    // 5. Validate `FriProof` layer count and `num_partitions` exponent (`0` => 1 partition)
+    //    without calling `FriProof::num_partitions()`, which overflows `2usize.pow(exp)` for
+    //    `exp >= usize::BITS` (or wraps to 0 causing div-by-zero in release builds).
+    let expected_fri_layers = fri.num_fri_layers(air.lde_domain_size());
+    if proof.fri_proof.num_layers() != expected_fri_layers {
+        return Err(ZkError::VerificationFailed(format!(
+            "unexpected FRI layer count {}: expected {expected_fri_layers}",
+            proof.fri_proof.num_layers()
+        )));
+    }
+    let mut fri_bytes = Vec::new();
+    fri_bytes.write(&proof.fri_proof);
+    if fri_bytes.last() != Some(&0) {
+        return Err(ZkError::VerificationFailed(format!(
+            "unsupported FRI num_partitions exponent {:?}: expected 0 (1 partition)",
+            fri_bytes.last()
+        )));
+    }
+
     Ok(())
+}
+
+/// Extract a diagnostic message from a caught panic payload.
+fn panic_payload_message(payload: Box<dyn std::any::Any + Send>) -> String {
+    if let Some(s) = payload.downcast_ref::<&str>() {
+        (*s).to_string()
+    } else if let Some(s) = payload.downcast_ref::<String>() {
+        s.clone()
+    } else {
+        "unknown panic payload".to_string()
+    }
 }
 
 /// Verify a SIP-0002 Swap & Melt STARK proof against the supplied public inputs.
@@ -232,12 +363,14 @@ fn validate_proof_header(proof: &Proof, expected_len: usize) -> Result<(), ZkErr
 /// - Public input bounds (`1..=4` inputs, `0..=4` outputs, distinct nullifiers & commitments,
 ///   `melt_amount < 2^62`, `fee < 2^62`),
 /// - Hard `max_stark_proof_bytes = 65,536` cap (SIP-0002 §8.6),
-/// - Strict trace width (`NUM_COLS == 135`), single-segment layout, empty metadata, and
-///   canonical trace length matching `(k_in, k_out)`,
+/// - Strict base field modulus (`f64` Goldilocks), trace width (`NUM_COLS == 135`), single-segment
+///   layout, empty metadata, canonical trace length matching `(k_in, k_out)`, exact constraint count,
+///   valid `num_unique_queries`, well-formed `OodFrame` (`frame_size == 2`), and valid `FriProof`
+///   layer count and partition exponent,
 /// - Pinned FRI/STARK options (`blowup=32`, `num_queries>=16`, `grinding>=20`, `fold=8`,
 ///   `Quadratic` extension, `>= 100`-bit conjectured security),
 /// - Full FRI + AIR polynomial verification with `bind_digest` constrained both in-circuit
-///   and in the BLAKE3 Fiat-Shamir transcript.
+///   and in the BLAKE3 Fiat-Shamir transcript, guarded by `catch_unwind` defense-in-depth.
 pub fn verify_swap_melt(
     public_inputs: &SwapMeltPublicInputs,
     proof_bytes: &StarkProofBytes,
@@ -249,23 +382,39 @@ pub fn verify_swap_melt(
             StarkProofBytes::MAX_LEN,
         ));
     }
-    let proof = Proof::from_bytes(proof_bytes.as_bytes())
-        .map_err(|e| ZkError::InvalidProofEncoding(e.to_string()))?;
+    let proof = catch_unwind(AssertUnwindSafe(|| {
+        Proof::from_bytes(proof_bytes.as_bytes())
+    }))
+    .map_err(|payload| {
+        ZkError::InvalidProofEncoding(format!(
+            "STARK proof deserialization panicked: {}",
+            panic_payload_message(payload)
+        ))
+    })?
+    .map_err(|e| ZkError::InvalidProofEncoding(e.to_string()))?;
 
     let expected_len = required_trace_length(
         public_inputs.nullifiers.len(),
         public_inputs.out_commitments.len(),
     );
-    validate_proof_header(&proof, expected_len)?;
+    validate_proof_header(&proof, public_inputs, expected_len)?;
 
     let air_pub = AirPublicInputs {
         inner: public_inputs.clone(),
     };
-    verify::<SwapMeltAir, Blake3Hash, Blake3Coin, Blake3Vc>(
-        proof,
-        air_pub,
-        &AcceptableOptions::MinConjecturedSecurity(MIN_CONJECTURED_SECURITY_BITS),
-    )
+    catch_unwind(AssertUnwindSafe(|| {
+        verify::<SwapMeltAir, Blake3Hash, Blake3Coin, Blake3Vc>(
+            proof,
+            air_pub,
+            &AcceptableOptions::MinConjecturedSecurity(MIN_CONJECTURED_SECURITY_BITS),
+        )
+    }))
+    .map_err(|payload| {
+        ZkError::VerificationFailed(format!(
+            "STARK verifier panicked: {}",
+            panic_payload_message(payload)
+        ))
+    })?
     .map_err(|e| ZkError::VerificationFailed(e.to_string()))
 }
 

@@ -61,6 +61,15 @@ fn build_engine<V: StarkVerifier>(
     seed_salt: u8,
     verifier: V,
 ) -> EngineFixture<V> {
+    build_engine_with_url(network, seed_salt, verifier, None)
+}
+
+fn build_engine_with_url<V: StarkVerifier>(
+    network: Network,
+    seed_salt: u8,
+    verifier: V,
+    guardian_url: Option<&str>,
+) -> EngineFixture<V> {
     let mut cold_seeds = Vec::new();
     let mut hot_seeds = Vec::new();
     let mut descriptors = Vec::new();
@@ -75,7 +84,9 @@ fn build_engine<V: StarkVerifier>(
         descriptors.push(GuardianDescriptor {
             guardian_id: i,
             name: format!("g{i}"),
-            url: format!("http://127.0.0.1:0/g{i}"),
+            url: guardian_url
+                .map(ToOwned::to_owned)
+                .unwrap_or_else(|| format!("http://127.0.0.1:0/g{i}")),
             mldsa65_pk: bft.public_key.to_vec(),
             cold_master_pk: cold_pk,
             hot_master_pk: hot_pk,
@@ -1317,7 +1328,7 @@ async fn restore_across_retired_and_active_trees_with_spent_notes_and_cross_tree
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
-    let fix = build_engine(Network::Devnet, 51, ScrupleCashZkVerifier);
+    let fix = build_engine_with_url(Network::Devnet, 51, ScrupleCashZkVerifier, Some(&base_url));
     let fed_id = fix.fed_id;
 
     let state = ApiState::new(
@@ -1633,7 +1644,10 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
         .unwrap();
     let upstream_addr = listener.local_addr().unwrap();
 
-    let fix = build_engine(Network::Devnet, 61, ScrupleCashZkVerifier);
+    let fault = Arc::new(Mutex::new(None::<ProxyFault>));
+    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
+
+    let fix = build_engine_with_url(Network::Devnet, 61, ScrupleCashZkVerifier, Some(&proxy_url));
     let fed_id = fix.fed_id;
     let state = ApiState::new(
         Arc::clone(&fix.engine),
@@ -1647,9 +1661,6 @@ async fn fault_injecting_http_proxy_wal_recovery_for_mint_send_melt_and_path_b_s
     tokio::spawn(async move {
         let _ = serve_listener(listener, router, shutdown_rx).await;
     });
-
-    let fault = Arc::new(Mutex::new(None::<ProxyFault>));
-    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
 
     let alice_dir = tempfile::tempdir().unwrap();
     let bob_dir = tempfile::tempdir().unwrap();
@@ -1805,7 +1816,7 @@ async fn tree_rotation_before_uncommitted_mint_and_receive_reallocates_on_active
     let addr = listener.local_addr().unwrap();
     let base_url = format!("http://{addr}");
 
-    let fix = build_engine(Network::Devnet, 71, ScrupleCashZkVerifier);
+    let fix = build_engine_with_url(Network::Devnet, 71, ScrupleCashZkVerifier, Some(&base_url));
     let fed_id = fix.fed_id;
     let state = ApiState::new(
         Arc::clone(&fix.engine),
@@ -1920,7 +1931,15 @@ async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topu
         .unwrap();
     let upstream_addr = listener.local_addr().unwrap();
 
-    let fix_http = build_engine(Network::Devnet, 81, TestDigestStarkVerifier);
+    let fault = Arc::new(Mutex::new(None::<ProxyFault>));
+    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
+
+    let fix_http = build_engine_with_url(
+        Network::Devnet,
+        81,
+        TestDigestStarkVerifier,
+        Some(&proxy_url),
+    );
     let fed_id = fix_http.fed_id;
     let state = ApiState::new(
         Arc::clone(&fix_http.engine),
@@ -1934,9 +1953,6 @@ async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topu
     tokio::spawn(async move {
         let _ = serve_listener(listener, router, shutdown_rx).await;
     });
-
-    let fault = Arc::new(Mutex::new(None::<ProxyFault>));
-    let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
 
     let wdir = tempfile::tempdir().unwrap();
     let (mut wallet, _) =
@@ -2237,9 +2253,10 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
             DistributedBftDriver::new(
                 Arc::clone(&engine),
                 loaded.peer_urls,
-                Some(Duration::from_millis(800)),
+                Some(Duration::from_secs(5)),
             )
-            .unwrap(),
+            .unwrap()
+            .with_leader_inactivity_timeout(Duration::from_millis(50)),
         );
         let state = ApiState::new(
             Arc::clone(&engine),
@@ -2298,13 +2315,39 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
     let bob_joined = bob.join_federation(&public_urls, None).await.unwrap();
     assert_eq!(bob_joined.federation_id, fed_id);
 
+    async fn live_leader_idx(nodes: &[LiveDistributedGuardian]) -> usize {
+        for _ in 0..4 {
+            for n in nodes {
+                let _ = n.driver.sync_from_peers().await;
+            }
+            for (idx, n) in nodes.iter().enumerate() {
+                if n.driver.is_current_leader().await {
+                    return idx;
+                }
+            }
+            // Expected leader is offline (killed Guardian #1): trigger watchdog view-change.
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            for n in nodes {
+                if n.driver.check_leader_watchdog().await.unwrap_or(false) {
+                    break;
+                }
+            }
+        }
+        panic!("no live guardian became BFT leader after view-change");
+    }
+
     // 7. Alice mint_quote -> L1 deposit -> 3-of-4 distributed deposit consensus -> real Mint.
     let mint_q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
     let (_dep_ver, dep_hash) = parse_bech32m_for_network(&mint_q.address, network).unwrap();
     rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
     rpc.mine_empty_blocks(6); // Testnet standard_confirmations = 6
 
-    let dep_rep = nodes[0].driver.tick_distributed_deposits().await.unwrap();
+    let dep_leader = live_leader_idx(&nodes).await;
+    let dep_rep = nodes[dep_leader]
+        .driver
+        .tick_distributed_deposits()
+        .await
+        .unwrap();
     assert_eq!(dep_rep.quotes_confirmed, 1);
 
     let (minted_note, mint_resp) = alice.mint(&fed_id, &mint_q.quote_id).await.unwrap();
@@ -2377,15 +2420,30 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
     assert_eq!(melt_sub.response.state, MeltState::Pending);
     assert_eq!(melt_sub.change_grains, 24_999);
 
-    let melt_rep = nodes[0].driver.tick_distributed_melts().await.unwrap();
-    assert_eq!(melt_rep.batches_proposed, 1);
-    assert_eq!(melt_rep.batches_broadcast, 1);
+    let mut batches_proposed = 0usize;
+    let mut batches_broadcast = 0usize;
+    for _ in 0..4 {
+        let melt_leader = live_leader_idx(&nodes).await;
+        let rep = nodes[melt_leader]
+            .driver
+            .tick_distributed_melts()
+            .await
+            .unwrap();
+        batches_proposed += rep.batches_proposed;
+        batches_broadcast += rep.batches_broadcast;
+        if rep.batches_proposed == 0 && rep.batches_broadcast == 0 {
+            break;
+        }
+    }
+    assert_eq!(batches_proposed, 1);
+    assert_eq!(batches_broadcast, 1);
 
     // Mine the broadcast 3-of-4 SQIsign multisig payout tx and reach 6 Testnet confirmations!
     rpc.mine_mempool_block();
     rpc.mine_empty_blocks(6);
 
-    let confirmed_batches = nodes[1]
+    let conf_leader = live_leader_idx(&nodes).await;
+    let confirmed_batches = nodes[conf_leader]
         .driver
         .tick_distributed_l1_confirmations()
         .await
@@ -2428,7 +2486,7 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
         DistributedBftDriver::new(
             Arc::clone(&g1_engine),
             restarted.peer_urls,
-            Some(Duration::from_millis(800)),
+            Some(Duration::from_secs(5)),
         )
         .unwrap(),
     );

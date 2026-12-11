@@ -285,6 +285,13 @@ impl GuardianQuorum {
         digest: &Hash32,
         sigs: &[GuardianSignature],
     ) -> FedResult<()> {
+        if sigs.len() > self.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "quorum signature count {} exceeds guardian count {}",
+                sigs.len(),
+                self.guardians.len()
+            )));
+        }
         let mut valid_signers = BTreeSet::new();
         for s in sigs {
             if !valid_signers.contains(&s.guardian_id) {

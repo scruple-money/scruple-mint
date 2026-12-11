@@ -22,15 +22,70 @@ use scruple_cash_core::{
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, init_guardian_dir,
     load_federation_auto, serve_listener, ApiConfig, ApiState, AssembleFederationParams,
-    DistributedBftDriver, ForwardActionRequest, InitGuardianParams, MeltSigRequest,
-    PolicyOverrides, RateLimitConfig, TxObsRequest, ViewChangeResponse, LOCAL_GUARDIAN_KEY_FILE,
+    DistributedBftDriver, DistributedDepositReport, DistributedMeltReport, ForwardActionRequest,
+    InitGuardianParams, MeltSigRequest, PolicyOverrides, RateLimitConfig, TxObsRequest,
+    ViewChangeResponse, LOCAL_GUARDIAN_KEY_FILE,
 };
 use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction, BftLogEntry,
     BftProposal, CommitQc, DepositObservation, FedStorage, FederationConfig, FederationEngine,
-    GuardianPublicBundle, LocalGuardianSecretFile, MockScrupleL1Rpc, Output, PrepareQc,
-    ScrupleL1Rpc, SwapMeltStatement, TestDigestStarkVerifier, VaultTier,
+    GovernanceActionKind, GovernanceCert, GuardianPublicBundle, LocalGuardianSecretFile,
+    MockScrupleL1Rpc, Output, PreCommitQc, PrepareQc, ScrupleL1Rpc, SwapMeltStatement,
+    TestDigestStarkVerifier, VaultTier,
 };
+
+async fn current_leader_idx(nodes: &[LiveGuardianNode]) -> usize {
+    for n in nodes {
+        let _ = n.driver.sync_from_peers().await;
+    }
+    let next_seq = nodes
+        .iter()
+        .map(|n| n.engine.bft_replica_state().unwrap().current_epoch_seq)
+        .max()
+        .unwrap_or(0)
+        + 1;
+    let leader_gid = nodes[0].engine.expected_leader(next_seq, 0);
+    nodes
+        .iter()
+        .position(|n| n.guardian_id == leader_gid)
+        .unwrap()
+}
+
+async fn drive_deposits_as_leader(nodes: &[LiveGuardianNode]) -> DistributedDepositReport {
+    let idx = current_leader_idx(nodes).await;
+    nodes[idx].driver.tick_distributed_deposits().await.unwrap()
+}
+
+async fn drive_melts_as_leader(nodes: &[LiveGuardianNode]) -> DistributedMeltReport {
+    let mut total = DistributedMeltReport::default();
+    for _ in 0..4 {
+        let idx = current_leader_idx(nodes).await;
+        let rep = nodes[idx].driver.tick_distributed_melts().await.unwrap();
+        let made_progress = rep.batches_proposed > 0
+            || rep.batches_broadcast > 0
+            || rep.batches_confirmed > 0
+            || rep.batches_invalidating > 0
+            || rep.batches_refunded > 0;
+        total.batches_proposed += rep.batches_proposed;
+        total.batches_broadcast += rep.batches_broadcast;
+        total.batches_confirmed += rep.batches_confirmed;
+        total.batches_invalidating += rep.batches_invalidating;
+        total.batches_refunded += rep.batches_refunded;
+        if !made_progress {
+            break;
+        }
+    }
+    total
+}
+
+async fn drive_l1_confirmations_as_leader(nodes: &[LiveGuardianNode]) -> usize {
+    let idx = current_leader_idx(nodes).await;
+    nodes[idx]
+        .driver
+        .tick_distributed_l1_confirmations()
+        .await
+        .unwrap()
+}
 
 struct LiveGuardianNode {
     guardian_id: u8,
@@ -358,7 +413,16 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
             timestamp_unix: now_ts,
             nonce: [0x11; 16],
             view_change_msgs: vec![],
-            action: BftAction::ResetCircuitBreaker,
+            action: BftAction::ResetCircuitBreaker {
+                gov_cert: GovernanceCert {
+                    federation_id: fed_id,
+                    action_kind: GovernanceActionKind::ResetCircuitBreaker,
+                    payload_hash: GovernanceCert::payload_hash_reset_circuit_breaker(),
+                    nonce: 1,
+                    max_epoch_seq: 100,
+                    sigs: vec![],
+                },
+            },
             sig: vec![0xDE; 64],
         })
         .send()
@@ -424,11 +488,7 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
     rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
     rpc.mine_empty_blocks(3);
 
-    let dep_rep = nodes[follower_idx]
-        .driver
-        .tick_distributed_deposits()
-        .await
-        .unwrap();
+    let dep_rep = drive_deposits_as_leader(&nodes).await;
     assert_eq!(dep_rep.quotes_confirmed, 1);
 
     let paid_quote: MintQuote = client
@@ -591,18 +651,14 @@ async fn four_server_distributed_http_bft_full_lifecycle_failover_and_catchup() 
     assert_eq!(melt_resp.state, MeltState::Pending);
 
     // Propose melt batch + collect 3-of-4 single-key SQIsign partial sigs + assemble + broadcast!
-    let melt_rep = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    let melt_rep = drive_melts_as_leader(&nodes).await;
     assert_eq!(melt_rep.batches_proposed, 1);
     assert_eq!(melt_rep.batches_broadcast, 1);
 
     // Mine the broadcast L1 melt tx to Devnet standard confirmations (2 blocks) and confirm!
     rpc.mine_mempool_block();
     rpc.mine_empty_blocks(2);
-    let confirmed_batches = nodes[2]
-        .driver
-        .tick_distributed_l1_confirmations()
-        .await
-        .unwrap();
+    let confirmed_batches = drive_l1_confirmations_as_leader(&nodes).await;
     assert_eq!(confirmed_batches, 1);
 
     // Verify L1 recipient received exact 100,000 grains AND all 4 servers converged bit-for-bit!
@@ -917,15 +973,7 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
     let (_v, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
     rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 120_000)]);
     rpc.mine_empty_blocks(3);
-    assert_eq!(
-        nodes[0]
-            .driver
-            .tick_distributed_deposits()
-            .await
-            .unwrap()
-            .quotes_confirmed,
-        1
-    );
+    assert_eq!(drive_deposits_as_leader(&nodes).await.quotes_confirmed, 1);
 
     let secret0: Hash32 = [0xD1; 32];
     let note_id0 = compute_note_id(&secret0);
@@ -1026,7 +1074,7 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
 
     // Propose & broadcast melt batch -> then verify H2 (Byzantine forged-log peer fallback) on
     // pure BFT-committed epochs BEFORE advancing consensus clock out-of-band for C3 timeout test!
-    let rep1 = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    let rep1 = drive_melts_as_leader(&nodes).await;
     assert_eq!(rep1.batches_proposed, 1);
     assert_eq!(rep1.batches_broadcast, 1);
 
@@ -1046,16 +1094,33 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
                 prev_epoch_hash: [0xEE; 32],
                 proposer_id: 1,
                 epoch_timestamp: 1_800_000_000,
-                action: BftAction::ResetCircuitBreaker,
+                action: BftAction::ResetCircuitBreaker {
+                    gov_cert: GovernanceCert {
+                        federation_id: fed_id,
+                        action_kind: GovernanceActionKind::ResetCircuitBreaker,
+                        payload_hash: GovernanceCert::payload_hash_reset_circuit_breaker(),
+                        nonce: seq,
+                        max_epoch_seq: 1000,
+                        sigs: vec![],
+                    },
+                },
                 proposer_sig: vec![0xFF; 64],
                 high_qc: None,
-                high_qc_action_digest: None,
             },
             prepare_qc: PrepareQc {
                 federation_id: fed_id,
                 epoch_seq: seq,
                 view: 0,
                 proposal_hash: [0xAA; 32],
+                action_digest: [0xCC; 32],
+                votes: vec![],
+            },
+            pre_commit_qc: PreCommitQc {
+                federation_id: fed_id,
+                epoch_seq: seq,
+                view: 0,
+                proposal_hash: [0xAA; 32],
+                action_digest: [0xCC; 32],
                 votes: vec![],
             },
             commit_qc: CommitQc {
@@ -1133,14 +1198,14 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
     }
 
     // `tick_distributed_melts` detects timeout -> ProposeAntiZombieSweep -> 3-of-4 partial SQIsign sweep -> submit!
-    let rep_az = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    let rep_az = drive_melts_as_leader(&nodes).await;
     assert_eq!(rep_az.batches_invalidating, 1);
     assert_eq!(rep_az.batches_refunded, 0);
 
     // Mine anti-zombie sweep tx to Devnet standard confirmations (2 blocks) -> RefundMeltBatch!
     rpc.mine_mempool_block();
     rpc.mine_empty_blocks(2);
-    let rep_ref = nodes[0].driver.tick_distributed_melts().await.unwrap();
+    let rep_ref = drive_melts_as_leader(&nodes).await;
     assert_eq!(rep_ref.batches_refunded, 1);
 
     for node in &nodes {
@@ -1295,6 +1360,614 @@ async fn distributed_bft_audit_hardening_c2_c3_c4_h2_h3_m4() {
         "M4: blackholed peer stalled quorum for {elapsed:?} (expected < 2s with 8s peer timeout)"
     );
     blackhole_task.abort();
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}
+
+#[tokio::test]
+async fn wave2_c3_c7_h4_h5_m1_distributed_http_regressions() {
+    use axum::routing::post;
+    use scruple_cash_core::compute_mint_quote_attestation_digest;
+    use scruple_mint_api::FinalizeCommitQcRequest;
+    use scruple_mint_fed::MeltPartialSig;
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths: Vec<PathBuf> = (1..=4)
+        .map(|i| dir.path().join(format!("w2_g{i}.redb")))
+        .collect();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes, _bundles, _secrets, peer_url_map) =
+        spawn_four_server_cluster(rpc.clone(), &db_paths).await;
+    let client = reqwest::Client::new();
+    let fed_id = nodes[0].engine.federation_id();
+
+    // --- 1. C7-driver: Distributed `POST /v1/mint/quote/xsl` immediately returns >= M valid guardian_sigs! ---
+    let seq1_leader = nodes[0].engine.expected_leader(1, 0);
+    let follower_idx = nodes
+        .iter()
+        .position(|n| n.guardian_id != seq1_leader)
+        .unwrap();
+    let mq: MintQuote = client
+        .post(format!(
+            "{}/v1/mint/quote/xsl",
+            nodes[follower_idx].public_url
+        ))
+        .json(&MintQuoteRequest {
+            amount_grains: 120_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert!(
+        mq.guardian_sigs.len() >= 3,
+        "C7: distributed POST /v1/mint/quote/xsl MUST immediately return >= M guardian_sigs, got {}",
+        mq.guardian_sigs.len()
+    );
+    let mq_digest = compute_mint_quote_attestation_digest(
+        &fed_id,
+        &mq.quote_id,
+        &mq.address,
+        mq.amount_grains,
+        mq.expiry_unix,
+    );
+    nodes[0]
+        .engine
+        .quorum()
+        .verify_quorum_digest(&mq_digest, &mq.guardian_sigs)
+        .expect("C7: returned MintQuote guardian_sigs must verify against ML-DSA-65 quorum");
+
+    // --- 2. C3: Forwarding unauthorized governance actions OR internal leader-only actions MUST be rejected! ---
+    let now_ts = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let sign_forward = |sender_idx: usize, nonce_byte: u8, action: BftAction| {
+        let mut req = ForwardActionRequest {
+            federation_id: fed_id,
+            from_guardian_id: nodes[sender_idx].guardian_id,
+            min_view: 0,
+            timestamp_unix: now_ts,
+            nonce: [nonce_byte; 16],
+            view_change_msgs: vec![],
+            action,
+            sig: Vec::new(),
+        };
+        req.sig = nodes[sender_idx]
+            .engine
+            .quorum()
+            .sign_local_digest(&req.digest())
+            .unwrap()
+            .signature;
+        req
+    };
+
+    // 2a. Validly peer-signed ForwardActionRequest for EnterMigrating WITHOUT valid GovernanceCert -> REJECTED!
+    let unauth_mig = sign_forward(
+        1,
+        0x71,
+        BftAction::EnterMigrating {
+            target_fed_id: [0x99; 32],
+            deadline_unix: now_ts + 100_000,
+            gov_cert: GovernanceCert {
+                federation_id: fed_id,
+                action_kind: GovernanceActionKind::EnterMigrating,
+                payload_hash: GovernanceCert::payload_hash_enter_migrating(
+                    &[0x99; 32],
+                    now_ts + 100_000,
+                ),
+                nonce: 1,
+                max_epoch_seq: 100,
+                sigs: vec![],
+            },
+        },
+    );
+    let mig_resp = client
+        .post(format!("{}/internal/v1/bft/forward", nodes[0].peer_url))
+        .json(&unauth_mig)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !mig_resp.status().is_success(),
+        "C3: forwarding EnterMigrating without valid GovernanceCert MUST be rejected"
+    );
+
+    // 2b. Validly peer-signed ForwardActionRequest for ResetCircuitBreaker WITHOUT valid GovernanceCert -> REJECTED!
+    let unauth_rcb = sign_forward(
+        1,
+        0x72,
+        BftAction::ResetCircuitBreaker {
+            gov_cert: GovernanceCert {
+                federation_id: fed_id,
+                action_kind: GovernanceActionKind::ResetCircuitBreaker,
+                payload_hash: GovernanceCert::payload_hash_reset_circuit_breaker(),
+                nonce: 2,
+                max_epoch_seq: 100,
+                sigs: vec![],
+            },
+        },
+    );
+    let rcb_resp = client
+        .post(format!("{}/internal/v1/bft/forward", nodes[0].peer_url))
+        .json(&unauth_rcb)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !rcb_resp.status().is_success(),
+        "C3: forwarding ResetCircuitBreaker without valid GovernanceCert MUST be rejected"
+    );
+
+    // 2c. Validly peer-signed ForwardActionRequest for internal leader-only ConfirmDeposit -> REJECTED!
+    let internal_dep = sign_forward(
+        1,
+        0x73,
+        BftAction::ConfirmDeposit {
+            quote_id: mq.quote_id.clone(),
+            l1_txid: [0x55; 32],
+            confirmed_grains: 120_000,
+            confirmations: 6,
+            observations: vec![],
+        },
+    );
+    let dep_fwd_resp = client
+        .post(format!("{}/internal/v1/bft/forward", nodes[0].peer_url))
+        .json(&internal_dep)
+        .send()
+        .await
+        .unwrap();
+    assert!(
+        !dep_fwd_resp.status().is_success(),
+        "C3: forwarding internal leader-only ConfirmDeposit MUST be rejected on /forward"
+    );
+
+    // --- 3. M1C: Unauthenticated `POST /internal/v1/bft/commit-qc` MUST return 401 Unauthorized! ---
+    let unauth_cqc = client
+        .post(format!("{}/internal/v1/bft/commit-qc", nodes[0].peer_url))
+        .json(&FinalizeCommitQcRequest {
+            federation_id: fed_id,
+            epoch_seq: 1,
+            commit_qc: CommitQc {
+                federation_id: fed_id,
+                epoch_seq: 1,
+                view: 0,
+                proposal_hash: [0x11; 32],
+                result_epoch_id: 1,
+                result_tree_id: 0,
+                result_leaf_count: 0,
+                result_anchor_root: [0x22; 32],
+                epoch_timestamp: now_ts,
+                votes: vec![],
+            },
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(
+        unauth_cqc.status(),
+        401,
+        "M1C: unauthenticated POST /internal/v1/bft/commit-qc MUST return 401 Unauthorized"
+    );
+
+    // --- 4. M1B: `POST /v1/melt/xsl` with missing quote_id rejected immediately (404) without BFT epoch! ---
+    let seq_before_bad_melt = nodes[0]
+        .engine
+        .bft_replica_state()
+        .unwrap()
+        .current_epoch_seq;
+    let bad_melt_resp = client
+        .post(format!("{}/v1/melt/xsl", nodes[0].public_url))
+        .json(&MeltRequest {
+            request_id: "req_missing_quote".into(),
+            quote_id: "mq_does_not_exist".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: [0u8; 32],
+            nullifiers: vec![[0xAA; 32]],
+            out_commitments: vec![],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: [0u8; 32],
+            stark_proof_b64: BASE64_STD.encode([0x01; 32]),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(bad_melt_resp.status(), 404);
+    assert_eq!(
+        nodes[0]
+            .engine
+            .bft_replica_state()
+            .unwrap()
+            .current_epoch_seq,
+        seq_before_bad_melt,
+        "M1B: missing melt quote must be rejected before BFT consensus"
+    );
+
+    // --- 5. H4: Fast Byzantine peer returning valid ML-DSA-65 + EMPTY SQIsign sigs MUST be rejected ---
+    //            in `collect_partial_sigs` before `abort_all()`, allowing the honest 3-of-4 quorum to succeed!
+    let (_v, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 120_000)]);
+    rpc.mine_empty_blocks(3);
+    assert_eq!(drive_deposits_as_leader(&nodes).await.quotes_confirmed, 1);
+
+    let secret0: Hash32 = [0xE1; 32];
+    let note_id0 = compute_note_id(&secret0);
+    let mint_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes[0].public_url))
+        .json(&MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 120_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: note_id0,
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let rx_hash: Hash32 = [0x66; 32];
+    let rx_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+    let melt_q: MeltQuote = client
+        .post(format!("{}/v1/melt/quote/xsl", nodes[0].public_url))
+        .json(&MeltQuoteRequest {
+            address: rx_addr,
+            amount_grains: 60_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cm0 = compute_commitment(&fed_id, 0, 120_000, &BEARER_LOCK_HASH, &note_id0).unwrap();
+    let nf0 = compute_nullifier(&fed_id, 0, &cm0, &secret0);
+    let cm_chg = compute_commitment(
+        &fed_id,
+        0,
+        55_000,
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&[0xE2; 32]),
+    )
+    .unwrap();
+    let bind = compute_melt_bind_digest_with_refund(
+        "req_h4_melt",
+        &melt_q.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &rx_hash,
+        60_000,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+        None,
+    );
+    let mproof = TestDigestStarkVerifier::make_test_proof(&SwapMeltStatement {
+        federation_id: fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf0],
+        out_commitments: vec![cm_chg],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 65_000,
+        fee: 0,
+        bind_digest: bind,
+    });
+    let _mresp: MeltResponse = client
+        .post(format!("{}/v1/melt/xsl", nodes[0].public_url))
+        .json(&MeltRequest {
+            request_id: "req_h4_melt".into(),
+            quote_id: melt_q.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf0],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: bind,
+            stark_proof_b64: BASE64_STD.encode(mproof),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    // First propose the melt batch on the current leader (Phase A).
+    let prop_leader_idx = current_leader_idx(&nodes).await;
+    let rep_prop = nodes[prop_leader_idx]
+        .driver
+        .tick_distributed_melts()
+        .await
+        .unwrap();
+    assert_eq!(rep_prop.batches_proposed, 1);
+
+    // Sync all nodes so the Phase B leader sees the `Broadcasting` batch.
+    let b_leader_idx = current_leader_idx(&nodes).await;
+    let active_batches = nodes[b_leader_idx]
+        .engine
+        .list_active_melt_batches()
+        .unwrap();
+    assert_eq!(active_batches.len(), 1);
+    let batch_id = active_batches[0].batch_id.clone();
+    let batch_txid = active_batches[0].l1_txid;
+
+    // Spin up a FAST (< 1ms) Byzantine peer replacing 1 non-leader guardian on `/internal/v1/bft/melt-sig`
+    // that returns a validly ML-DSA-65-signed `MeltPartialSig` with EMPTY `sigs: vec![]`!
+    let byz_idx = nodes
+        .iter()
+        .position(|n| n.guardian_id != nodes[b_leader_idx].guardian_id)
+        .unwrap();
+    let byz_gid = nodes[byz_idx].guardian_id;
+    let mut bad_partial = MeltPartialSig {
+        federation_id: fed_id,
+        batch_id: batch_id.clone(),
+        l1_txid: batch_txid,
+        guardian_id: byz_gid,
+        sigs: vec![], // EMPTY SQIsign sigs!
+        mldsa_sig: Vec::new(),
+    };
+    bad_partial.mldsa_sig = nodes[byz_idx]
+        .engine
+        .quorum()
+        .sign_local_digest(&bad_partial.digest())
+        .unwrap()
+        .signature;
+    let bad_partial_arc = Arc::new(bad_partial);
+
+    let byz_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let byz_url = format!("http://{}", byz_listener.local_addr().unwrap());
+    let (byz_tx, byz_rx) = watch::channel(false);
+    // Proxy all OTHER peer routes to the real `byz_idx`? No, the 3 honest nodes form a 3-of-4
+    // quorum without `byz_idx`, so the Byzantine peer only needs to serve fast poisoned `/melt-sig`!
+    let byz_router = Router::new().route(
+        "/internal/v1/bft/melt-sig",
+        post(move || {
+            let p = Arc::clone(&bad_partial_arc);
+            async move { Json((*p).clone()) }
+        }),
+    );
+    tokio::spawn(async move {
+        let _ = serve_listener(byz_listener, byz_router, byz_rx).await;
+    });
+
+    let mut h4_peers = peer_url_map.clone();
+    h4_peers.insert(byz_gid, byz_url);
+    let h4_driver = DistributedBftDriver::new(
+        Arc::clone(&nodes[b_leader_idx].engine),
+        h4_peers,
+        Some(Duration::from_secs(2)),
+    )
+    .unwrap();
+    let h4_rep = h4_driver.tick_distributed_melts().await.unwrap();
+    assert_eq!(
+        h4_rep.batches_broadcast, 1,
+        "H4: fast Byzantine empty-SQIsign MeltPartialSig MUST be rejected before abort_all() so honest 3-of-4 quorum broadcasts!"
+    );
+    let _ = byz_tx.send(true);
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}
+
+#[tokio::test]
+async fn distributed_fast_conf_reorg_http_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_paths: Vec<PathBuf> = (1..=4)
+        .map(|i| tmp.path().join(format!("fast_reorg_g{i}.redb")))
+        .collect();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+
+    // Build a 4-server HTTP cluster with `fast_confirmations = Some(2)` (< `standard_confirmations = 6`).
+    let network = Network::Devnet;
+    let mut public_listeners = Vec::new();
+    let mut peer_listeners = Vec::new();
+    let mut public_urls = Vec::new();
+    let mut peer_urls_vec = Vec::new();
+    let mut peer_url_map = BTreeMap::new();
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let pub_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let peer_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let pub_url = format!("http://{}", pub_l.local_addr().unwrap());
+        let peer_url = format!("http://{}", peer_l.local_addr().unwrap());
+        peer_url_map.insert(gid, peer_url.clone());
+        public_listeners.push(pub_l);
+        peer_listeners.push(peer_l);
+        public_urls.push(pub_url);
+        peer_urls_vec.push(peer_url);
+    }
+    let mut bundles = Vec::with_capacity(4);
+    let mut secrets = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let (_cold_seed, secret, bundle) = generate_local_guardian_keys_from_seeds(
+            gid,
+            format!("guardian-{gid}"),
+            public_urls[idx].clone(),
+            peer_urls_vec[idx].clone(),
+            16,
+            16,
+            [gid.wrapping_add(10); 64],
+            [gid.wrapping_add(50); 64],
+            [gid.wrapping_add(90); 32],
+        )
+        .unwrap();
+        bundles.push(bundle);
+        secrets.push(secret);
+    }
+    let mut nodes = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let (descriptors, quorum, vault_keys) =
+            build_single_guardian_setup(network, 3, &bundles, &secrets[idx]).unwrap();
+        let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
+        cfg.l1_policy.fast_confirmations = Some(2);
+        cfg.l1_policy.standard_confirmations = 6;
+        cfg.l1_policy.fast_mint_max_grains = 100_000;
+        let storage = FedStorage::open(&db_paths[idx]).unwrap();
+        let engine = Arc::new(
+            FederationEngine::new(
+                cfg,
+                quorum,
+                vault_keys,
+                storage,
+                rpc.clone(),
+                TestDigestStarkVerifier,
+            )
+            .unwrap(),
+        );
+        let driver = Arc::new(
+            DistributedBftDriver::new(
+                Arc::clone(&engine),
+                peer_url_map.clone(),
+                Some(Duration::from_millis(800)),
+            )
+            .unwrap(),
+        );
+        let state = ApiState::new(
+            Arc::clone(&engine),
+            ApiConfig {
+                rate_limit: RateLimitConfig::permissive(),
+                ..ApiConfig::default()
+            },
+        )
+        .with_bft_driver(Arc::clone(&driver));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let pub_router = build_router(state);
+        let peer_router = build_peer_router(Arc::clone(&driver));
+        let pub_l = public_listeners.remove(0);
+        let peer_l = peer_listeners.remove(0);
+        let rx1 = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = serve_listener(pub_l, pub_router, rx1).await;
+        });
+        tokio::spawn(async move {
+            let _ = serve_listener(peer_l, peer_router, shutdown_rx).await;
+        });
+        nodes.push(LiveGuardianNode {
+            guardian_id: gid,
+            public_url: public_urls[idx].clone(),
+            peer_url: peer_urls_vec[idx].clone(),
+            db_path: db_paths[idx].clone(),
+            engine,
+            driver,
+            shutdown_tx,
+        });
+    }
+
+    let client = reqwest::Client::new();
+    let fast_confs = nodes[0]
+        .engine
+        .config()
+        .l1_policy
+        .fast_confirmations
+        .expect("fast confirmations enabled");
+    assert!(fast_confs < nodes[0].engine.config().l1_policy.standard_confirmations);
+
+    // 1. Unauthenticated GET /internal/v1/bft/fast-reorg-observations MUST return 401.
+    let unauth = client
+        .get(format!(
+            "{}/internal/v1/bft/fast-reorg-observations",
+            nodes[0].peer_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Create fast-confirmed mint quote, pay with `fast_confs` confirmations, and mint eCash.
+    let fast_amt = 40_000u64.min(nodes[0].engine.config().l1_policy.fast_mint_max_grains);
+    let mq: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[1].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: fast_amt,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, fast_amt)]);
+    if fast_confs > 1 {
+        rpc.mine_empty_blocks(fast_confs - 1);
+    }
+
+    let rep = drive_deposits_as_leader(&nodes).await;
+    assert_eq!(rep.quotes_confirmed, 1);
+
+    let note_id = compute_note_id(&[0x7A; 32]);
+    let mint_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes[2].public_url))
+        .json(&MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: fast_amt,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id,
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mint_resp.leaf_indices.len(), 1);
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+        assert!(!n.engine.is_fast_confirmations_paused().unwrap());
+    }
+
+    // 3. Simulate an L1 reorg orphaning the fast-confirmed deposit, then drive deposits on leader.
+    rpc.simulate_reorg((fast_confs as usize) + 1, fast_confs + 2);
+    let _ = drive_deposits_as_leader(&nodes).await;
+
+    // 4. All 4 nodes must converge on `fast_confirmations_paused == true`.
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+        assert!(
+            n.engine.is_fast_confirmations_paused().unwrap(),
+            "#1 HTTP E2E: fast_confirmations_paused must be true on guardian {} after reorg",
+            n.guardian_id
+        );
+    }
 
     for node in &nodes {
         let _ = node.shutdown_tx.send(true);

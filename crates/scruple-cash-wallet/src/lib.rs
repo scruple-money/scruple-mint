@@ -10,7 +10,7 @@ pub mod wallet;
 
 pub use attest::{
     epoch_attestation_digest, verify_and_extract_subtree_path, verify_federation_info,
-    verify_merkle_root_response, verify_mint_response, verify_mldsa65_sig,
+    verify_merkle_root_response, verify_mint_quote_sigs, verify_mint_response, verify_mldsa65_sig,
     verify_quorum_epoch_attestation, verify_swap_response, DOMAIN_EPOCH_ATTEST,
     MLDSA65_BFT_CONTEXT,
 };
@@ -28,6 +28,6 @@ pub use storage::{
 pub use wallet::{
     build_padded_checkstate_batch, build_padded_restore_batch, FederationBalance, HtlcInvoice,
     MeltSubmission, RecoverySummary, RestoreSummary, SendResult, Wallet,
-    CHECKSTATE_PADDING_MULTIPLE, RESTORE_PADDING_MULTIPLE, SUBTREE_BUCKET_HEIGHT,
-    SUBTREE_BUCKET_SIZE, USER_LOCK_SQISIGN_ACCOUNT,
+    CHECKSTATE_PADDING_MULTIPLE, MAX_REASONABLE_SWAP_FEE_GRAINS, RESTORE_PADDING_MULTIPLE,
+    SUBTREE_BUCKET_HEIGHT, SUBTREE_BUCKET_SIZE, USER_LOCK_SQISIGN_ACCOUNT,
 };

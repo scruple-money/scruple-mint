@@ -16,27 +16,30 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use rand::rngs::OsRng;
 use rand::RngCore;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
 
 use scruple_cash_core::{
-    GuardianSignature, Hash32, MeltQuoteRequest, MintQuoteRequest, MintQuoteState,
+    GuardianSignature, Hash32, MeltQuoteRequest, MintQuote, MintQuoteRequest, MintQuoteState,
 };
 use scruple_mint_fed::{
     bft_msg_digest, clock_sample_digest, verify_view_change_quorum, BftAction, BftActionOutcome,
-    BftLogEntry, BftProposal, CommitQc, CommitVote, ConsensusClock, DepositObservation, FedError,
-    FedResult, FederationEngine, GuardianQuorum, MeltBatchState, MeltPartialSig, PrepareQc,
-    PrepareVote, ScrupleL1Rpc, StarkVerifier, StoredMeltBatch, Transaction, TxConfirmObservation,
-    VerifiedHighQc, ViewChangeMsg, MAX_VIEW_JUMP,
+    BftLogEntry, BftProposal, CommitQc, CommitVote, ConsensusClock, DepositObservation,
+    FastConfReorgObservation, FedError, FedResult, FederationEngine, GovernanceActionKind,
+    GovernanceCert, GuardianQuorum, MeltBatchState, MeltPartialSig, PreCommitQc, PreCommitRequest,
+    PreCommitVote, PrepareQc, PrepareVote, ScrupleL1Rpc, StarkVerifier, StoredMeltBatch,
+    Transaction, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg, MAX_VIEW_JUMP,
 };
 
 use crate::error::{codes, ErrorBody};
+use crate::peer_router::DEFAULT_PEER_MAX_BODY_BYTES;
 
 /// Sub-tags for peer HTTP envelopes inside `DOMAIN_BFT_MSG` (`scruple-ecash-bft-msg-v1`),
 /// disjoint from `scruple-mint-fed`'s `0x01..=0x09` protocol tags.
@@ -60,8 +63,20 @@ const MAX_REPLAY_CACHE_ENTRIES: usize = 16_384;
 /// Default peer TCP connect timeout (fast failure on offline/blackholed hosts, M4).
 pub const DEFAULT_PEER_CONNECT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Default peer full HTTP request timeout (accommodates STARK + ML-DSA over WAN/Tor, M4).
+/// Default peer full HTTP request timeout (kept for API compatibility).
 pub const DEFAULT_PEER_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// Default timeout for follower-to-leader `POST /internal/v1/bft/forward` requests (H5: decoupled
+/// from short sub-RPC timeouts so a single tarpit peer cannot stall client writes).
+pub const DEFAULT_FORWARD_TIMEOUT: Duration = Duration::from_secs(15);
+
+/// Default short timeout for peer fan-out sub-RPCs (`sync`, `deposit-obs`, `clock-sample`,
+/// `tx-obs`, `prepare`, `pre-commit`, `commit`, `view-change`, H5).
+pub const DEFAULT_SUB_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Default inactivity threshold after which followers initiate a watchdog view-change if no BFT
+/// epoch progress is observed from the current leader (H5).
+pub const DEFAULT_LEADER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 
 /// Default log page entry limit during catch-up synchronization.
 pub const DEFAULT_LOG_SYNC_BATCH: usize = 100;
@@ -74,6 +89,49 @@ const FINALIZE_FANOUT_GRACE: Duration = Duration::from_millis(250);
 
 /// Maximum Phase-2 Commit broadcast retries once the leader has committed locally (H5).
 const MAX_PHASE2_COMMIT_RETRIES: usize = 5;
+
+/// Read a peer HTTP JSON response body strictly bounded to `max_bytes` BEFORE deserializing (#6),
+/// preventing a Byzantine peer from exhausting memory via an unbounded response stream.
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "peer response Content-Length {len} exceeds {max_bytes}-byte cap"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("peer body read error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("peer response body exceeds {max_bytes}-byte cap"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("peer JSON decode error: {e}"))
+}
+
+async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let rem = max_bytes.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        buf.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -193,11 +251,13 @@ impl ForwardActionRequest {
     }
 }
 
-/// Phase-2 Commit request carrying the leader's `BftProposal` and verified `PrepareQc`.
+/// Phase-3 Commit request carrying the leader's `BftProposal`, verified Phase-1 `PrepareQc`,
+/// and verified Phase-2 `PreCommitQc` proving `>= M` guardians durably locked in `redb` (C1).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CommitRequest {
     pub proposal: BftProposal,
     pub prepare_qc: PrepareQc,
+    pub pre_commit_qc: PreCommitQc,
 }
 
 /// Phase-3 Finalize request broadcasting the assembled `$M$-of-$N$` `CommitQc` so every peer
@@ -325,16 +385,41 @@ enum ForwardResult {
     LeaderUnavailable(String),
 }
 
+/// Tracks epoch progress and stalled leaders so a censoring leader answering `200 OK` on
+/// `/clock-sample` cannot veto view-changes when `/forward` or epoch progress stalls (H5).
+#[derive(Debug, Clone)]
+struct LeaderProgressState {
+    last_epoch_seq: u64,
+    last_progress_at: Instant,
+    stalled_views: BTreeMap<(u64, u64), Instant>,
+    last_lazy_sync_at: Option<Instant>,
+}
+
+impl Default for LeaderProgressState {
+    fn default() -> Self {
+        Self {
+            last_epoch_seq: 0,
+            last_progress_at: Instant::now(),
+            stalled_views: BTreeMap::new(),
+            last_lazy_sync_at: None,
+        }
+    }
+}
+
 /// v0.2 Distributed Multi-Server BFT Peer Coordinator & HTTP Driver.
 pub struct DistributedBftDriver<R: ScrupleL1Rpc, V: StarkVerifier> {
     engine: Arc<FederationEngine<R, V>>,
     peer_urls: BTreeMap<u8, String>,
     http: reqwest::Client,
+    sub_rpc_timeout: Duration,
+    forward_timeout: Duration,
+    leader_inactivity_timeout: Duration,
     /// Serializes local leader proposals ONLY (never held across `forward_to_leader`, M3!).
     commit_lock: Mutex<()>,
     view_state: Mutex<LocalViewState>,
     view_change_votes: Mutex<BTreeMap<(u64, u64), BTreeMap<u8, ViewChangeMsg>>>,
     replay_cache: Mutex<ReplayCache>,
+    progress_state: Mutex<LeaderProgressState>,
 }
 
 impl<R, V> DistributedBftDriver<R, V>
@@ -358,23 +443,124 @@ where
             .into_iter()
             .map(|(gid, u)| (gid, u.trim_end_matches('/').to_string()))
             .collect();
-        let req_timeout = peer_timeout.unwrap_or(DEFAULT_PEER_TIMEOUT);
-        let connect_timeout = req_timeout.min(DEFAULT_PEER_CONNECT_TIMEOUT);
+        // H5: Decouple `forward_timeout` (15s default) from short `sub_rpc_timeout` (<= 2s) so
+        // a 3-phase BFT round (Prepare + PreCommit + Commit + Finalize) never times out on
+        // `/forward` while individual peer sub-RPCs fail fast on tarpit/blackholed guardians.
+        let sub_rpc_timeout = peer_timeout
+            .map(|t| t.min(DEFAULT_SUB_RPC_TIMEOUT))
+            .unwrap_or(DEFAULT_SUB_RPC_TIMEOUT);
+        let forward_timeout = peer_timeout
+            .map(|t| {
+                t.saturating_mul(5)
+                    .clamp(Duration::from_secs(5), DEFAULT_FORWARD_TIMEOUT)
+            })
+            .unwrap_or(DEFAULT_FORWARD_TIMEOUT);
+        let connect_timeout = sub_rpc_timeout.min(DEFAULT_PEER_CONNECT_TIMEOUT);
         let http = reqwest::Client::builder()
-            .timeout(req_timeout)
+            .timeout(forward_timeout.max(sub_rpc_timeout))
             .connect_timeout(connect_timeout)
             .build()
             .map_err(|e| FedError::Rpc(format!("build peer HTTP client: {e}")))?;
+        let initial_seq = engine
+            .bft_replica_state()
+            .map(|r| r.current_epoch_seq)
+            .unwrap_or(0);
 
         Ok(Self {
             engine,
             peer_urls: normalized,
             http,
+            sub_rpc_timeout,
+            forward_timeout,
+            leader_inactivity_timeout: DEFAULT_LEADER_INACTIVITY_TIMEOUT,
             commit_lock: Mutex::new(()),
             view_state: Mutex::new(LocalViewState::default()),
             view_change_votes: Mutex::new(BTreeMap::new()),
             replay_cache: Mutex::new(ReplayCache::default()),
+            progress_state: Mutex::new(LeaderProgressState {
+                last_epoch_seq: initial_seq,
+                last_progress_at: Instant::now(),
+                stalled_views: BTreeMap::new(),
+                last_lazy_sync_at: None,
+            }),
         })
+    }
+
+    /// Override the leader-inactivity timeout used by the censoring-leader view-change watchdog (H5).
+    pub fn with_leader_inactivity_timeout(mut self, timeout: Duration) -> Self {
+        self.leader_inactivity_timeout = timeout;
+        self
+    }
+
+    /// Debounced lazy catch-up sync (at most once per `min_interval`) used when a public gateway
+    /// pre-validation sees a potentially stale local replica (`NotFound` / `InvalidAnchorRoot` /
+    /// `QuoteNotPaid`) without allowing unauthenticated callers to spam peer sync (M1B + H5).
+    pub async fn maybe_lazy_sync(&self, min_interval: Duration) -> usize {
+        {
+            let mut ps = self.progress_state.lock().await;
+            if let Some(last) = ps.last_lazy_sync_at {
+                if last.elapsed() < min_interval {
+                    return 0;
+                }
+            }
+            ps.last_lazy_sync_at = Some(Instant::now());
+        }
+        self.sync_from_peers().await.unwrap_or(0)
+    }
+
+    async fn note_epoch_progress(&self, epoch_seq: u64) {
+        let mut ps = self.progress_state.lock().await;
+        if epoch_seq > ps.last_epoch_seq {
+            ps.last_epoch_seq = epoch_seq;
+            ps.last_progress_at = Instant::now();
+            ps.stalled_views.retain(|&(seq, _), _| seq > epoch_seq);
+        }
+    }
+
+    async fn record_leader_stall(&self, next_seq: u64, view: u64) {
+        let mut ps = self.progress_state.lock().await;
+        ps.stalled_views.retain(|&(seq, _), _| seq >= next_seq);
+        ps.stalled_views.insert((next_seq, view), Instant::now());
+    }
+
+    async fn is_leader_stalled(&self, next_seq: u64, view: u64) -> bool {
+        let ps = self.progress_state.lock().await;
+        if ps.stalled_views.contains_key(&(next_seq, view)) {
+            return true;
+        }
+        ps.last_progress_at.elapsed() >= self.leader_inactivity_timeout
+    }
+
+    /// H5 censoring-leader watchdog: if `current_epoch_seq` has not advanced past
+    /// `leader_inactivity_timeout` and another guardian is currently expected leader, initiate a
+    /// quorum view-change to `view + 1` (without letting `/clock-sample` `200 OK` veto failover!).
+    pub async fn check_leader_watchdog(&self) -> FedResult<bool> {
+        let local_id = self.local_guardian_id()?;
+        let eng = Arc::clone(&self.engine);
+        let replica = tokio::task::spawn_blocking(move || eng.bft_replica_state())
+            .await
+            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        self.note_epoch_progress(replica.current_epoch_seq).await;
+
+        let next_seq = replica.current_epoch_seq + 1;
+        let (cur_view, _) = self.effective_view(next_seq, replica.current_view).await;
+        let leader = self.engine.expected_leader(next_seq, cur_view);
+        if leader == local_id {
+            return Ok(false);
+        }
+
+        let stalled = self.is_leader_stalled(next_seq, cur_view).await;
+        if !stalled {
+            return Ok(false);
+        }
+        self.record_leader_stall(next_seq, cur_view).await;
+        match self
+            .initiate_view_change(next_seq, cur_view, cur_view + 1)
+            .await
+        {
+            Ok((new_view, _)) => Ok(new_view > cur_view),
+            Err(_) => Ok(false),
+        }
     }
 
     pub fn engine(&self) -> &Arc<FederationEngine<R, V>> {
@@ -621,12 +807,21 @@ where
                 msg_ver.locked_proposal_hash,
                 msg_ver.locked_prepare_qc.as_ref(),
             ) {
+                if let Some(ad) = msg_ver.locked_action_digest {
+                    if ad != pqc.action_digest {
+                        return Err(FedError::Quorum(
+                            "ViewChangeMsg locked_action_digest != locked_prepare_qc.action_digest"
+                                .into(),
+                        ));
+                    }
+                }
                 pqc.verify(
                     eng_ver.quorum(),
                     &fed_id,
                     msg_ver.epoch_seq,
                     msg_ver.locked_view,
                     &locked_hash,
+                    &pqc.action_digest,
                 )?;
             }
             eng_ver.bft_replica_state()
@@ -659,12 +854,18 @@ where
             };
 
             // Determine whether this honest replica agrees to vote for `msg.new_view`:
-            // agree if the current leader is unreachable (and not us) OR we already have >= M-1 votes.
+            // agree if:
+            //   1. we already have >= M-1 votes (quorum can form), OR
+            //   2. current leader is not us AND (we observed a leader stall / inactivity past
+            //      `leader_inactivity_timeout` OR the leader is unreachable).
+            // H5: A censoring leader's `200 OK` on `/clock-sample` MUST NOT veto view-change when
+            // leader progress or `/forward` has stalled!
             let threshold = self.engine.quorum().threshold as usize;
             let current_leader = self.engine.expected_leader(next_seq, cur_view);
+            let stalled = self.is_leader_stalled(next_seq, cur_view).await;
             let should_vote_for_new_view = votes_snapshot.len() + 1 >= threshold
                 || (current_leader != local_id
-                    && !self.probe_leader_reachable(current_leader).await);
+                    && (stalled || !self.probe_leader_reachable(current_leader).await));
 
             let ack_view = if should_vote_for_new_view {
                 msg.new_view
@@ -733,7 +934,9 @@ where
             )));
         }
         let local_id = self.local_guardian_id()?;
+        let fed_id = self.engine.federation_id();
         let threshold = self.engine.quorum().threshold as usize;
+        let sub_timeout = self.sub_rpc_timeout;
         let eng = Arc::clone(&self.engine);
         let vc_msg = tokio::task::spawn_blocking(move || eng.build_view_change(new_view))
             .await
@@ -757,18 +960,28 @@ where
             let payload = vc_msg.clone();
             set.spawn(async move {
                 let endpoint = format!("{url}/internal/v1/bft/view-change");
-                let resp = client.post(endpoint).json(&payload).send().await.ok()?;
+                let resp = client
+                    .post(endpoint)
+                    .timeout(sub_timeout)
+                    .json(&payload)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<ViewChangeResponse>().await.ok()
+                read_bounded_json::<ViewChangeResponse>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
         while let Some(res) = set.join_next().await {
             if let Ok(Some(vc_resp)) = res {
                 let ack = vc_resp.ack;
-                if ack.epoch_seq == next_seq
+                // H4: Strictly bind `ack.federation_id == fed_id` before counting or early-breaking!
+                if ack.federation_id == fed_id
+                    && ack.epoch_seq == next_seq
                     && ack.new_view == new_view
                     && !collected.contains_key(&ack.sender_id)
                 {
@@ -859,20 +1072,130 @@ where
     }
 
     /// Handle an authenticated, replay-protected `ForwardActionRequest` arriving on
-    /// `POST /internal/v1/bft/forward` (C2 + C4 + M1).
+    /// `POST /internal/v1/bft/forward` (C2 + C3 + C4 + H5 + M1).
     pub async fn handle_forwarded_action(
         &self,
         req: ForwardActionRequest,
     ) -> FedResult<BftActionOutcome> {
+        // M1C: Cap view_change_msgs vector length before touching crypto or state.
+        let max_guardians = self.engine.quorum().guardians.len();
+        if req.view_change_msgs.len() > max_guardians {
+            return Err(FedError::Quorum(format!(
+                "ForwardActionRequest view_change_msgs length {} exceeds guardian count {max_guardians}",
+                req.view_change_msgs.len()
+            )));
+        }
+
         let eng_ver = Arc::clone(&self.engine);
         let req_ver = req.clone();
         tokio::task::spawn_blocking(move || {
-            if req_ver.federation_id != eng_ver.federation_id() {
+            let fed_id = eng_ver.federation_id();
+            if req_ver.federation_id != fed_id {
                 return Err(FedError::Quorum(
                     "ForwardActionRequest federation_id mismatch".into(),
                 ));
             }
-            req_ver.verify(eng_ver.quorum())
+            req_ver.verify(eng_ver.quorum())?;
+
+            // C3: Strict forward whitelist — ONLY legitimate client-initiated actions plus
+            // governance actions carrying an operator-quorum GovernanceCert verified up front!
+            let next_seq = eng_ver.bft_replica_state()?.current_epoch_seq + 1;
+            match &req_ver.action {
+                BftAction::CreateMintQuote { .. }
+                | BftAction::Mint { .. }
+                | BftAction::Swap { .. }
+                | BftAction::CreateMeltQuote { .. }
+                | BftAction::Melt { .. } => Ok(()),
+                BftAction::EnterMigrating {
+                    target_fed_id,
+                    deadline_unix,
+                    gov_cert,
+                } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::EnterMigrating,
+                        &GovernanceCert::payload_hash_enter_migrating(
+                            target_fed_id,
+                            *deadline_unix,
+                        ),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::ResetCircuitBreaker { gov_cert } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::ResetCircuitBreaker,
+                        &GovernanceCert::payload_hash_reset_circuit_breaker(),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::ResetFastConfs { gov_cert } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::ResetFastConfs,
+                        &GovernanceCert::payload_hash_reset_fast_confs(),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::RotateTree {
+                    force: true,
+                    gov_cert: Some(gov_cert),
+                } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::ForceRotateTree,
+                        &GovernanceCert::payload_hash_force_rotate_tree(),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::PruneTree { tree_id, gov_cert } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::PruneTree,
+                        &GovernanceCert::payload_hash_prune_tree(*tree_id),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                _ => Err(FedError::PolicyViolation(
+                    "internal leader-only or unauthorized action rejected on /internal/v1/bft/forward"
+                        .into(),
+                )),
+            }
         })
         .await
         .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
@@ -880,17 +1203,30 @@ where
         self.record_peer_replay_nonce(req.from_guardian_id, req.timestamp_unix, req.nonce)
             .await?;
 
-        // Catch up if any peer is ahead before checking caches or proposing.
-        let _ = self.sync_from_peers().await;
-
-        // If the forwarded request carries a quorum of `ViewChangeMsg`s for `req.min_view`,
-        // verify them via `verify_view_change_quorum` before advancing our local view (C2!).
+        // H5: Do NOT unconditionally block on `sync_from_peers()` on every forwarded write!
+        // Only sync lazily if the incoming `view_change_msgs` prove we are behind in `epoch_seq`
+        // (or if `execute_action_inner` later hits a `Quorum` mismatch).
         if req.min_view > 0 && !req.view_change_msgs.is_empty() {
             let eng = Arc::clone(&self.engine);
             if let Ok(Ok(replica)) =
                 tokio::task::spawn_blocking(move || eng.bft_replica_state()).await
             {
-                let next_seq = replica.current_epoch_seq + 1;
+                let mut next_seq = replica.current_epoch_seq + 1;
+                let max_vc_seq = req
+                    .view_change_msgs
+                    .iter()
+                    .map(|m| m.epoch_seq)
+                    .max()
+                    .unwrap_or(0);
+                if max_vc_seq > next_seq {
+                    let _ = self.sync_from_peers().await;
+                    let eng2 = Arc::clone(&self.engine);
+                    if let Ok(Ok(rep2)) =
+                        tokio::task::spawn_blocking(move || eng2.bft_replica_state()).await
+                    {
+                        next_seq = rep2.current_epoch_seq + 1;
+                    }
+                }
                 let (cur_view, _) = self.effective_view(next_seq, replica.current_view).await;
                 if req.min_view > cur_view {
                     let _ = self
@@ -959,6 +1295,9 @@ where
                         return Err(err);
                     }
                     ForwardResult::LeaderUnavailable(reason) => {
+                        // H5: Record leader stall so censoring leaders answering 200 OK on
+                        // `/clock-sample` cannot veto view-change!
+                        self.record_leader_stall(next_seq, view).await;
                         last_err = Some(FedError::Quorum(format!(
                             "leader guardian {leader} unreachable at (seq={next_seq}, view={view}): {reason}"
                         )));
@@ -1013,7 +1352,6 @@ where
                                 cur_view,
                                 locked_prop.action.clone(),
                                 Some(hqc.prepare_qc.clone()),
-                                Some(hqc.action_digest),
                             )
                             .await;
                         match locked_res {
@@ -1033,13 +1371,12 @@ where
                             cur_view,
                             prepared,
                             Some(hqc.prepare_qc.clone()),
-                            Some(hqc.action_digest),
                         )
                         .await
                     }
                 } else {
                     let prepared = self.refresh_leader_action(&action).await?;
-                    self.propose_and_commit_as_leader(cur_view, prepared, None, None)
+                    self.propose_and_commit_as_leader(cur_view, prepared, None)
                         .await
                 }
             };
@@ -1065,6 +1402,47 @@ where
         Err(last_err.unwrap_or_else(|| {
             FedError::Quorum("distributed BFT failed to reach quorum after view changes".into())
         }))
+    }
+
+    /// Execute an internal leader-only [`BftAction`] (e.g. `ConfirmDeposit`, `ProposeMeltBatch`,
+    /// `MarkMeltBroadcast`, `ConfirmMeltBatch`, `ProposeAntiZombieSweep`, `RefundMeltBatch`,
+    /// `AdvanceClock`) directly when this guardian is the expected leader; returns `Ok(None)`
+    /// cleanly if another guardian is the expected leader (never forwards internal actions over
+    /// `POST /internal/v1/bft/forward`, C3!).
+    async fn execute_leader_only_action(
+        &self,
+        action: BftAction,
+    ) -> FedResult<Option<BftActionOutcome>> {
+        let local_id = self.local_guardian_id()?;
+        let _serial_guard = self.commit_lock.lock().await;
+        let eng = Arc::clone(&self.engine);
+        let replica = tokio::task::spawn_blocking(move || eng.bft_replica_state())
+            .await
+            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        let next_seq = replica.current_epoch_seq + 1;
+        let (cur_view, high_qc) = self.effective_view(next_seq, replica.current_view).await;
+        if self.engine.expected_leader(next_seq, cur_view) != local_id {
+            return Ok(None);
+        }
+        if let Some(ref hqc) = high_qc {
+            if let Some(ref locked_prop) = hqc.proposal {
+                let locked_outcome = self
+                    .propose_and_commit_as_leader(
+                        cur_view,
+                        locked_prop.action.clone(),
+                        Some(hqc.prepare_qc.clone()),
+                    )
+                    .await?;
+                if locked_prop.action == action {
+                    return Ok(Some(locked_outcome));
+                }
+                return Ok(None);
+            }
+        }
+        let outcome = self
+            .propose_and_commit_as_leader(cur_view, action, high_qc.map(|h| h.prepare_qc))
+            .await?;
+        Ok(Some(outcome))
     }
 
     async fn refresh_leader_action(&self, action: &BftAction) -> FedResult<BftAction> {
@@ -1133,21 +1511,28 @@ where
         };
 
         let endpoint = format!("{leader_url}/internal/v1/bft/forward");
-        let resp = match self.http.post(endpoint).json(&req).send().await {
+        let resp = match self
+            .http
+            .post(endpoint)
+            .timeout(self.forward_timeout)
+            .json(&req)
+            .send()
+            .await
+        {
             Ok(r) => r,
             Err(e) => return ForwardResult::LeaderUnavailable(e.to_string()),
         };
 
         let status = resp.status();
         if status.is_success() {
-            match resp.json::<BftActionOutcome>().await {
+            match read_bounded_json::<BftActionOutcome>(resp, DEFAULT_PEER_MAX_BODY_BYTES).await {
                 Ok(outcome) => ForwardResult::Outcome(outcome),
                 Err(e) => ForwardResult::LeaderUnavailable(format!("decode forward outcome: {e}")),
             }
         } else if status.as_u16() == 502 || status.as_u16() == 504 {
             ForwardResult::LeaderUnavailable(format!("HTTP {status}"))
         } else {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = read_bounded_text(resp, 64 * 1024).await;
             if let Ok(err_body) = serde_json::from_str::<ErrorBody>(&body_text) {
                 if err_body.code == codes::INTERNAL_ERROR
                     && err_body.detail.to_ascii_lowercase().contains("quorum")
@@ -1160,22 +1545,25 @@ where
         }
     }
 
-    /// Drive a full 2-Phase BFT round as the expected leader for `(next_seq, view)`:
-    /// 1. `build_proposal_with_high_qc`
-    /// 2. Parallel `Prepare` -> break immediately at `>= M` valid votes (M4!) -> `PrepareQc` -> `lock_on_prepare_qc`
-    /// 3. Parallel `Commit` -> break immediately at `>= M` valid votes (M4!) with H5 retry loop if needed
-    /// 4. Local `handle_finalize_commit_qc` + bounded-grace async `commit-qc` fan-out (M4)
-    /// 5. Stamp `$M$-of-$N$` ML-DSA-65 attestations onto `BftActionOutcome` (without 3x redundant verify, M1).
+    /// Drive a full 3-Phase Byzantine-Safe BFT round as the expected leader for `(next_seq, view)` (C1):
+    /// 1. `build_proposal_with_high_qc` + local `handle_prepare` BEFORE broadcasting (M1B!)
+    /// 2. Phase 1 (`Prepare`): parallel remote `Prepare` -> break immediately at `>= M` valid votes -> `PrepareQc`
+    /// 3. Phase 2 (`PreCommit`): local `handle_pre_commit` + parallel remote `PreCommit` -> followers durably lock
+    ///    `PrepareQc` in `redb` -> break immediately at `>= M` valid `PreCommitVote`s -> `PreCommitQc`
+    /// 4. Phase 3 (`Commit`): local `handle_commit` + parallel remote `Commit` carrying `PreCommitQc` -> break at
+    ///    `>= M` valid `CommitVote`s (with H5 retry loop if needed) -> `CommitQc`
+    /// 5. Phase 4 (`FinalizeCommitQc`): local `handle_finalize_commit_qc` + authenticated `commit-qc` fan-out (M1C),
+    ///    reloading full `>= M` `guardian_sigs` onto `MintQuote` outcomes (C7).
     async fn propose_and_commit_as_leader(
         &self,
         view: u64,
         action: BftAction,
         high_qc: Option<PrepareQc>,
-        high_qc_action_digest: Option<Hash32>,
     ) -> FedResult<BftActionOutcome> {
         let local_id = self.local_guardian_id()?;
         let threshold = self.engine.quorum().threshold as usize;
         let fed_id = self.engine.federation_id();
+        let sub_timeout = self.sub_rpc_timeout;
 
         // 1. Build leader proposal with exact timestamp matching `validate_proposal_timestamp`.
         let eng = Arc::clone(&self.engine);
@@ -1187,25 +1575,27 @@ where
                 } => *epoch_timestamp,
                 _ => eng.info()?.epoch_timestamp,
             };
-            eng.build_proposal_with_high_qc(
-                view,
-                proposal_ts,
-                action_for_prop,
-                high_qc,
-                high_qc_action_digest,
-            )
+            eng.build_proposal_with_high_qc(view, proposal_ts, action_for_prop, high_qc)
         })
         .await
         .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
 
         let epoch_seq = proposal.epoch_seq;
-        let (_action_digest, prop_hash) = proposal.digests();
+        let (action_digest, prop_hash) = proposal.digests();
 
-        // 2. Phase 1: Prepare (local + parallel remote peers; M4: break as soon as >= M votes arrive!).
+        // 2. Phase 1: Prepare — M1B: finish local proposal validation BEFORE broadcasting to peers!
         let eng_prep = Arc::clone(&self.engine);
         let prop_local = proposal.clone();
-        let local_prep_handle =
-            tokio::task::spawn_blocking(move || eng_prep.handle_prepare(&prop_local));
+        let local_prep = tokio::task::spawn_blocking(move || eng_prep.handle_prepare(&prop_local))
+            .await
+            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+
+        let mut prepare_votes: Vec<PrepareVote> = Vec::with_capacity(threshold);
+        let mut seen_prep_voters: BTreeSet<u8> = BTreeSet::new();
+        if local_prep.proposal_hash == prop_hash && local_prep.action_digest == action_digest {
+            seen_prep_voters.insert(local_prep.voter_id);
+            prepare_votes.push(local_prep);
+        }
 
         let peers = self.remote_peers(local_id);
         let mut prep_set = JoinSet::new();
@@ -1214,23 +1604,20 @@ where
             let prop_clone = proposal.clone();
             let endpoint = format!("{url}/internal/v1/bft/prepare");
             prep_set.spawn(async move {
-                let resp = client.post(endpoint).json(&prop_clone).send().await.ok()?;
+                let resp = client
+                    .post(endpoint)
+                    .timeout(sub_timeout)
+                    .json(&prop_clone)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<PrepareVote>().await.ok()
+                read_bounded_json::<PrepareVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
-        }
-
-        let mut prepare_votes: Vec<PrepareVote> = Vec::with_capacity(threshold);
-        let mut seen_prep_voters: BTreeSet<u8> = BTreeSet::new();
-
-        let local_prep = local_prep_handle
-            .await
-            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
-        if local_prep.proposal_hash == prop_hash {
-            seen_prep_voters.insert(local_prep.voter_id);
-            prepare_votes.push(local_prep);
         }
 
         while prepare_votes.len() < threshold {
@@ -1242,6 +1629,7 @@ where
                     && vote.epoch_seq == epoch_seq
                     && vote.view == view
                     && vote.proposal_hash == prop_hash
+                    && vote.action_digest == action_digest
                     && !seen_prep_voters.contains(&vote.voter_id)
                 {
                     let eng_v = Arc::clone(&self.engine);
@@ -1271,33 +1659,116 @@ where
             epoch_seq,
             view,
             proposal_hash: prop_hash,
+            action_digest,
             votes: prepare_votes,
         };
 
-        // Durably lock PrepareQc on leader before entering Phase 2.
-        let eng_lock = Arc::clone(&self.engine);
-        let prop_lock = proposal.clone();
-        let pqc_lock = prepare_qc.clone();
-        tokio::task::spawn_blocking(move || eng_lock.lock_on_prepare_qc(&prop_lock, &pqc_lock))
-            .await
-            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        // 3. Phase 2 (C1): Mandatory PreCommit follower-lock round (`PrepareQc` -> `PreCommitQc`)!
+        // Durably locks `PrepareQc` on local leader + `>= M - 1` remote followers BEFORE any replica
+        // enters Phase-3 Commit!
+        let eng_pc = Arc::clone(&self.engine);
+        let prop_pc = proposal.clone();
+        let pqc_pc = prepare_qc.clone();
+        let local_pc =
+            tokio::task::spawn_blocking(move || eng_pc.handle_pre_commit(&prop_pc, &pqc_pc))
+                .await
+                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
 
-        // 3. Phase 2: Commit (local + parallel remote peers; M4 early quorum break + H5 retry without double-proposing!).
+        let mut pre_commit_votes: Vec<PreCommitVote> = Vec::with_capacity(threshold);
+        let mut seen_pc_voters: BTreeSet<u8> = BTreeSet::new();
+        if local_pc.proposal_hash == prop_hash && local_pc.action_digest == action_digest {
+            seen_pc_voters.insert(local_pc.voter_id);
+            pre_commit_votes.push(local_pc);
+        }
+
+        let pc_req = PreCommitRequest {
+            proposal: proposal.clone(),
+            prepare_qc: prepare_qc.clone(),
+        };
+        let mut pc_set = JoinSet::new();
+        for (_gid, url) in &peers {
+            let client = self.http.clone();
+            let req_clone = pc_req.clone();
+            let endpoint = format!("{url}/internal/v1/bft/pre-commit");
+            pc_set.spawn(async move {
+                let resp = client
+                    .post(endpoint)
+                    .timeout(sub_timeout)
+                    .json(&req_clone)
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                read_bounded_json::<PreCommitVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
+            });
+        }
+
+        while pre_commit_votes.len() < threshold {
+            let Some(res) = pc_set.join_next().await else {
+                break;
+            };
+            if let Ok(Some(vote)) = res {
+                if vote.federation_id == fed_id
+                    && vote.epoch_seq == epoch_seq
+                    && vote.view == view
+                    && vote.proposal_hash == prop_hash
+                    && vote.action_digest == action_digest
+                    && !seen_pc_voters.contains(&vote.voter_id)
+                {
+                    let eng_v = Arc::clone(&self.engine);
+                    let v_clone = vote.clone();
+                    let ok =
+                        tokio::task::spawn_blocking(move || v_clone.verify(eng_v.quorum()).is_ok())
+                            .await
+                            .unwrap_or(false);
+                    if ok {
+                        seen_pc_voters.insert(vote.voter_id);
+                        pre_commit_votes.push(vote);
+                    }
+                }
+            }
+        }
+        pc_set.abort_all();
+
+        if pre_commit_votes.len() < threshold {
+            return Err(FedError::Quorum(format!(
+                "Phase-2 PreCommit failed for (epoch_seq={epoch_seq}, view={view}): got {} valid votes, need >= {threshold}",
+                pre_commit_votes.len()
+            )));
+        }
+
+        let pre_commit_qc = PreCommitQc {
+            federation_id: fed_id,
+            epoch_seq,
+            view,
+            proposal_hash: prop_hash,
+            action_digest,
+            votes: pre_commit_votes,
+        };
+
+        // 4. Phase 3: Commit carrying verified `PreCommitQc` (local + parallel remote peers;
+        // M4 early quorum break + H5 retry without double-proposing!).
         let eng_commit = Arc::clone(&self.engine);
         let prop_c = proposal.clone();
         let pqc_c = prepare_qc.clone();
+        let pcqc_c = pre_commit_qc.clone();
         let local_commit_handle =
-            tokio::task::spawn_blocking(move || eng_commit.handle_commit(&prop_c, &pqc_c));
+            tokio::task::spawn_blocking(move || eng_commit.handle_commit(&prop_c, &pqc_c, &pcqc_c));
 
         let commit_req = CommitRequest {
             proposal: proposal.clone(),
             prepare_qc: prepare_qc.clone(),
+            pre_commit_qc: pre_commit_qc.clone(),
         };
 
         let mut commit_votes: Vec<CommitVote> = Vec::with_capacity(threshold);
         let mut seen_commit_voters: BTreeSet<u8> = BTreeSet::new();
 
-        // Fan out first Phase-2 round concurrently with local commit.
+        // Fan out first Phase-3 round concurrently with local commit.
         let mut commit_set = JoinSet::new();
         for (gid, url) in &peers {
             let client = self.http.clone();
@@ -1305,11 +1776,19 @@ where
             let endpoint = format!("{url}/internal/v1/bft/commit");
             let peer_gid = *gid;
             commit_set.spawn(async move {
-                let resp = client.post(endpoint).json(&req_clone).send().await.ok()?;
+                let resp = client
+                    .post(endpoint)
+                    .timeout(sub_timeout)
+                    .json(&req_clone)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                let cv = resp.json::<CommitVote>().await.ok()?;
+                let cv = read_bounded_json::<CommitVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()?;
                 Some((peer_gid, cv))
             });
         }
@@ -1367,7 +1846,7 @@ where
             if retry == MAX_PHASE2_COMMIT_RETRIES {
                 break;
             }
-            // H5: Local replica already committed `epoch_seq` under a valid `PrepareQc` — retry
+            // H5: Local replica already committed `epoch_seq` under a valid `PreCommitQc` — retry
             // remaining peers rather than view-changing and double-proposing!
             tokio::time::sleep(Duration::from_millis(50 * (retry as u64 + 1))).await;
             for (gid, url) in &peers {
@@ -1379,11 +1858,19 @@ where
                 let endpoint = format!("{url}/internal/v1/bft/commit");
                 let peer_gid = *gid;
                 commit_set.spawn(async move {
-                    let resp = client.post(endpoint).json(&req_clone).send().await.ok()?;
+                    let resp = client
+                        .post(endpoint)
+                        .timeout(sub_timeout)
+                        .json(&req_clone)
+                        .send()
+                        .await
+                        .ok()?;
                     if !resp.status().is_success() {
                         return None;
                     }
-                    let cv = resp.json::<CommitVote>().await.ok()?;
+                    let cv = read_bounded_json::<CommitVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                        .await
+                        .ok()?;
                     Some((peer_gid, cv))
                 });
             }
@@ -1393,7 +1880,7 @@ where
             // Return `FedError::Rpc` (NOT `FedError::Quorum`) so `execute_action` NEVER initiates
             // a view-change or double-proposes over an already locally-committed epoch (H5)!
             return Err(FedError::Rpc(format!(
-                "Phase-2 Commit for epoch_seq={epoch_seq} collected {} of {threshold} votes after retries",
+                "Phase-3 Commit for epoch_seq={epoch_seq} collected {} of {threshold} votes after retries",
                 commit_votes.len()
             )));
         }
@@ -1420,7 +1907,7 @@ where
             votes: commit_votes,
         };
 
-        // 4. Phase 3: Finalize CommitQc locally first.
+        // 5. Phase 4: Finalize CommitQc locally first.
         let eng_fin = Arc::clone(&self.engine);
         let cqc_local = commit_qc.clone();
         tokio::task::spawn_blocking(move || {
@@ -1429,22 +1916,45 @@ where
         .await
         .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
 
-        // M4: Broadcast `commit-qc` to remote peers; wait briefly up to `FINALIZE_FANOUT_GRACE`
-        // (breaking early once `>= threshold - 1` online peers ack) and detach any blackholed peers!
+        // C7: For `CreateMintQuote`, reload the finalized `MintQuote` from storage so
+        // `POST /v1/mint/quote/xsl` immediately returns all `>= M` verified ML-DSA-65 `guardian_sigs`!
+        if let BftActionOutcome::MintQuote(ref mut pub_q) = outcome {
+            let eng_q = Arc::clone(&self.engine);
+            let qid = pub_q.quote_id.clone();
+            if let Ok(Ok(refreshed)) =
+                tokio::task::spawn_blocking(move || eng_q.get_mint_quote(&qid)).await
+            {
+                *pub_q = refreshed;
+            }
+        }
+
+        // M1C + M4: Broadcast peer-authenticated `commit-qc` to remote peers; wait briefly up to
+        // `FINALIZE_FANOUT_GRACE` (breaking early once `>= threshold - 1` online peers ack).
         let fin_req = FinalizeCommitQcRequest {
             federation_id: fed_id,
             epoch_seq,
             commit_qc,
         };
+        let commit_qc_path = "/internal/v1/bft/commit-qc";
         let mut fin_handles = Vec::with_capacity(peers.len());
         let (ack_tx, mut ack_rx) = tokio::sync::mpsc::channel::<()>(peers.len().max(1));
         for (_gid, url) in &peers {
+            let Ok(headers) = self.build_peer_auth_headers(commit_qc_path).await else {
+                continue;
+            };
             let client = self.http.clone();
             let req_clone = fin_req.clone();
-            let endpoint = format!("{url}/internal/v1/bft/commit-qc");
+            let endpoint = format!("{url}{commit_qc_path}");
             let tx = ack_tx.clone();
             fin_handles.push(tokio::spawn(async move {
-                if let Ok(resp) = client.post(endpoint).json(&req_clone).send().await {
+                if let Ok(resp) = client
+                    .post(endpoint)
+                    .timeout(sub_timeout)
+                    .headers(headers)
+                    .json(&req_clone)
+                    .send()
+                    .await
+                {
                     if resp.status().is_success() {
                         let _ = tx.send(()).await;
                     }
@@ -1452,7 +1962,10 @@ where
             }));
         }
         drop(ack_tx);
-        let target_acks = threshold.saturating_sub(1);
+        // Wait briefly (up to `FINALIZE_FANOUT_GRACE = 250ms`) for all online peers to persist the
+        // finalized `CommitQc` so immediately-following reads see full `>= M` attestations everywhere,
+        // while still detaching offline/blackholed peers after 250ms.
+        let target_acks = peers.len();
         let _ = tokio::time::timeout(FINALIZE_FANOUT_GRACE, async {
             let mut acked = 0usize;
             while acked < target_acks && ack_rx.recv().await.is_some() {
@@ -1463,13 +1976,14 @@ where
         // Remaining background tasks finish asynchronously without blocking the client response.
         let _ = fin_handles;
 
-        // Reset local view state for the next epoch.
+        // Reset local view state & record progress for the next epoch.
         {
             let mut vs = self.view_state.lock().await;
             vs.epoch_seq = epoch_seq + 1;
             vs.view = 0;
             vs.high_qc = None;
         }
+        self.note_epoch_progress(epoch_seq).await;
 
         // H4: Preserve cached response's original epoch_id/guardian_sigs if outcome is a stale
         // idempotent replay; only stamp fresh sigs when outcome matches this epoch.
@@ -1497,6 +2011,8 @@ where
         if peers.is_empty() {
             return Ok(0);
         }
+        let threshold = self.engine.quorum().threshold as usize;
+        let sub_timeout = self.sub_rpc_timeout;
 
         let mut total_replayed = 0usize;
 
@@ -1518,24 +2034,54 @@ where
                 let client = self.http.clone();
                 let endpoint = format!("{url}{path_and_query}");
                 fetch_set.spawn(async move {
-                    let resp = client.get(endpoint).headers(headers).send().await.ok()?;
+                    let resp = client
+                        .get(endpoint)
+                        .timeout(sub_timeout)
+                        .headers(headers)
+                        .send()
+                        .await
+                        .ok()?;
                     if !resp.status().is_success() {
                         return None;
                     }
-                    resp.json::<Vec<BftLogEntry>>().await.ok()
+                    let entries =
+                        read_bounded_json::<Vec<BftLogEntry>>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                            .await
+                            .ok()?;
+                    if entries.len() > DEFAULT_LOG_SYNC_BATCH {
+                        return None;
+                    }
+                    Some(entries)
                 });
             }
 
-            // H2: Collect ALL non-empty peer batches and sort by length descending so we try
-            // the longest first and fall back to honest peers if a Byzantine peer sends forged entries!
+            // H2 + H5: Collect peer batches under short `sub_rpc_timeout` (`<= 2s`), breaking early
+            // only once we have `>= threshold` batches with finalized-looking `CommitQc`s (or all
+            // peers have replied) so 1 Byzantine peer + 1 tarpit peer cannot hide honest logs!
             let mut candidate_batches: Vec<Vec<BftLogEntry>> = Vec::new();
-            while let Some(res) = fetch_set.join_next().await {
-                if let Ok(Some(entries)) = res {
-                    if !entries.is_empty() {
-                        candidate_batches.push(entries);
+            let mut finalized_batches = 0usize;
+            let mut replied_peers = 0usize;
+            let _ = tokio::time::timeout(sub_timeout, async {
+                while let Some(res) = fetch_set.join_next().await {
+                    if let Ok(Some(entries)) = res {
+                        replied_peers += 1;
+                        if !entries.is_empty() {
+                            if entries
+                                .first()
+                                .is_some_and(|e| e.commit_qc.votes.len() >= threshold)
+                            {
+                                finalized_batches += 1;
+                            }
+                            candidate_batches.push(entries);
+                        }
+                        if replied_peers >= peers.len() || finalized_batches >= threshold {
+                            break;
+                        }
                     }
                 }
-            }
+            })
+            .await;
+            fetch_set.abort_all();
 
             if candidate_batches.is_empty() {
                 break;
@@ -1576,69 +2122,261 @@ where
             if replayed_this_pass == 0 {
                 break;
             }
+            self.note_epoch_progress(local_seq + replayed_this_pass as u64)
+                .await;
         }
 
         Ok(total_replayed)
     }
 
-    /// Decentralized L1 deposit consensus (C4 authenticated + H3 Byzantine low-conf filter + M1):
-    /// 1. Sync local vault UTXOs and collect local signed `DepositObservation`s;
-    /// 2. Poll all remote peers' authenticated `GET /internal/v1/bft/deposit-obs`;
-    /// 3. Filter strictly by `obs.confirmations >= quote.required_confirmations` (or
-    ///    `standard_confirmations` for expired quotes) BEFORE grouping so 1 Byzantine peer sending
-    ///    `confirmations = 0` can NEVER drag `min()` below threshold (H3)!
-    pub async fn tick_distributed_deposits(&self) -> FedResult<DistributedDepositReport> {
-        let _ = self.sync_from_peers().await;
+    /// Decentralized fast-confirmation reorg consensus (H3, #1, #6):
+    /// polls self + remote peers (`GET /internal/v1/bft/fast-reorg-observations`), enforces
+    /// bounded response bodies & per-peer observation caps, deduplicates before ML-DSA
+    /// verification, and proposes `BftAction::RecordFastConfReorg` whenever `>= M` distinct
+    /// guardians independently confirm an already-issued fast-confirmed deposit tx was reorged!
+    pub async fn tick_distributed_fast_reorgs(&self) -> FedResult<usize> {
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
         let threshold = self.engine.quorum().threshold as usize;
-        let std_confs = self.engine.config().l1_policy.standard_confirmations;
+        let sub_timeout = self.sub_rpc_timeout;
+        let max_obs_per_peer = self
+            .engine
+            .config()
+            .max_active_unpaid_mint_quotes
+            .max(64)
+            .saturating_mul(2)
+            .max(256);
 
-        let eng = Arc::clone(&self.engine);
-        let ((cold_bal, hot_bal), local_obs) = tokio::task::spawn_blocking(move || {
-            let bals = eng.sync_vault_utxos_from_l1()?;
-            let obs = eng.collect_local_deposit_observations()?;
-            Ok::<_, FedError>((bals, obs))
-        })
-        .await
-        .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        let eng_chk = Arc::clone(&self.engine);
+        let has_fast =
+            tokio::task::spawn_blocking(move || eng_chk.has_unabsorbed_fast_issued_quotes())
+                .await
+                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        if !has_fast {
+            return Ok(0);
+        }
 
-        let path_and_query = "/internal/v1/bft/deposit-obs";
+        let eng_local = Arc::clone(&self.engine);
+        let local_obs =
+            tokio::task::spawn_blocking(move || eng_local.collect_local_fast_reorg_observations())
+                .await
+                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+
+        let path_and_query = "/internal/v1/bft/fast-reorg-observations";
         let peers = self.remote_peers(local_id);
         let mut set = JoinSet::new();
-        for (_gid, url) in &peers {
+        for (peer_gid, url) in &peers {
             let Ok(headers) = self.build_peer_auth_headers(path_and_query).await else {
                 continue;
             };
             let client = self.http.clone();
             let endpoint = format!("{url}{path_and_query}");
+            let expected_gid = *peer_gid;
             set.spawn(async move {
-                let resp = client.get(endpoint).headers(headers).send().await.ok()?;
+                let resp = client
+                    .get(endpoint)
+                    .timeout(sub_timeout)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<Vec<DepositObservation>>().await.ok()
+                let obs_list = read_bounded_json::<Vec<FastConfReorgObservation>>(
+                    resp,
+                    DEFAULT_PEER_MAX_BODY_BYTES,
+                )
+                .await
+                .ok()?;
+                if obs_list.len() > max_obs_per_peer {
+                    return None;
+                }
+                Some((expected_gid, obs_list))
             });
         }
 
-        let mut raw_obs: Vec<DepositObservation> = local_obs;
-        while let Some(res) = set.join_next().await {
-            if let Ok(Some(obs_list)) = res {
-                raw_obs.extend(obs_list);
+        let mut deduped_obs: Vec<FastConfReorgObservation> = Vec::new();
+        let mut seen_keys: BTreeSet<(u8, String, Hash32)> = BTreeSet::new();
+        for obs in local_obs {
+            if obs.guardian_id == local_id
+                && seen_keys.insert((obs.guardian_id, obs.quote_id.clone(), obs.missing_l1_txid))
+            {
+                deduped_obs.push(obs);
             }
         }
+        let _ = tokio::time::timeout(sub_timeout, async {
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some((expected_gid, obs_list))) = res {
+                    for obs in obs_list {
+                        if obs.guardian_id == expected_gid
+                            && seen_keys.insert((
+                                obs.guardian_id,
+                                obs.quote_id.clone(),
+                                obs.missing_l1_txid,
+                            ))
+                        {
+                            deduped_obs.push(obs);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        set.abort_all();
 
-        // H3 + M1: Filter by quote's required confirmations & verify ML-DSA-65 sigs off-runtime.
+        if deduped_obs.is_empty() {
+            return Ok(0);
+        }
+
         let eng_flt = Arc::clone(&self.engine);
         let grouped = tokio::task::spawn_blocking(move || {
-            let mut quote_needed: BTreeMap<String, Option<u64>> = BTreeMap::new();
+            let mut grouped: BTreeMap<String, BTreeMap<u8, FastConfReorgObservation>> =
+                BTreeMap::new();
+            for obs in deduped_obs {
+                if obs.federation_id != fed_id {
+                    continue;
+                }
+                let bucket = grouped.entry(obs.quote_id.clone()).or_default();
+                if !bucket.contains_key(&obs.guardian_id) && obs.verify(eng_flt.quorum()).is_ok() {
+                    bucket.insert(obs.guardian_id, obs);
+                }
+            }
+            grouped
+        })
+        .await
+        .map_err(|e| FedError::Storage(format!("join error: {e}")))?;
+
+        let mut recorded = 0usize;
+        for (quote_id, by_guardian) in grouped {
+            if by_guardian.len() < threshold {
+                continue;
+            }
+            let observations: Vec<FastConfReorgObservation> = by_guardian.into_values().collect();
+            let action = BftAction::RecordFastConfReorg {
+                quote_id,
+                observations,
+            };
+            match self.execute_leader_only_action(action).await {
+                Ok(Some(_)) => recorded += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(recorded)
+    }
+
+    /// Decentralized L1 deposit consensus (C4 authenticated + H3 Byzantine low-conf filter +
+    /// fast_mint_max_grains / expiry / paused enforcement + H5 short sub-RPC timeout):
+    pub async fn tick_distributed_deposits(&self) -> FedResult<DistributedDepositReport> {
+        let _ = self.sync_from_peers().await;
+        // #1 (H3): Run distributed fast-confirmation reorg consensus BEFORE confirming any new
+        // fast-confirmed deposits so a detected reorg immediately sets `fast_confirmations_paused`.
+        let _ = self.tick_distributed_fast_reorgs().await;
+
+        let local_id = self.local_guardian_id()?;
+        let fed_id = self.engine.federation_id();
+        let threshold = self.engine.quorum().threshold as usize;
+        let std_confs = self.engine.config().l1_policy.standard_confirmations;
+        let fast_mint_max_grains = self.engine.config().l1_policy.fast_mint_max_grains;
+        let sub_timeout = self.sub_rpc_timeout;
+        let max_obs_per_peer = self
+            .engine
+            .config()
+            .max_active_unpaid_mint_quotes
+            .max(64)
+            .saturating_mul(2)
+            .max(256);
+
+        let eng = Arc::clone(&self.engine);
+        let ((cold_bal, hot_bal), local_obs, now_ts, fast_confs_paused) =
+            tokio::task::spawn_blocking(move || {
+                let bals = eng.sync_vault_utxos_from_l1()?;
+                let obs = eng.collect_local_deposit_observations()?;
+                let now_ts = eng.info()?.epoch_timestamp;
+                let fast_paused = eng.is_fast_confirmations_paused()?;
+                Ok::<_, FedError>((bals, obs, now_ts, fast_paused))
+            })
+            .await
+            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+
+        let path_and_query = "/internal/v1/bft/deposit-obs";
+        let peers = self.remote_peers(local_id);
+        let mut set = JoinSet::new();
+        for (peer_gid, url) in &peers {
+            let Ok(headers) = self.build_peer_auth_headers(path_and_query).await else {
+                continue;
+            };
+            let client = self.http.clone();
+            let endpoint = format!("{url}{path_and_query}");
+            let expected_gid = *peer_gid;
+            set.spawn(async move {
+                let resp = client
+                    .get(endpoint)
+                    .timeout(sub_timeout)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let obs_list =
+                    read_bounded_json::<Vec<DepositObservation>>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                        .await
+                        .ok()?;
+                if obs_list.len() > max_obs_per_peer {
+                    return None;
+                }
+                Some((expected_gid, obs_list))
+            });
+        }
+
+        // #6: Deduplicate `(guardian_id, quote_id, l1_txid)` BEFORE running ML-DSA verification
+        // and require each peer's observations to match `expected_gid` so a Byzantine peer cannot
+        // shadow honest peers or burn CPU with duplicate invalid observations.
+        let mut raw_obs: Vec<DepositObservation> = Vec::new();
+        let mut seen_obs_keys: BTreeSet<(u8, String, Hash32)> = BTreeSet::new();
+        for obs in local_obs {
+            if obs.guardian_id == local_id
+                && seen_obs_keys.insert((obs.guardian_id, obs.quote_id.clone(), obs.l1_txid))
+            {
+                raw_obs.push(obs);
+            }
+        }
+        let _ = tokio::time::timeout(sub_timeout, async {
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some((expected_gid, obs_list))) = res {
+                    for obs in obs_list {
+                        if obs.guardian_id == expected_gid
+                            && seen_obs_keys.insert((
+                                obs.guardian_id,
+                                obs.quote_id.clone(),
+                                obs.l1_txid,
+                            ))
+                        {
+                            raw_obs.push(obs);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        set.abort_all();
+
+        // H3 + M1: Filter by quote's required confirmations (enforcing std_confs whenever expired,
+        // `now_ts > expiry_unix`, fast confs paused, or `confirmed_grains > fast_mint_max_grains`)
+        // & verify ML-DSA-65 sigs off-runtime.
+        let eng_flt = Arc::clone(&self.engine);
+        let grouped = tokio::task::spawn_blocking(move || {
+            let mut quote_cache: BTreeMap<String, Option<MintQuote>> = BTreeMap::new();
             let mut grouped: BTreeMap<(String, Hash32, u64), BTreeMap<u8, DepositObservation>> =
                 BTreeMap::new();
             for obs in raw_obs {
                 if obs.federation_id != fed_id {
                     continue;
                 }
-                let needed_opt = *quote_needed.entry(obs.quote_id.clone()).or_insert_with(|| {
+                let quote_opt = quote_cache.entry(obs.quote_id.clone()).or_insert_with(|| {
                     match eng_flt.get_mint_quote(&obs.quote_id) {
                         Ok(q)
                             if matches!(
@@ -1648,18 +2386,24 @@ where
                                     | MintQuoteState::Expired
                             ) =>
                         {
-                            let req_c = if q.state == MintQuoteState::Expired {
-                                std_confs
-                            } else {
-                                q.required_confirmations
-                            };
-                            Some(req_c)
+                            Some(q)
                         }
                         _ => None,
                     }
                 });
-                let Some(needed) = needed_opt else {
+                let Some(q) = quote_opt.as_ref() else {
                     continue;
+                };
+                // H3: Enforce standard_confirmations when quote is expired (or past expiry_unix),
+                // fast confirmations are paused, OR actual observed deposit exceeds fast_mint_max_grains!
+                let needed = if q.state == MintQuoteState::Expired
+                    || now_ts > q.expiry_unix
+                    || fast_confs_paused
+                    || obs.confirmed_grains > fast_mint_max_grains
+                {
+                    std_confs
+                } else {
+                    q.required_confirmations
                 };
                 // H3: Strictly discard Byzantine/premature observations with `confirmations < needed`!
                 if obs.confirmations < needed {
@@ -1694,9 +2438,9 @@ where
                 confirmations,
                 observations,
             };
-            match self.execute_action(action).await {
-                Ok(_) => confirmed_count += 1,
-                Err(FedError::Conflict(_)) => {}
+            match self.execute_leader_only_action(action).await {
+                Ok(Some(_)) => confirmed_count += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -1708,9 +2452,10 @@ where
         })
     }
 
-    /// Collect `>= M` ML-DSA-authenticated SQIsign partial signatures from self + peers for either
-    /// a regular melt batch (`is_anti_zombie = false`) or an anti-zombie invalidation sweep
-    /// (`is_anti_zombie = true`), breaking early as soon as `>= M` valid sigs arrive (M4 + M1).
+    /// Collect `>= M` ML-DSA-authenticated AND inner-SQIsign-verified partial signatures from
+    /// self and peers for either a regular melt batch (`is_anti_zombie = false`) or an anti-zombie
+    /// invalidation sweep (`is_anti_zombie = true`), breaking early ONLY once `>= M` fully valid
+    /// partial signatures arrive (H4 + M4 + M1).
     async fn collect_partial_sigs(
         &self,
         batch_id: &str,
@@ -1720,6 +2465,8 @@ where
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
         let threshold = self.engine.quorum().threshold as usize;
+        // SQIsign Level-1 signing + verification can take a few hundred ms; keep bounded.
+        let sig_timeout = self.sub_rpc_timeout.max(Duration::from_secs(4));
 
         let mut partials: Vec<MeltPartialSig> = Vec::with_capacity(threshold);
         let mut seen: BTreeSet<u8> = BTreeSet::new();
@@ -1765,11 +2512,19 @@ where
             let client = self.http.clone();
             let endpoint = format!("{url}/internal/v1/bft/melt-sig");
             set.spawn(async move {
-                let resp = client.post(endpoint).json(&sig_req).send().await.ok()?;
+                let resp = client
+                    .post(endpoint)
+                    .timeout(sig_timeout)
+                    .json(&sig_req)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<MeltPartialSig>().await.ok()
+                read_bounded_json::<MeltPartialSig>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
@@ -1784,9 +2539,14 @@ where
                     && !seen.contains(&ps.guardian_id)
                 {
                     let eng_v = Arc::clone(&self.engine);
+                    let bid_v = batch_id.to_string();
                     let ps_c = ps.clone();
+                    // H4: Verify BOTH outer ML-DSA-65 AND inner SQIsign signature(s) against the
+                    // batch sighash & expected Hot pubkey BEFORE inserting / calling `abort_all()`!
                     let ok = tokio::task::spawn_blocking(move || {
-                        ps_c.verify_outer(eng_v.quorum()).is_ok()
+                        eng_v
+                            .verify_partial_sig(&bid_v, &ps_c, is_anti_zombie)
+                            .is_ok()
                     })
                     .await
                     .unwrap_or(false);
@@ -1801,15 +2561,15 @@ where
         Ok(partials)
     }
 
-    /// Collect `TxConfirmObservation`s across self + peers (`POST /internal/v1/bft/tx-obs`) for
-    /// `txids`, returning verified observations grouped by `l1_txid -> guardian_id`.
-    async fn collect_tx_confirm_observations(
+    /// Fetch raw `TxConfirmObservation`s across self + peers (`POST /internal/v1/bft/tx-obs`) under
+    /// short `sub_rpc_timeout` (H5).
+    async fn fetch_raw_tx_observations(
         &self,
         txids: &[Hash32],
-    ) -> FedResult<BTreeMap<Hash32, BTreeMap<u8, TxConfirmObservation>>> {
+    ) -> FedResult<Vec<TxConfirmObservation>> {
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
-        let std_confs = self.engine.config().l1_policy.standard_confirmations;
+        let sub_timeout = self.sub_rpc_timeout;
 
         let eng = Arc::clone(&self.engine);
         let txids_local = txids.to_vec();
@@ -1841,21 +2601,52 @@ where
             };
             let client = self.http.clone();
             let endpoint = format!("{url}/internal/v1/bft/tx-obs");
+            let max_tx_obs = txids.len().max(1);
             set.spawn(async move {
-                let resp = client.post(endpoint).json(&tx_req).send().await.ok()?;
+                let resp = client
+                    .post(endpoint)
+                    .timeout(sub_timeout)
+                    .json(&tx_req)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<Vec<TxConfirmObservation>>().await.ok()
+                let list = read_bounded_json::<Vec<TxConfirmObservation>>(
+                    resp,
+                    DEFAULT_PEER_MAX_BODY_BYTES,
+                )
+                .await
+                .ok()?;
+                if list.len() > max_tx_obs {
+                    return None;
+                }
+                Some(list)
             });
         }
 
         let mut all_obs = local_obs;
-        while let Some(res) = set.join_next().await {
-            if let Ok(Some(list)) = res {
-                all_obs.extend(list);
+        let _ = tokio::time::timeout(sub_timeout, async {
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some(list)) = res {
+                    all_obs.extend(list);
+                }
             }
-        }
+        })
+        .await;
+        set.abort_all();
+        Ok(all_obs)
+    }
+
+    /// Collect confirmed `TxConfirmObservation`s (`>= std_confs`) across self + peers.
+    async fn collect_tx_confirm_observations(
+        &self,
+        txids: &[Hash32],
+    ) -> FedResult<BTreeMap<Hash32, BTreeMap<u8, TxConfirmObservation>>> {
+        let fed_id = self.engine.federation_id();
+        let std_confs = self.engine.config().l1_policy.standard_confirmations;
+        let all_obs = self.fetch_raw_tx_observations(txids).await?;
 
         // M1: Verify all ML-DSA-65 observation signatures on blocking pool.
         let eng_v = Arc::clone(&self.engine);
@@ -1877,9 +2668,37 @@ where
         .map_err(|e| FedError::Storage(format!("join error: {e}")))
     }
 
+    /// Collect unconfirmed `TxConfirmObservation`s (`!confirmed && confirmations == 0`) across
+    /// self + peers for C3C anti-zombie timeout authorization.
+    async fn collect_tx_unconfirmed_observations(
+        &self,
+        txids: &[Hash32],
+    ) -> FedResult<BTreeMap<Hash32, BTreeMap<u8, TxConfirmObservation>>> {
+        let fed_id = self.engine.federation_id();
+        let all_obs = self.fetch_raw_tx_observations(txids).await?;
+
+        let eng_v = Arc::clone(&self.engine);
+        tokio::task::spawn_blocking(move || {
+            let mut obs_by_txid: BTreeMap<Hash32, BTreeMap<u8, TxConfirmObservation>> =
+                BTreeMap::new();
+            for obs in all_obs {
+                if obs.federation_id == fed_id && !obs.confirmed && obs.confirmations == 0 {
+                    let bucket = obs_by_txid.entry(obs.l1_txid).or_default();
+                    if !bucket.contains_key(&obs.guardian_id) && obs.verify(eng_v.quorum()).is_ok()
+                    {
+                        bucket.insert(obs.guardian_id, obs);
+                    }
+                }
+            }
+            obs_by_txid
+        })
+        .await
+        .map_err(|e| FedError::Storage(format!("join error: {e}")))
+    }
+
     /// Decentralized melt batching, WAL `get_tx` reconciliation, single-key SQIsign partial
     /// signature assembly, distributed anti-zombie timeout recovery, and quorum L1 confirmation
-    /// (C3 + M2 `list_active_melt_batches`!).
+    /// (C3 + C4 per-batch error isolation & `Broadcasting` recovery + M2 `list_active_melt_batches`).
     pub async fn tick_distributed_melts(&self) -> FedResult<DistributedMeltReport> {
         let _ = self.sync_from_peers().await;
         let threshold = self.engine.quorum().threshold as usize;
@@ -1896,23 +2715,22 @@ where
                 .await
                 .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
 
-        // Phase A: Propose a new melt batch if no batch is currently `Broadcasting`.
+        // Phase A: Propose a new melt batch if no batch is currently `Broadcasting` and we are leader.
         let has_broadcasting = active
             .iter()
             .any(|b| b.state == MeltBatchState::Broadcasting);
-        if !has_broadcasting {
+        if !has_broadcasting && self.is_current_leader().await {
             let eng_prop = Arc::clone(&self.engine);
             let maybe_action =
                 tokio::task::spawn_blocking(move || eng_prop.build_melt_batch_proposal_action())
                     .await
                     .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
             if let Some(action) = maybe_action {
-                match self.execute_action(action).await {
-                    Ok(BftActionOutcome::MeltBatchProposed { .. }) => {
+                match self.execute_leader_only_action(action).await {
+                    Ok(Some(BftActionOutcome::MeltBatchProposed { .. })) => {
                         report.batches_proposed += 1;
                     }
-                    Ok(_) => {}
-                    Err(FedError::Conflict(_)) => {}
+                    Ok(_) | Err(FedError::Conflict(_)) => {}
                     Err(e) => return Err(e),
                 }
                 let eng_re = Arc::clone(&self.engine);
@@ -1922,32 +2740,55 @@ where
             }
         }
 
-        // Phase B: Reconcile `Broadcasting` batches (C3: check `rpc.get_tx` BEFORE `submit_tx` so
-        // crash-after-broadcast NEVER permanently wedges future melt batches!).
+        // Phase B: Reconcile `Broadcasting` batches (C3 + C4: check `rpc.get_tx` BEFORE `submit_tx`,
+        // and isolate `submit_tx` / assembly errors per-batch so Phase C/D are NEVER aborted!).
         for batch in active
             .iter()
             .filter(|b| b.state == MeltBatchState::Broadcasting)
         {
+            if !self.is_current_leader().await {
+                break;
+            }
             let batch_id = batch.batch_id.clone();
             let expected_txid = batch.l1_txid;
 
             let eng_chk = Arc::clone(&self.engine);
             let already_on_l1 =
-                tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&expected_txid))
+                match tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&expected_txid))
                     .await
-                    .map_err(|e| FedError::Storage(format!("join error: {e}")))??
-                    .is_some();
+                {
+                    Ok(Ok(opt)) => opt.is_some(),
+                    Ok(Err(e)) => {
+                        eprintln!(
+                        "[scruple-mint] distributed melt Phase B get_tx error for {batch_id}: {e}"
+                    );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
+                        continue;
+                    }
+                };
 
             if !already_on_l1 {
-                let partials = self
+                let partials = match self
                     .collect_partial_sigs(&batch_id, expected_txid, false)
-                    .await?;
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!(
+                            "[scruple-mint] distributed melt Phase B collect_partial_sigs error for {batch_id}: {e}"
+                        );
+                        continue;
+                    }
+                };
                 if partials.len() < threshold {
                     continue;
                 }
                 let eng_asm = Arc::clone(&self.engine);
                 let bid_asm = batch_id.clone();
-                let _txid = tokio::task::spawn_blocking(move || {
+                let submit_res = tokio::task::spawn_blocking(move || {
                     let (txid, raw_tx) =
                         eng_asm.verify_and_assemble_melt_batch(&bid_asm, &partials)?;
                     // Re-check `get_tx` right before `submit_tx` to handle concurrent submission.
@@ -1957,26 +2798,42 @@ where
                     }
                     Ok::<_, FedError>(txid)
                 })
-                .await
-                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+                .await;
+                match submit_res {
+                    Ok(Ok(_txid)) => {}
+                    Ok(Err(e)) => {
+                        // C4: Log per-batch submit/assembly error and continue so Phase C/D still run!
+                        eprintln!(
+                            "[scruple-mint] distributed melt Phase B submit_tx error for {batch_id}: {e}"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
+                        continue;
+                    }
+                }
             }
 
             match self
-                .execute_action(BftAction::MarkMeltBroadcast {
+                .execute_leader_only_action(BftAction::MarkMeltBroadcast {
                     batch_id,
                     l1_txid: expected_txid,
                 })
                 .await
             {
-                Ok(_) => report.batches_broadcast += 1,
-                Err(FedError::Conflict(_)) => {}
-                Err(e) => return Err(e),
+                Ok(Some(_)) => report.batches_broadcast += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
+                Err(e) => {
+                    eprintln!("[scruple-mint] distributed melt MarkMeltBroadcast error: {e}");
+                }
             }
         }
 
-        // Phase C: Distributed Anti-Zombie Timeout Recovery (C3):
-        // Check timed-out `Broadcast` batches (unconfirmed past `melt_timeout_secs`) -> propose
-        // `ProposeAntiZombieSweep` -> collect `>= M` partial SQIsign sweep sigs -> assemble & submit!
+        // Phase C: Distributed Anti-Zombie Timeout Recovery (C3C + C4):
+        // Check timed-out `Broadcasting | Broadcast` batches (unconfirmed past `melt_timeout_secs`)
+        // with `>= M` unconfirmed `TxConfirmObservation`s -> propose `ProposeAntiZombieSweep` ->
+        // collect `>= M` partial SQIsign sweep sigs -> assemble & submit!
         let (now_ts, timeout_secs) = {
             let eng_t = Arc::clone(&self.engine);
             let timeout = eng_t.config().l1_policy.melt_timeout_secs;
@@ -1991,51 +2848,61 @@ where
             .await
             .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
 
-        for batch in active2
+        let timed_out_candidates: Vec<&StoredMeltBatch> = active2
             .iter()
-            .filter(|b| b.state == MeltBatchState::Broadcast)
-        {
-            if now_ts.saturating_sub(batch.broadcast_epoch_ts) < timeout_secs {
-                continue;
-            }
-            // Only trigger anti-zombie if local L1 node does NOT show the melt tx as confirmed.
-            let eng_tx = Arc::clone(&self.engine);
-            let l1_txid = batch.l1_txid;
-            let is_confirmed_locally = tokio::task::spawn_blocking(move || {
-                Ok::<_, FedError>(
-                    eng_tx
-                        .rpc()
-                        .get_tx(&l1_txid)?
-                        .is_some_and(|info| info.status == "confirmed" && info.confirmations > 0),
-                )
+            .filter(|b| {
+                matches!(
+                    b.state,
+                    MeltBatchState::Broadcasting | MeltBatchState::Broadcast
+                ) && now_ts.saturating_sub(b.broadcast_epoch_ts) >= timeout_secs
             })
-            .await
-            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
-            if is_confirmed_locally {
-                continue;
-            }
+            .collect();
 
-            let eng_az = Arc::clone(&self.engine);
-            let bid_az = batch.batch_id.clone();
-            let maybe_az = tokio::task::spawn_blocking(move || {
-                eng_az.build_anti_zombie_proposal_action(&bid_az)
-            })
-            .await
-            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
-            if let Some(az_action) = maybe_az {
-                match self.execute_action(az_action).await {
-                    Ok(BftActionOutcome::AntiZombieSweepProposed { .. }) => {
-                        report.batches_invalidating += 1;
+        if !timed_out_candidates.is_empty() && self.is_current_leader().await {
+            let candidate_txids: Vec<Hash32> =
+                timed_out_candidates.iter().map(|b| b.l1_txid).collect();
+            let mut unconf_by_txid = self
+                .collect_tx_unconfirmed_observations(&candidate_txids)
+                .await?;
+
+            for batch in timed_out_candidates {
+                if !self.is_current_leader().await {
+                    break;
+                }
+                let Some(by_guardian) = unconf_by_txid.remove(&batch.l1_txid) else {
+                    continue;
+                };
+                if by_guardian.len() < threshold {
+                    continue;
+                }
+                let unconf_obs: Vec<TxConfirmObservation> = by_guardian.into_values().collect();
+
+                let eng_az = Arc::clone(&self.engine);
+                let bid_az = batch.batch_id.clone();
+                let maybe_az = tokio::task::spawn_blocking(move || {
+                    eng_az.build_anti_zombie_proposal_action(&bid_az, unconf_obs)
+                })
+                .await
+                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+                if let Some(az_action) = maybe_az {
+                    match self.execute_leader_only_action(az_action).await {
+                        Ok(Some(BftActionOutcome::AntiZombieSweepProposed { .. })) => {
+                            report.batches_invalidating += 1;
+                        }
+                        Ok(_) | Err(FedError::Conflict(_)) => {}
+                        Err(e) => {
+                            eprintln!(
+                                "[scruple-mint] distributed ProposeAntiZombieSweep error for {}: {e}",
+                                batch.batch_id
+                            );
+                        }
                     }
-                    Ok(_) => {}
-                    Err(FedError::Conflict(_)) => {}
-                    Err(e) => return Err(e),
                 }
             }
         }
 
         // For any `Invalidating` batch, ensure the anti-zombie sweep tx is partial-signed,
-        // assembled, and broadcast on L1 (C3).
+        // assembled, and broadcast on L1 (C3 + C4 per-batch error isolation).
         let eng_list3 = Arc::clone(&self.engine);
         let active3 = tokio::task::spawn_blocking(move || eng_list3.list_active_melt_batches())
             .await
@@ -2050,22 +2917,42 @@ where
             };
             let eng_chk = Arc::clone(&self.engine);
             let already_submitted =
-                tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&inv_txid))
-                    .await
-                    .map_err(|e| FedError::Storage(format!("join error: {e}")))??
-                    .is_some();
+                match tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&inv_txid)).await {
+                    Ok(Ok(opt)) => opt.is_some(),
+                    Ok(Err(e)) => {
+                        eprintln!(
+                            "[scruple-mint] anti-zombie get_tx error for {}: {e}",
+                            batch.batch_id
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[scruple-mint] anti-zombie join error: {e}");
+                        continue;
+                    }
+                };
             if already_submitted {
                 continue;
             }
-            let partials = self
+            let partials = match self
                 .collect_partial_sigs(&batch.batch_id, inv_txid, true)
-                .await?;
+                .await
+            {
+                Ok(p) => p,
+                Err(e) => {
+                    eprintln!(
+                        "[scruple-mint] anti-zombie collect_partial_sigs error for {}: {e}",
+                        batch.batch_id
+                    );
+                    continue;
+                }
+            };
             if partials.len() < threshold {
                 continue;
             }
             let eng_asm = Arc::clone(&self.engine);
             let bid_asm = batch.batch_id.clone();
-            let _ = tokio::task::spawn_blocking(move || {
+            let res = tokio::task::spawn_blocking(move || {
                 let (txid, raw_tx) =
                     eng_asm.verify_and_assemble_anti_zombie_sweep(&bid_asm, &partials)?;
                 if eng_asm.rpc().get_tx(&txid)?.is_none() {
@@ -2074,11 +2961,17 @@ where
                 }
                 Ok::<_, FedError>(txid)
             })
-            .await
-            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+            .await;
+            if let Ok(Err(e)) = res {
+                eprintln!(
+                    "[scruple-mint] anti-zombie submit_tx error for {}: {e}",
+                    batch.batch_id
+                );
+            }
         }
 
-        // Phase D: Confirm `Broadcast` melt batches AND refund confirmed `Invalidating` batches!
+        // Phase D: Confirm `Broadcasting | Broadcast | Invalidating` melt batches AND refund
+        // confirmed `Invalidating` batches!
         let (confirmed, refunded) = self.reconcile_l1_melt_confirmations_and_refunds().await?;
         report.batches_confirmed = confirmed;
         report.batches_refunded = refunded;
@@ -2087,7 +2980,7 @@ where
     }
 
     /// Collect `TxConfirmObservation`s across guardians (`POST /internal/v1/bft/tx-obs`) for every
-    /// `Broadcast` (and `Invalidating`) melt batch and commit `ConfirmMeltBatch` (or
+    /// `Broadcasting | Broadcast | Invalidating` melt batch and commit `ConfirmMeltBatch` (or
     /// `RefundMeltBatch`) once `>= M` distinct guardians confirm `>= standard_confirmations`.
     pub async fn tick_distributed_l1_confirmations(&self) -> FedResult<usize> {
         let (confirmed, _refunded) = self.reconcile_l1_melt_confirmations_and_refunds().await?;
@@ -2104,9 +2997,18 @@ where
             .await
             .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
 
-        let broadcast_batches: Vec<(String, Hash32)> = active
+        // C3C: Poll original `l1_txid` for ALL `Broadcasting | Broadcast | Invalidating` batches so
+        // if the original melt transaction wins the L1 confirmation race, it still confirms cleanly!
+        let original_melt_batches: Vec<(String, Hash32)> = active
             .iter()
-            .filter(|b| b.state == MeltBatchState::Broadcast)
+            .filter(|b| {
+                matches!(
+                    b.state,
+                    MeltBatchState::Broadcasting
+                        | MeltBatchState::Broadcast
+                        | MeltBatchState::Invalidating
+                )
+            })
             .map(|b| (b.batch_id.clone(), b.l1_txid))
             .collect();
         let invalidating_batches: Vec<(String, Hash32)> = active
@@ -2115,23 +3017,26 @@ where
             .filter_map(|b| b.invalidation_txid.map(|txid| (b.batch_id.clone(), txid)))
             .collect();
 
-        if broadcast_batches.is_empty() && invalidating_batches.is_empty() {
+        if original_melt_batches.is_empty() && invalidating_batches.is_empty() {
             return Ok((0, 0));
         }
 
-        let mut txids: Vec<Hash32> =
-            Vec::with_capacity(broadcast_batches.len() + invalidating_batches.len());
-        for (_, txid) in &broadcast_batches {
-            txids.push(*txid);
+        let mut txid_set: BTreeSet<Hash32> = BTreeSet::new();
+        for (_, txid) in &original_melt_batches {
+            txid_set.insert(*txid);
         }
         for (_, txid) in &invalidating_batches {
-            txids.push(*txid);
+            txid_set.insert(*txid);
         }
+        let txids: Vec<Hash32> = txid_set.into_iter().collect();
 
         let mut obs_by_txid = self.collect_tx_confirm_observations(&txids).await?;
 
         let mut confirmed_count = 0usize;
-        for (batch_id, l1_txid) in broadcast_batches {
+        for (batch_id, l1_txid) in original_melt_batches {
+            if !self.is_current_leader().await {
+                break;
+            }
             let Some(by_guardian) = obs_by_txid.remove(&l1_txid) else {
                 continue;
             };
@@ -2145,21 +3050,24 @@ where
                 .min()
                 .unwrap_or(std_confs);
             match self
-                .execute_action(BftAction::ConfirmMeltBatch {
+                .execute_leader_only_action(BftAction::ConfirmMeltBatch {
                     batch_id,
                     confirmations,
                     observations,
                 })
                 .await
             {
-                Ok(_) => confirmed_count += 1,
-                Err(FedError::Conflict(_)) => {}
+                Ok(Some(_)) => confirmed_count += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
                 Err(e) => return Err(e),
             }
         }
 
         let mut refunded_count = 0usize;
         for (batch_id, invalidation_txid) in invalidating_batches {
+            if !self.is_current_leader().await {
+                break;
+            }
             let Some(by_guardian) = obs_by_txid.remove(&invalidation_txid) else {
                 continue;
             };
@@ -2168,15 +3076,15 @@ where
             }
             let observations: Vec<TxConfirmObservation> = by_guardian.into_values().collect();
             match self
-                .execute_action(BftAction::RefundMeltBatch {
+                .execute_leader_only_action(BftAction::RefundMeltBatch {
                     batch_id,
                     invalidation_txid,
                     observations,
                 })
                 .await
             {
-                Ok(_) => refunded_count += 1,
-                Err(FedError::Conflict(_)) => {}
+                Ok(Some(_)) => refunded_count += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
                 Err(e) => return Err(e),
             }
         }
@@ -2185,13 +3093,17 @@ where
     }
 
     /// Collect epoch-bound signed wall-clock samples from `>= M` guardians
-    /// (`GET /internal/v1/bft/clock-sample?epoch_seq=<next_seq>`, C4 + M1) and advance the BFT
-    /// median consensus clock via `BftAction::AdvanceClock` if it moves forward.
+    /// (`GET /internal/v1/bft/clock-sample?epoch_seq=<next_seq>`, C4 + H5 short timeout + early
+    /// quorum break + M1) and advance the BFT median consensus clock via `BftAction::AdvanceClock`.
     pub async fn tick_distributed_clock(&self) -> FedResult<Option<u64>> {
+        if !self.is_current_leader().await {
+            return Ok(None);
+        }
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
         let threshold = self.engine.quorum().threshold;
         let max_step = self.engine.config().max_clock_step_secs;
+        let sub_timeout = self.sub_rpc_timeout;
 
         let now_unix = unix_now_secs();
         if now_unix == 0 {
@@ -2219,48 +3131,54 @@ where
             let client = self.http.clone();
             let endpoint = format!("{url}{path_and_query}");
             set.spawn(async move {
-                let resp = client.get(endpoint).headers(headers).send().await.ok()?;
+                let resp = client
+                    .get(endpoint)
+                    .timeout(sub_timeout)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .ok()?;
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<ClockSampleResponse>().await.ok()
+                read_bounded_json::<ClockSampleResponse>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
-        let mut remote_samples = Vec::new();
-        while let Some(res) = set.join_next().await {
-            if let Ok(Some(sample)) = res {
-                remote_samples.push(sample);
-            }
-        }
-
-        // M1 + C4: Verify epoch-bound clock samples off-runtime using 4-arg `clock_sample_digest`.
-        let eng_v = Arc::clone(&self.engine);
-        let by_guardian = tokio::task::spawn_blocking(move || {
-            let mut by_guardian: BTreeMap<u8, (u64, Vec<u8>)> = BTreeMap::new();
-            by_guardian.insert(local_sample.0, (local_sample.1, local_sample.2));
-            for sample in remote_samples {
-                if sample.epoch_seq != next_seq || by_guardian.contains_key(&sample.guardian_id) {
-                    continue;
+        // H5 + M1: Verify each clock sample as it arrives and break early once `>= threshold`
+        // valid samples exist (bounded by `sub_rpc_timeout <= 2s`).
+        let mut by_guardian: BTreeMap<u8, (u64, Vec<u8>)> = BTreeMap::new();
+        by_guardian.insert(local_sample.0, (local_sample.1, local_sample.2));
+        let _ = tokio::time::timeout(sub_timeout, async {
+            while by_guardian.len() < threshold as usize {
+                let Some(res) = set.join_next().await else {
+                    break;
+                };
+                if let Ok(Some(sample)) = res {
+                    if sample.epoch_seq != next_seq || by_guardian.contains_key(&sample.guardian_id)
+                    {
+                        continue;
+                    }
+                    let eng_v = Arc::clone(&self.engine);
+                    let gid = sample.guardian_id;
+                    let ts = sample.timestamp_unix;
+                    let sig = sample.sig.clone();
+                    let ok = tokio::task::spawn_blocking(move || {
+                        let digest = clock_sample_digest(&fed_id, next_seq, gid, ts);
+                        eng_v.quorum().verify_single_sig(gid, &digest, &sig).is_ok()
+                    })
+                    .await
+                    .unwrap_or(false);
+                    if ok {
+                        by_guardian.insert(sample.guardian_id, (sample.timestamp_unix, sample.sig));
+                    }
                 }
-                let digest = clock_sample_digest(
-                    &fed_id,
-                    next_seq,
-                    sample.guardian_id,
-                    sample.timestamp_unix,
-                );
-                if eng_v
-                    .quorum()
-                    .verify_single_sig(sample.guardian_id, &digest, &sample.sig)
-                    .is_ok()
-                {
-                    by_guardian.insert(sample.guardian_id, (sample.timestamp_unix, sample.sig));
-                }
             }
-            by_guardian
         })
-        .await
-        .map_err(|e| FedError::Storage(format!("join error: {e}")))?;
+        .await;
+        set.abort_all();
 
         if by_guardian.len() < threshold as usize {
             return Ok(None);
@@ -2279,15 +3197,17 @@ where
             .collect();
 
         match self
-            .execute_action(BftAction::AdvanceClock {
+            .execute_leader_only_action(BftAction::AdvanceClock {
                 epoch_timestamp: next_ts,
                 samples,
             })
             .await
         {
-            Ok(BftActionOutcome::ClockAdvanced { epoch_timestamp }) => Ok(Some(epoch_timestamp)),
-            Ok(_) => Ok(Some(next_ts)),
-            Err(FedError::InvalidRequest(_)) => Ok(None),
+            Ok(Some(BftActionOutcome::ClockAdvanced { epoch_timestamp })) => {
+                Ok(Some(epoch_timestamp))
+            }
+            Ok(Some(_)) => Ok(Some(next_ts)),
+            Ok(None) | Err(FedError::InvalidRequest(_)) => Ok(None),
             Err(e) => Err(e),
         }
     }

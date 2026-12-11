@@ -128,12 +128,63 @@ impl FederationClient {
         ))
     }
 
+    async fn get_json_at<T: DeserializeOwned>(
+        &self,
+        path: &str,
+        guardian_idx: usize,
+    ) -> WalletResult<T> {
+        let base = self.urls.get(guardian_idx).ok_or_else(|| {
+            WalletError::InvalidArgument(format!("guardian index {guardian_idx} out of range"))
+        })?;
+        let url = format!("{base}{path}");
+        let resp = self
+            .http
+            .get(&url)
+            .send()
+            .await
+            .map_err(|e| WalletError::Transport(format!("{url}: {e}")))?;
+        decode_response(resp).await
+    }
+
+    async fn post_json_at<Req: Serialize, Resp: DeserializeOwned>(
+        &self,
+        path: &str,
+        body: &Req,
+        guardian_idx: usize,
+    ) -> WalletResult<Resp> {
+        let base = self.urls.get(guardian_idx).ok_or_else(|| {
+            WalletError::InvalidArgument(format!("guardian index {guardian_idx} out of range"))
+        })?;
+        let url = format!("{base}{path}");
+        let resp = self
+            .http
+            .post(&url)
+            .json(body)
+            .send()
+            .await
+            .map_err(|e| WalletError::Transport(format!("{url}: {e}")))?;
+        decode_response(resp).await
+    }
+
     pub async fn info(&self) -> WalletResult<FederationInfo> {
         self.get_json("/v1/info", None).await
     }
 
+    pub async fn info_at(&self, guardian_idx: usize) -> WalletResult<FederationInfo> {
+        self.get_json_at("/v1/info", guardian_idx).await
+    }
+
     pub async fn merkle_root(&self, tree_id: u32) -> WalletResult<MerkleRootResponse> {
         self.get_json(&format!("/v1/merkle/root/{tree_id}"), None)
+            .await
+    }
+
+    pub async fn merkle_root_at(
+        &self,
+        tree_id: u32,
+        guardian_idx: usize,
+    ) -> WalletResult<MerkleRootResponse> {
+        self.get_json_at(&format!("/v1/merkle/root/{tree_id}"), guardian_idx)
             .await
     }
 
@@ -171,6 +222,15 @@ impl FederationClient {
             .await
     }
 
+    pub async fn get_mint_quote_at(
+        &self,
+        quote_id: &str,
+        guardian_idx: usize,
+    ) -> WalletResult<MintQuote> {
+        self.get_json_at(&format!("/v1/mint/quote/xsl/{quote_id}"), guardian_idx)
+            .await
+    }
+
     pub async fn mint(&self, req: &MintRequest) -> WalletResult<MintResponse> {
         self.post_json("/v1/mint/xsl", req, None).await
     }
@@ -188,6 +248,15 @@ impl FederationClient {
             .await
     }
 
+    pub async fn get_melt_quote_at(
+        &self,
+        quote_id: &str,
+        guardian_idx: usize,
+    ) -> WalletResult<MeltQuote> {
+        self.get_json_at(&format!("/v1/melt/quote/xsl/{quote_id}"), guardian_idx)
+            .await
+    }
+
     pub async fn melt(&self, req: &MeltRequest) -> WalletResult<MeltResponse> {
         self.post_json("/v1/melt/xsl", req, None).await
     }
@@ -201,12 +270,28 @@ impl FederationClient {
             .await
     }
 
+    pub async fn check_state_at(
+        &self,
+        req: &CheckStateRequest,
+        guardian_idx: usize,
+    ) -> WalletResult<CheckStateResponse> {
+        self.post_json_at("/v1/checkstate", req, guardian_idx).await
+    }
+
     pub async fn restore(
         &self,
         req: &RestoreRequest,
         preferred_guardian: Option<usize>,
     ) -> WalletResult<RestoreResponse> {
         self.post_json("/v1/restore", req, preferred_guardian).await
+    }
+
+    pub async fn restore_at(
+        &self,
+        req: &RestoreRequest,
+        guardian_idx: usize,
+    ) -> WalletResult<RestoreResponse> {
+        self.post_json_at("/v1/restore", req, guardian_idx).await
     }
 }
 
