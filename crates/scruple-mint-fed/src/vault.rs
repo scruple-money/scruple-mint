@@ -376,6 +376,84 @@ impl VaultKeyManager {
         Ok(out)
     }
 
+    /// Verify a single guardian's inner SQIsign partial signature(s) against the canonical
+    /// `sighash` and expected Hot Pool pubkey(s) (H4: called BEFORE inserting into the partial-sig
+    /// quorum set / calling `set.abort_all()` so a fast Byzantine peer returning empty or invalid
+    /// SQIsign bytes can NEVER win the race and abort honest peers!).
+    pub fn verify_partial_hot_sigs(
+        &self,
+        unsigned_tx: &Transaction,
+        spent_utxos: &[Utxo],
+        partial_sigs: &[(u8, [u8; SIG_LEN])],
+        expected_guardian_pos: Option<usize>,
+    ) -> FedResult<()> {
+        if spent_utxos.len() != unsigned_tx.inputs.len() {
+            return Err(FedError::InvalidRequest(
+                "spent_utxos length != unsigned_tx.inputs length".into(),
+            ));
+        }
+        let sh = unsigned_tx.sighash(spent_utxos)?;
+        let mut required_addrs: BTreeSet<(u8, Hash32)> = BTreeSet::new();
+        for u in spent_utxos {
+            if u.output.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1 {
+                return Err(FedError::InvalidRequest(
+                    "verify_partial_hot_sigs expects v2 xsl2: multisig UTXOs".into(),
+                ));
+            }
+            required_addrs.insert((u.output.addr_version, u.output.addr_hash));
+        }
+        let required_list: Vec<(u8, Hash32)> = required_addrs.into_iter().collect();
+        if partial_sigs.len() != required_list.len() {
+            return Err(FedError::Quorum(format!(
+                "partial SQIsign count {} != required unique spent addresses {}",
+                partial_sigs.len(),
+                required_list.len()
+            )));
+        }
+
+        for (pos, &(_, addr_hash)) in required_list.iter().enumerate() {
+            let derived = self.lookup_by_hash(&addr_hash).ok_or_else(|| {
+                FedError::InvalidRequest(format!(
+                    "missing Hot Pool descriptor for addr_hash {}",
+                    hex::encode(addr_hash)
+                ))
+            })?;
+            if derived.tier != VaultTier::HotPayoutPool {
+                return Err(FedError::PolicyViolation(
+                    "partial SQIsign verification attempted on non-Hot-Pool address".into(),
+                ));
+            }
+            let (signer_idx, sig) = partial_sigs[pos];
+            let pk = derived
+                .descriptor
+                .pubkeys
+                .get(signer_idx as usize)
+                .ok_or_else(|| {
+                    FedError::Quorum(format!("invalid SQIsign signer_idx {signer_idx}"))
+                })?;
+            if let (Some(gpos), Some(batch_pks)) = (
+                expected_guardian_pos,
+                self.hot_pubkey_batches.get(&derived.index),
+            ) {
+                let expected_pk = batch_pks.get(gpos).ok_or_else(|| {
+                    FedError::Quorum(format!(
+                        "guardian position {gpos} out of bounds for hot pubkey batch {}",
+                        derived.index
+                    ))
+                })?;
+                if pk != expected_pk {
+                    return Err(FedError::Quorum(format!(
+                        "partial SQIsign signer_idx {signer_idx} does not match guardian's expected Hot pubkey at index {}",
+                        derived.index
+                    )));
+                }
+            }
+            check_signature_hints_fast(pk, &sig)?;
+            verify_signature(pk, &sh, &sig)?;
+        }
+        Ok(())
+    }
+
     /// Verify `>= M` valid SQIsign partial signatures from distinct guardians and assemble a
     /// canonical Scruple L1 `Transaction` with `TxAuth::Multisig` entries.
     ///

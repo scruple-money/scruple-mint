@@ -898,3 +898,59 @@ async fn home_page_and_reserves_endpoint_show_funded_hot_and_cold_wallets_with_e
 
     let _ = srv.shutdown_tx.send(true);
 }
+
+#[tokio::test]
+async fn wave2_m1_xff_rightmost_ip_rate_limit_prevents_leftmost_spoofing() {
+    // Configure tight per-IP quote burst = 2 with `trust_forwarded_for = true`, `trusted_proxy_hops = 1`.
+    let cfg = ApiConfig {
+        trust_forwarded_for: true,
+        trusted_proxy_hops: 1,
+        rate_limit: RateLimitConfig {
+            quote: BucketPolicy {
+                burst: 2.0,
+                refill_per_sec: 0.01,
+            },
+            ..RateLimitConfig::permissive()
+        },
+        ..ApiConfig::default()
+    };
+    let srv = spawn_test_server(cfg).await;
+    let client = reqwest::Client::new();
+
+    // Attacker rotates the LEFTMOST spoofed IP while the single trusted proxy appends `198.51.100.42`.
+    // Rightmost IP (`198.51.100.42`) MUST be rate-limited after 2 requests -> 3rd returns 429!
+    for i in 1..=3u8 {
+        let resp = client
+            .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+            .header("x-forwarded-for", format!("10.0.0.{i}, 198.51.100.42"))
+            .json(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .send()
+            .await
+            .unwrap();
+        if i <= 2 {
+            assert_eq!(resp.status(), 200, "request {i} should succeed within burst");
+        } else {
+            assert_eq!(
+                resp.status(),
+                429,
+                "M1A: rotating leftmost X-Forwarded-For MUST NOT bypass rate limiter (rightmost IP 198.51.100.42 exhausted)"
+            );
+        }
+    }
+
+    // A genuinely different rightmost client IP MUST still have its own fresh bucket.
+    let other_resp = client
+        .post(format!("{}/v1/mint/quote/xsl", srv.base_url))
+        .header("x-forwarded-for", "10.0.0.99, 203.0.113.7")
+        .json(&MintQuoteRequest {
+            amount_grains: 50_000,
+        })
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(other_resp.status(), 200);
+
+    let _ = srv.shutdown_tx.send(true);
+}

@@ -192,6 +192,9 @@ enum Commands {
         /// Trust X-Forwarded-For headers for per-IP rate limiting (enable only behind a trusted proxy).
         #[arg(long, default_value_t = false)]
         trust_forwarded_for: bool,
+        /// Number of trusted reverse-proxy hops appending to X-Forwarded-For (default 1: rightmost IP).
+        #[arg(long, default_value_t = 1)]
+        trusted_proxy_hops: usize,
         /// Automatically initialize a fresh data-dir if federation.json does not yet exist.
         #[arg(long, default_value_t = false)]
         auto_init: bool,
@@ -581,6 +584,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             l1_sync_interval_secs,
             melt_batch_interval_secs,
             trust_forwarded_for,
+            trusted_proxy_hops,
             auto_init,
             explorer_url,
             peer_bind,
@@ -637,6 +641,7 @@ async fn run(cli: Cli) -> Result<(), String> {
 
             let api_cfg = ApiConfig {
                 trust_forwarded_for: *trust_forwarded_for,
+                trusted_proxy_hops: (*trusted_proxy_hops).max(1),
                 explorer_base_url: explorer_url.clone(),
                 ..ApiConfig::default()
             };

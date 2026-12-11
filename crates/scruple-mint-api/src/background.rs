@@ -189,6 +189,8 @@ where
                         if let Err(e) = sync_driver.tick_distributed_l1_confirmations().await {
                             eprintln!("[scruple-mint] distributed L1 confirmation consensus error: {e}");
                         }
+                    } else if let Err(e) = sync_driver.check_leader_watchdog().await {
+                        eprintln!("[scruple-mint] distributed leader watchdog error: {e}");
                     }
                 }
                 changed = sync_shutdown.changed() => {

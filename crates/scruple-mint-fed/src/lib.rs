@@ -20,11 +20,12 @@ pub use bft::{
 pub use distributed::{
     bft_msg_digest, clock_sample_digest, compute_epoch_chain_hash, genesis_epoch_hash,
     verify_view_change_quorum, BftAction, BftActionOutcome, BftLogEntry, BftProposal,
-    BftReplicaState, CommitQc, CommitVote, DepositObservation, MeltPartialSig, PrepareQc,
-    PrepareVote, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg, BFT_TAG_ACTION,
+    BftReplicaState, CommitQc, CommitVote, DepositObservation, GovernanceActionKind,
+    GovernanceCert, GovernanceSig, MeltPartialSig, PreCommitQc, PreCommitRequest, PreCommitVote,
+    PrepareQc, PrepareVote, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg, BFT_TAG_ACTION,
     BFT_TAG_CLOCK_SAMPLE, BFT_TAG_COMMIT_VOTE, BFT_TAG_DEPOSIT_OBS, BFT_TAG_EPOCH_CHAIN,
     BFT_TAG_MELT_PARTIAL_SIG, BFT_TAG_PREPARE_VOTE, BFT_TAG_PROPOSAL, BFT_TAG_TX_CONFIRM_OBS,
-    BFT_TAG_VIEW_CHANGE, DOMAIN_BFT_MSG, MAX_VIEW_JUMP,
+    BFT_TAG_VIEW_CHANGE, DOMAIN_BFT_MSG, DOMAIN_BFT_PRECOMMIT, DOMAIN_GOV_CERT, MAX_VIEW_JUMP,
 };
 pub use engine::{
     FederationConfig, FederationEngine, L1SyncReport, MeltBatchReport, SolvencySnapshot,
