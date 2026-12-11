@@ -32,6 +32,9 @@ pub const DOMAIN_BFT_PRECOMMIT: &[u8] = b"scruple-bft-precommit-v1";
 /// NEVER auto-signed by BFT prepare/pre-commit/commit handlers.
 pub const DOMAIN_GOV_CERT: &[u8] = b"scruple-ecash-gov-cert-v1";
 
+/// Distinct domain separation tag for distributed fast-confirmation reorg observations (H3).
+pub const DOMAIN_BFT_FAST_REORG: &[u8] = b"scruple-bft-fast-reorg-v1";
+
 /// Sub-tags inside [`DOMAIN_BFT_MSG`] preventing cross-type signature replay.
 pub const BFT_TAG_PROPOSAL: u8 = 0x01;
 pub const BFT_TAG_PREPARE_VOTE: u8 = 0x02;
@@ -125,7 +128,35 @@ impl DepositObservation {
     }
 }
 
-/// Signed L1 transaction confirmation observation produced independently by a guardian polling
+/// Signed fast-confirmation reorg observation produced independently by a guardian polling its
+/// OWN local Scruple full node (`>= M` distinct valid observations required to commit
+/// `BftAction::RecordFastConfReorg`, H3).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FastConfReorgObservation {
+    pub federation_id: Hash32,
+    pub guardian_id: u8,
+    pub quote_id: String,
+    pub missing_l1_txid: Hash32,
+    pub amount_grains: u64,
+    pub sig: Vec<u8>,
+}
+
+impl FastConfReorgObservation {
+    pub fn digest(&self) -> Hash32 {
+        let mut buf = Vec::with_capacity(32 + 1 + 4 + self.quote_id.len() + 32 + 8);
+        buf.extend_from_slice(&self.federation_id);
+        buf.push(self.guardian_id);
+        buf.extend_from_slice(&(self.quote_id.len() as u32).to_le_bytes());
+        buf.extend_from_slice(self.quote_id.as_bytes());
+        buf.extend_from_slice(&self.missing_l1_txid);
+        buf.extend_from_slice(&self.amount_grains.to_le_bytes());
+        blake3_domain(DOMAIN_BFT_FAST_REORG, &buf)
+    }
+
+    pub fn verify(&self, quorum: &GuardianQuorum) -> FedResult<()> {
+        quorum.verify_single_sig(self.guardian_id, &self.digest(), &self.sig)
+    }
+}
 /// its OWN local Scruple full node (`>= M` distinct valid observations required to finalize or
 /// refund any melt batch!).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -446,6 +477,13 @@ pub enum BftAction {
         confirmed_grains: u64,
         confirmations: u64,
         observations: Vec<DepositObservation>,
+    },
+    /// Record an `$M$-of-$N$` guardian-attested fast-confirmation L1 reorg for an already-issued
+    /// fast-confirmed deposit quote: pauses fast confirmations, marks `fast_reorg_absorbed = true`,
+    /// and deducts the loss from `fee_reserve_grains` (tripping the circuit breaker if exceeded, H3).
+    RecordFastConfReorg {
+        quote_id: String,
+        observations: Vec<FastConfReorgObservation>,
     },
     Mint {
         req: MintRequest,

@@ -21,6 +21,7 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use reqwest::header::{HeaderMap, HeaderName, HeaderValue};
+use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 use tokio::task::JoinSet;
@@ -30,14 +31,15 @@ use scruple_cash_core::{
 };
 use scruple_mint_fed::{
     bft_msg_digest, clock_sample_digest, verify_view_change_quorum, BftAction, BftActionOutcome,
-    BftLogEntry, BftProposal, CommitQc, CommitVote, ConsensusClock, DepositObservation, FedError,
-    FedResult, FederationEngine, GovernanceActionKind, GovernanceCert, GuardianQuorum,
-    MeltBatchState, MeltPartialSig, PreCommitQc, PreCommitRequest, PreCommitVote, PrepareQc,
-    PrepareVote, ScrupleL1Rpc, StarkVerifier, StoredMeltBatch, Transaction, TxConfirmObservation,
-    VerifiedHighQc, ViewChangeMsg, MAX_VIEW_JUMP,
+    BftLogEntry, BftProposal, CommitQc, CommitVote, ConsensusClock, DepositObservation,
+    FastConfReorgObservation, FedError, FedResult, FederationEngine, GovernanceActionKind,
+    GovernanceCert, GuardianQuorum, MeltBatchState, MeltPartialSig, PreCommitQc, PreCommitRequest,
+    PreCommitVote, PrepareQc, PrepareVote, ScrupleL1Rpc, StarkVerifier, StoredMeltBatch,
+    Transaction, TxConfirmObservation, VerifiedHighQc, ViewChangeMsg, MAX_VIEW_JUMP,
 };
 
 use crate::error::{codes, ErrorBody};
+use crate::peer_router::DEFAULT_PEER_MAX_BODY_BYTES;
 
 /// Sub-tags for peer HTTP envelopes inside `DOMAIN_BFT_MSG` (`scruple-ecash-bft-msg-v1`),
 /// disjoint from `scruple-mint-fed`'s `0x01..=0x09` protocol tags.
@@ -87,6 +89,49 @@ const FINALIZE_FANOUT_GRACE: Duration = Duration::from_millis(250);
 
 /// Maximum Phase-2 Commit broadcast retries once the leader has committed locally (H5).
 const MAX_PHASE2_COMMIT_RETRIES: usize = 5;
+
+/// Read a peer HTTP JSON response body strictly bounded to `max_bytes` BEFORE deserializing (#6),
+/// preventing a Byzantine peer from exhausting memory via an unbounded response stream.
+async fn read_bounded_json<T: DeserializeOwned>(
+    mut resp: reqwest::Response,
+    max_bytes: usize,
+) -> Result<T, String> {
+    if let Some(len) = resp.content_length() {
+        if len > max_bytes as u64 {
+            return Err(format!(
+                "peer response Content-Length {len} exceeds {max_bytes}-byte cap"
+            ));
+        }
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("peer body read error: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > max_bytes {
+            return Err(format!("peer response body exceeds {max_bytes}-byte cap"));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    serde_json::from_slice(&buf).map_err(|e| format!("peer JSON decode error: {e}"))
+}
+
+async fn read_bounded_text(mut resp: reqwest::Response, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    while let Ok(Some(chunk)) = resp.chunk().await {
+        let rem = max_bytes.saturating_sub(buf.len());
+        if rem == 0 {
+            break;
+        }
+        let take = chunk.len().min(rem);
+        buf.extend_from_slice(&chunk[..take]);
+        if take < chunk.len() {
+            break;
+        }
+    }
+    String::from_utf8_lossy(&buf).into_owned()
+}
 
 fn unix_now_secs() -> u64 {
     SystemTime::now()
@@ -922,7 +967,9 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<ViewChangeResponse>().await.ok()
+                read_bounded_json::<ViewChangeResponse>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
@@ -1060,44 +1107,87 @@ where
                     target_fed_id,
                     deadline_unix,
                     gov_cert,
-                } => gov_cert.verify(
-                    eng_ver.quorum(),
-                    &fed_id,
-                    GovernanceActionKind::EnterMigrating,
-                    &GovernanceCert::payload_hash_enter_migrating(target_fed_id, *deadline_unix),
-                    next_seq,
-                ),
-                BftAction::ResetCircuitBreaker { gov_cert } => gov_cert.verify(
-                    eng_ver.quorum(),
-                    &fed_id,
-                    GovernanceActionKind::ResetCircuitBreaker,
-                    &GovernanceCert::payload_hash_reset_circuit_breaker(),
-                    next_seq,
-                ),
-                BftAction::ResetFastConfs { gov_cert } => gov_cert.verify(
-                    eng_ver.quorum(),
-                    &fed_id,
-                    GovernanceActionKind::ResetFastConfs,
-                    &GovernanceCert::payload_hash_reset_fast_confs(),
-                    next_seq,
-                ),
+                } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::EnterMigrating,
+                        &GovernanceCert::payload_hash_enter_migrating(
+                            target_fed_id,
+                            *deadline_unix,
+                        ),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::ResetCircuitBreaker { gov_cert } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::ResetCircuitBreaker,
+                        &GovernanceCert::payload_hash_reset_circuit_breaker(),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::ResetFastConfs { gov_cert } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::ResetFastConfs,
+                        &GovernanceCert::payload_hash_reset_fast_confs(),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
                 BftAction::RotateTree {
                     force: true,
                     gov_cert: Some(gov_cert),
-                } => gov_cert.verify(
-                    eng_ver.quorum(),
-                    &fed_id,
-                    GovernanceActionKind::ForceRotateTree,
-                    &GovernanceCert::payload_hash_force_rotate_tree(),
-                    next_seq,
-                ),
-                BftAction::PruneTree { tree_id, gov_cert } => gov_cert.verify(
-                    eng_ver.quorum(),
-                    &fed_id,
-                    GovernanceActionKind::PruneTree,
-                    &GovernanceCert::payload_hash_prune_tree(*tree_id),
-                    next_seq,
-                ),
+                } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::ForceRotateTree,
+                        &GovernanceCert::payload_hash_force_rotate_tree(),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
+                BftAction::PruneTree { tree_id, gov_cert } => {
+                    gov_cert.verify(
+                        eng_ver.quorum(),
+                        &fed_id,
+                        GovernanceActionKind::PruneTree,
+                        &GovernanceCert::payload_hash_prune_tree(*tree_id),
+                        next_seq,
+                    )?;
+                    if eng_ver.is_gov_cert_used(&gov_cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
+                    Ok(())
+                }
                 _ => Err(FedError::PolicyViolation(
                     "internal leader-only or unauthorized action rejected on /internal/v1/bft/forward"
                         .into(),
@@ -1432,14 +1522,14 @@ where
 
         let status = resp.status();
         if status.is_success() {
-            match resp.json::<BftActionOutcome>().await {
+            match read_bounded_json::<BftActionOutcome>(resp, DEFAULT_PEER_MAX_BODY_BYTES).await {
                 Ok(outcome) => ForwardResult::Outcome(outcome),
                 Err(e) => ForwardResult::LeaderUnavailable(format!("decode forward outcome: {e}")),
             }
         } else if status.as_u16() == 502 || status.as_u16() == 504 {
             ForwardResult::LeaderUnavailable(format!("HTTP {status}"))
         } else {
-            let body_text = resp.text().await.unwrap_or_default();
+            let body_text = read_bounded_text(resp, 64 * 1024).await;
             if let Ok(err_body) = serde_json::from_str::<ErrorBody>(&body_text) {
                 if err_body.code == codes::INTERNAL_ERROR
                     && err_body.detail.to_ascii_lowercase().contains("quorum")
@@ -1521,7 +1611,9 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<PrepareVote>().await.ok()
+                read_bounded_json::<PrepareVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
@@ -1606,7 +1698,9 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<PreCommitVote>().await.ok()
+                read_bounded_json::<PreCommitVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
@@ -1690,7 +1784,9 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                let cv = resp.json::<CommitVote>().await.ok()?;
+                let cv = read_bounded_json::<CommitVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()?;
                 Some((peer_gid, cv))
             });
         }
@@ -1770,7 +1866,9 @@ where
                     if !resp.status().is_success() {
                         return None;
                     }
-                    let cv = resp.json::<CommitVote>().await.ok()?;
+                    let cv = read_bounded_json::<CommitVote>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                        .await
+                        .ok()?;
                     Some((peer_gid, cv))
                 });
             }
@@ -1944,7 +2042,14 @@ where
                     if !resp.status().is_success() {
                         return None;
                     }
-                    resp.json::<Vec<BftLogEntry>>().await.ok()
+                    let entries =
+                        read_bounded_json::<Vec<BftLogEntry>>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                            .await
+                            .ok()?;
+                    if entries.len() > DEFAULT_LOG_SYNC_BATCH {
+                        return None;
+                    }
+                    Some(entries)
                 });
             }
 
@@ -2022,16 +2127,164 @@ where
         Ok(total_replayed)
     }
 
+    /// Decentralized fast-confirmation reorg consensus (H3, #1, #6):
+    /// polls self + remote peers (`GET /internal/v1/bft/fast-reorg-observations`), enforces
+    /// bounded response bodies & per-peer observation caps, deduplicates before ML-DSA
+    /// verification, and proposes `BftAction::RecordFastConfReorg` whenever `>= M` distinct
+    /// guardians independently confirm an already-issued fast-confirmed deposit tx was reorged!
+    pub async fn tick_distributed_fast_reorgs(&self) -> FedResult<usize> {
+        let local_id = self.local_guardian_id()?;
+        let fed_id = self.engine.federation_id();
+        let threshold = self.engine.quorum().threshold as usize;
+        let sub_timeout = self.sub_rpc_timeout;
+        let max_obs_per_peer = self
+            .engine
+            .config()
+            .max_active_unpaid_mint_quotes
+            .max(64)
+            .saturating_mul(2)
+            .max(256);
+
+        let eng_chk = Arc::clone(&self.engine);
+        let has_fast =
+            tokio::task::spawn_blocking(move || eng_chk.has_unabsorbed_fast_issued_quotes())
+                .await
+                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        if !has_fast {
+            return Ok(0);
+        }
+
+        let eng_local = Arc::clone(&self.engine);
+        let local_obs =
+            tokio::task::spawn_blocking(move || eng_local.collect_local_fast_reorg_observations())
+                .await
+                .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+
+        let path_and_query = "/internal/v1/bft/fast-reorg-observations";
+        let peers = self.remote_peers(local_id);
+        let mut set = JoinSet::new();
+        for (peer_gid, url) in &peers {
+            let Ok(headers) = self.build_peer_auth_headers(path_and_query).await else {
+                continue;
+            };
+            let client = self.http.clone();
+            let endpoint = format!("{url}{path_and_query}");
+            let expected_gid = *peer_gid;
+            set.spawn(async move {
+                let resp = client
+                    .get(endpoint)
+                    .timeout(sub_timeout)
+                    .headers(headers)
+                    .send()
+                    .await
+                    .ok()?;
+                if !resp.status().is_success() {
+                    return None;
+                }
+                let obs_list = read_bounded_json::<Vec<FastConfReorgObservation>>(
+                    resp,
+                    DEFAULT_PEER_MAX_BODY_BYTES,
+                )
+                .await
+                .ok()?;
+                if obs_list.len() > max_obs_per_peer {
+                    return None;
+                }
+                Some((expected_gid, obs_list))
+            });
+        }
+
+        let mut deduped_obs: Vec<FastConfReorgObservation> = Vec::new();
+        let mut seen_keys: BTreeSet<(u8, String, Hash32)> = BTreeSet::new();
+        for obs in local_obs {
+            if obs.guardian_id == local_id
+                && seen_keys.insert((obs.guardian_id, obs.quote_id.clone(), obs.missing_l1_txid))
+            {
+                deduped_obs.push(obs);
+            }
+        }
+        let _ = tokio::time::timeout(sub_timeout, async {
+            while let Some(res) = set.join_next().await {
+                if let Ok(Some((expected_gid, obs_list))) = res {
+                    for obs in obs_list {
+                        if obs.guardian_id == expected_gid
+                            && seen_keys.insert((
+                                obs.guardian_id,
+                                obs.quote_id.clone(),
+                                obs.missing_l1_txid,
+                            ))
+                        {
+                            deduped_obs.push(obs);
+                        }
+                    }
+                }
+            }
+        })
+        .await;
+        set.abort_all();
+
+        if deduped_obs.is_empty() {
+            return Ok(0);
+        }
+
+        let eng_flt = Arc::clone(&self.engine);
+        let grouped = tokio::task::spawn_blocking(move || {
+            let mut grouped: BTreeMap<String, BTreeMap<u8, FastConfReorgObservation>> =
+                BTreeMap::new();
+            for obs in deduped_obs {
+                if obs.federation_id != fed_id {
+                    continue;
+                }
+                let bucket = grouped.entry(obs.quote_id.clone()).or_default();
+                if !bucket.contains_key(&obs.guardian_id) && obs.verify(eng_flt.quorum()).is_ok() {
+                    bucket.insert(obs.guardian_id, obs);
+                }
+            }
+            grouped
+        })
+        .await
+        .map_err(|e| FedError::Storage(format!("join error: {e}")))?;
+
+        let mut recorded = 0usize;
+        for (quote_id, by_guardian) in grouped {
+            if by_guardian.len() < threshold {
+                continue;
+            }
+            let observations: Vec<FastConfReorgObservation> = by_guardian.into_values().collect();
+            let action = BftAction::RecordFastConfReorg {
+                quote_id,
+                observations,
+            };
+            match self.execute_leader_only_action(action).await {
+                Ok(Some(_)) => recorded += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
+                Err(e) => return Err(e),
+            }
+        }
+        Ok(recorded)
+    }
+
     /// Decentralized L1 deposit consensus (C4 authenticated + H3 Byzantine low-conf filter +
     /// fast_mint_max_grains / expiry / paused enforcement + H5 short sub-RPC timeout):
     pub async fn tick_distributed_deposits(&self) -> FedResult<DistributedDepositReport> {
         let _ = self.sync_from_peers().await;
+        // #1 (H3): Run distributed fast-confirmation reorg consensus BEFORE confirming any new
+        // fast-confirmed deposits so a detected reorg immediately sets `fast_confirmations_paused`.
+        let _ = self.tick_distributed_fast_reorgs().await;
+
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
         let threshold = self.engine.quorum().threshold as usize;
         let std_confs = self.engine.config().l1_policy.standard_confirmations;
         let fast_mint_max_grains = self.engine.config().l1_policy.fast_mint_max_grains;
         let sub_timeout = self.sub_rpc_timeout;
+        let max_obs_per_peer = self
+            .engine
+            .config()
+            .max_active_unpaid_mint_quotes
+            .max(64)
+            .saturating_mul(2)
+            .max(256);
 
         let eng = Arc::clone(&self.engine);
         let ((cold_bal, hot_bal), local_obs, now_ts, fast_confs_paused) =
@@ -2048,12 +2301,13 @@ where
         let path_and_query = "/internal/v1/bft/deposit-obs";
         let peers = self.remote_peers(local_id);
         let mut set = JoinSet::new();
-        for (_gid, url) in &peers {
+        for (peer_gid, url) in &peers {
             let Ok(headers) = self.build_peer_auth_headers(path_and_query).await else {
                 continue;
             };
             let client = self.http.clone();
             let endpoint = format!("{url}{path_and_query}");
+            let expected_gid = *peer_gid;
             set.spawn(async move {
                 let resp = client
                     .get(endpoint)
@@ -2065,15 +2319,43 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<Vec<DepositObservation>>().await.ok()
+                let obs_list =
+                    read_bounded_json::<Vec<DepositObservation>>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                        .await
+                        .ok()?;
+                if obs_list.len() > max_obs_per_peer {
+                    return None;
+                }
+                Some((expected_gid, obs_list))
             });
         }
 
-        let mut raw_obs: Vec<DepositObservation> = local_obs;
+        // #6: Deduplicate `(guardian_id, quote_id, l1_txid)` BEFORE running ML-DSA verification
+        // and require each peer's observations to match `expected_gid` so a Byzantine peer cannot
+        // shadow honest peers or burn CPU with duplicate invalid observations.
+        let mut raw_obs: Vec<DepositObservation> = Vec::new();
+        let mut seen_obs_keys: BTreeSet<(u8, String, Hash32)> = BTreeSet::new();
+        for obs in local_obs {
+            if obs.guardian_id == local_id
+                && seen_obs_keys.insert((obs.guardian_id, obs.quote_id.clone(), obs.l1_txid))
+            {
+                raw_obs.push(obs);
+            }
+        }
         let _ = tokio::time::timeout(sub_timeout, async {
             while let Some(res) = set.join_next().await {
-                if let Ok(Some(obs_list)) = res {
-                    raw_obs.extend(obs_list);
+                if let Ok(Some((expected_gid, obs_list))) = res {
+                    for obs in obs_list {
+                        if obs.guardian_id == expected_gid
+                            && seen_obs_keys.insert((
+                                obs.guardian_id,
+                                obs.quote_id.clone(),
+                                obs.l1_txid,
+                            ))
+                        {
+                            raw_obs.push(obs);
+                        }
+                    }
                 }
             }
         })
@@ -2238,7 +2520,9 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<MeltPartialSig>().await.ok()
+                read_bounded_json::<MeltPartialSig>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 
@@ -2315,6 +2599,7 @@ where
             };
             let client = self.http.clone();
             let endpoint = format!("{url}/internal/v1/bft/tx-obs");
+            let max_tx_obs = txids.len().max(1);
             set.spawn(async move {
                 let resp = client
                     .post(endpoint)
@@ -2326,7 +2611,16 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<Vec<TxConfirmObservation>>().await.ok()
+                let list = read_bounded_json::<Vec<TxConfirmObservation>>(
+                    resp,
+                    DEFAULT_PEER_MAX_BODY_BYTES,
+                )
+                .await
+                .ok()?;
+                if list.len() > max_tx_obs {
+                    return None;
+                }
+                Some(list)
             });
         }
 
@@ -2846,7 +3140,9 @@ where
                 if !resp.status().is_success() {
                     return None;
                 }
-                resp.json::<ClockSampleResponse>().await.ok()
+                read_bounded_json::<ClockSampleResponse>(resp, DEFAULT_PEER_MAX_BODY_BYTES)
+                    .await
+                    .ok()
             });
         }
 

@@ -17,9 +17,9 @@ use axum::{Json, Router};
 use serde::{Deserialize, Serialize};
 
 use scruple_mint_fed::{
-    BftActionOutcome, BftLogEntry, BftProposal, CommitVote, DepositObservation, FedError,
-    MeltPartialSig, PreCommitRequest, PreCommitVote, PrepareVote, ScrupleL1Rpc, StarkVerifier,
-    TxConfirmObservation, ViewChangeMsg,
+    BftActionOutcome, BftLogEntry, BftProposal, CommitVote, DepositObservation,
+    FastConfReorgObservation, FedError, MeltPartialSig, PreCommitRequest, PreCommitVote,
+    PrepareVote, ScrupleL1Rpc, StarkVerifier, TxConfirmObservation, ViewChangeMsg,
 };
 
 use crate::bft_driver::{
@@ -94,6 +94,10 @@ where
         .route(
             "/internal/v1/bft/deposit-obs",
             get(handle_peer_deposit_obs::<R, V>),
+        )
+        .route(
+            "/internal/v1/bft/fast-reorg-observations",
+            get(handle_peer_fast_reorg_observations::<R, V>),
         )
         .route("/internal/v1/bft/tx-obs", post(handle_peer_tx_obs::<R, V>))
         .route(
@@ -346,6 +350,32 @@ where
     })
     .await
     .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    Ok(Json(obs))
+}
+
+async fn handle_peer_fast_reorg_observations<R, V>(
+    State(driver): State<Arc<DistributedBftDriver<R, V>>>,
+    headers: HeaderMap,
+    OriginalUri(uri): OriginalUri,
+) -> Result<Json<Vec<FastConfReorgObservation>>, ApiError>
+where
+    R: ScrupleL1Rpc + 'static,
+    V: StarkVerifier + 'static,
+{
+    let pq = uri
+        .path_and_query()
+        .map(|p| p.as_str())
+        .unwrap_or("/internal/v1/bft/fast-reorg-observations");
+    driver
+        .verify_peer_auth_headers(&headers, pq)
+        .await
+        .map_err(map_auth_err)?;
+
+    let engine = Arc::clone(driver.engine());
+    let obs =
+        tokio::task::spawn_blocking(move || engine.collect_local_fast_reorg_observations())
+            .await
+            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
     Ok(Json(obs))
 }
 

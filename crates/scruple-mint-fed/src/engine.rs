@@ -32,9 +32,9 @@ use crate::bft::{
 };
 use crate::distributed::{
     clock_sample_digest, compute_epoch_chain_hash, BftAction, BftActionOutcome, BftLogEntry,
-    BftProposal, BftReplicaState, CommitQc, CommitVote, DepositObservation, GovernanceActionKind,
-    GovernanceCert, MeltPartialSig, PreCommitQc, PreCommitVote, PrepareQc, PrepareVote,
-    TxConfirmObservation, ViewChangeMsg,
+    BftProposal, BftReplicaState, CommitQc, CommitVote, DepositObservation,
+    FastConfReorgObservation, GovernanceActionKind, GovernanceCert, MeltPartialSig, PreCommitQc,
+    PreCommitVote, PrepareQc, PrepareVote, TxConfirmObservation, ViewChangeMsg,
 };
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{MultisigDescriptor, OutPoint, Output, PartialInput, Transaction, Utxo};
@@ -436,38 +436,22 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         &self.config
     }
 
-    /// Produce THIS guardian's single ML-DSA-65 attestation signature over a [`MintQuote`] (C7).
-    pub fn sign_mint_quote(&self, quote: &MintQuote) -> FedResult<GuardianSignature> {
-        let digest = compute_mint_quote_attestation_digest(
-            &self.federation_id,
-            &quote.quote_id,
-            &quote.address,
-            quote.amount_grains,
-            quote.expiry_unix,
-        );
-        self.quorum.sign_local_digest(&digest)
-    }
-
-    /// Sign a [`MintQuote`] with the local guardian quorum (or single local guardian in distributed
-    /// single-key mode) over [`compute_mint_quote_attestation_digest`] (C7).
-    pub fn attest_mint_quote(&self, quote: &MintQuote) -> FedResult<Vec<GuardianSignature>> {
-        let digest = compute_mint_quote_attestation_digest(
-            &self.federation_id,
-            &quote.quote_id,
-            &quote.address,
-            quote.amount_grains,
-            quote.expiry_unix,
-        );
-        if self.quorum.is_distributed_single_key() {
-            Ok(vec![self.quorum.sign_local_digest(&digest)?])
-        } else {
-            self.quorum.sign_quorum_digest(&digest)
-        }
+    /// Check whether a `GovernanceCert` digest has already been committed (#9).
+    pub fn is_gov_cert_used(&self, cert_digest: &Hash32) -> FedResult<bool> {
+        self.storage.is_gov_cert_used(cert_digest)
     }
 
     /// Verify that a [`MintQuote`] carries `>= M` distinct valid ML-DSA-65 guardian signatures
-    /// over [`compute_mint_quote_attestation_digest`] (C7).
+    /// over [`compute_mint_quote_attestation_digest`] (C7, #5 bounded sig vector).
     pub fn verify_mint_quote_sigs(&self, quote: &MintQuote) -> FedResult<()> {
+        if quote.guardian_sigs.len() > self.quorum.guardians.len() {
+            return Err(FedError::Quorum(format!(
+                "MintQuote {} guardian_sigs length {} exceeds guardian count {}",
+                quote.quote_id,
+                quote.guardian_sigs.len(),
+                self.quorum.guardians.len()
+            )));
+        }
         let digest = compute_mint_quote_attestation_digest(
             &self.federation_id,
             &quote.quote_id,
@@ -497,34 +481,23 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(())
     }
 
-    /// Attach verified `>= M` ML-DSA-65 quorum signatures to a persisted [`MintQuote`] (C7).
-    pub fn attach_mint_quote_sigs(
-        &self,
-        quote_id: &str,
-        sigs: Vec<GuardianSignature>,
-    ) -> FedResult<MintQuote> {
-        let _guard = self.inner.lock().unwrap();
-        let mut q = self
-            .storage
-            .load_deposit(quote_id)?
-            .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
-        let mut pub_q = q.to_public();
-        pub_q.guardian_sigs = sigs.clone();
-        self.verify_mint_quote_sigs(&pub_q)?;
-        q.guardian_sigs = sigs;
-        let wtx = self.storage.begin_write()?;
-        FedStorage::write_deposit_in_wtx(&wtx, &q)?;
-        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(q.to_public())
-    }
-
     /// Authoritatively reconstruct all active UTXO reservations from persisted melt batches
     /// (`Broadcasting | Broadcast | Invalidating`) and active vault transfers
     /// (`PendingExport | Broadcasting | Broadcast`) so an L1 reorg can NEVER drop a reservation
     /// after a confirming spend briefly removes an outpoint from `VAULT_UTXOS_TABLE` (C5).
     fn active_utxo_reservations(&self) -> FedResult<BTreeMap<OutPoint, String>> {
+        self.active_utxo_reservations_excluding(None)
+    }
+
+    fn active_utxo_reservations_excluding(
+        &self,
+        exclude_batch_id: Option<&str>,
+    ) -> FedResult<BTreeMap<OutPoint, String>> {
         let mut reserved = BTreeMap::new();
         for batch in self.storage.list_melt_batches()? {
+            if exclude_batch_id == Some(batch.batch_id.as_str()) {
+                continue;
+            }
             if matches!(
                 batch.state,
                 MeltBatchState::Broadcasting
@@ -584,11 +557,46 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(txids)
     }
 
+    /// Snapshot confirmed active melt batch txids (`status == "confirmed" && confirmations >= 1`)
+    /// by querying THIS guardian's local L1 RPC WITHOUT holding `self.inner.lock()` (#7).
+    fn snapshot_confirmed_batch_txids_off_lock(&self) -> FedResult<BTreeSet<Hash32>> {
+        let batches = self.storage.list_melt_batches()?;
+        let mut candidate_txids = BTreeSet::new();
+        for batch in batches {
+            if !matches!(
+                batch.state,
+                MeltBatchState::Broadcasting
+                    | MeltBatchState::Broadcast
+                    | MeltBatchState::Invalidating
+            ) || batch.spent_inputs.is_empty()
+            {
+                continue;
+            }
+            candidate_txids.insert(batch.l1_txid);
+            if let Some(rbf_txid) = batch.pending_rbf_txid {
+                candidate_txids.insert(rbf_txid);
+            }
+        }
+        let mut confirmed = BTreeSet::new();
+        for txid in candidate_txids {
+            if let Ok(Some(info)) = self.rpc.get_tx(&txid) {
+                if info.status == "confirmed" && info.confirmations >= 1 {
+                    confirmed.insert(txid);
+                }
+            }
+        }
+        Ok(confirmed)
+    }
+
     /// Compute total eCash liabilities (`payout + fee_reserve + fee`) for active unfinalized melt
-    /// batches (`Broadcasting | Broadcast | Invalidating`) whose L1 tx is verified `confirmed`
-    /// (`>= 1` confirmation) on THIS guardian's local L1 RPC, whose spent inputs are already absent
-    /// from `utxos`, and whose melts' nullifiers are locked in `PENDING_NULLIFIERS_TABLE` (H2).
-    fn inflight_mined_melt_liabilities(&self, utxos: &[VaultUtxoRecord]) -> FedResult<u64> {
+    /// batches (`Broadcasting | Broadcast | Invalidating`) whose L1 tx is in `confirmed_txids`
+    /// (verified off-lock via local L1 RPC), whose spent inputs are already absent from `utxos`,
+    /// and whose melts' nullifiers are locked in `PENDING_NULLIFIERS_TABLE` (H2, #7 lock-free RPC).
+    fn inflight_mined_melt_liabilities_with_confirmed(
+        &self,
+        utxos: &[VaultUtxoRecord],
+        confirmed_txids: &BTreeSet<Hash32>,
+    ) -> FedResult<u64> {
         let batches = self.storage.list_melt_batches()?;
         let live_outpoints: BTreeSet<OutPoint> = utxos.iter().map(|u| u.outpoint).collect();
         let mut total_liabilities = 0u64;
@@ -615,18 +623,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 continue;
             }
 
-            // Independently verify on local L1 RPC that the batch tx (or its pending RBF tx) is
-            // currently mined (`status == "confirmed"` and `confirmations >= 1`).
-            let tx_confirmed_on_l1 = match self.rpc.get_tx(&batch.l1_txid) {
-                Ok(Some(info)) if info.status == "confirmed" && info.confirmations >= 1 => true,
-                _ => match batch.pending_rbf_txid {
-                    Some(rbf_txid) => matches!(
-                        self.rpc.get_tx(&rbf_txid),
-                        Ok(Some(info)) if info.status == "confirmed" && info.confirmations >= 1
-                    ),
-                    None => false,
-                },
-            };
+            let tx_confirmed_on_l1 = confirmed_txids.contains(&batch.l1_txid)
+                || batch
+                    .pending_rbf_txid
+                    .is_some_and(|rbf_txid| confirmed_txids.contains(&rbf_txid));
             if !tx_confirmed_on_l1 {
                 continue;
             }
@@ -2571,12 +2571,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Nullifiers remain strictly in `PENDING_NULLIFIERS_TABLE` until `tick_l1_sync` observes
     /// `>= standard_confirmations`!
     pub fn tick_melt_batch(&self) -> FedResult<MeltBatchReport> {
+        // #7: Query local L1 RPC for confirmed active melt batches OFF `self.inner.lock()`.
+        let confirmed_txids = self.snapshot_confirmed_batch_txids_off_lock()?;
+
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
         let mut report = MeltBatchReport::default();
 
         // Refresh available UTXOs from storage.
         let all_utxos = self.storage.list_vault_utxos()?;
+        let active_res = self.active_utxo_reservations()?;
         let confirmed_cold_grains: u64 = all_utxos
             .iter()
             .filter(|u| u.tier == VaultTier::ColdReserve)
@@ -2590,7 +2594,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut avail_hot_utxos: Vec<VaultUtxoRecord> = all_utxos
             .iter()
             .filter(|u| {
-                u.tier == VaultTier::HotPayoutPool && u.mature && u.reserved_by_batch.is_none()
+                u.tier == VaultTier::HotPayoutPool
+                    && u.mature
+                    && u.reserved_by_batch.is_none()
+                    && !active_res.contains_key(&u.outpoint)
             })
             .cloned()
             .collect();
@@ -2692,7 +2699,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .derive_address(VaultTier::HotPayoutPool, 0)?;
 
         let inflight_mined_melt_liabilities_grains =
-            self.inflight_mined_melt_liabilities(&all_utxos)?;
+            self.inflight_mined_melt_liabilities_with_confirmed(&all_utxos, &confirmed_txids)?;
         let conservation = ConservationInputs {
             confirmed_cold_utxos_grains: confirmed_cold_grains,
             confirmed_hot_utxos_grains: confirmed_hot_grains,
@@ -3023,10 +3030,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
     /// Return a real-time solvency & circuit-breaker audit snapshot.
     pub fn solvency_snapshot(&self) -> FedResult<SolvencySnapshot> {
+        let confirmed_txids = self.snapshot_confirmed_batch_txids_off_lock()?;
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         let utxos = self.storage.list_vault_utxos()?;
-        let inflight_liabilities = self.inflight_mined_melt_liabilities(&utxos)?;
+        let inflight_liabilities =
+            self.inflight_mined_melt_liabilities_with_confirmed(&utxos, &confirmed_txids)?;
         Ok(Self::build_solvency_snapshot(
             &guard,
             &state,
@@ -3038,10 +3047,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Return a complete public proof-of-reserves snapshot including solvency accounting,
     /// active Merkle tree metadata, Cold/Hot vault addresses, and every confirmed vault UTXO.
     pub fn reserves_snapshot(&self) -> FedResult<VaultReservesSnapshot> {
+        let confirmed_txids = self.snapshot_confirmed_batch_txids_off_lock()?;
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         let utxos = self.storage.list_vault_utxos()?;
-        let inflight_liabilities = self.inflight_mined_melt_liabilities(&utxos)?;
+        let inflight_liabilities =
+            self.inflight_mined_melt_liabilities_with_confirmed(&utxos, &confirmed_txids)?;
         let solvency = Self::build_solvency_snapshot(&guard, &state, &utxos, inflight_liabilities);
 
         let active_meta = self.storage.load_tree_meta(state.active_tree_id)?;
@@ -3492,10 +3503,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let state = self.load_state()?;
 
         let all_utxos = self.storage.list_vault_utxos()?;
+        let active_res = self.active_utxo_reservations()?;
         let mut avail_hot_utxos: Vec<VaultUtxoRecord> = all_utxos
             .iter()
             .filter(|u| {
-                u.tier == VaultTier::HotPayoutPool && u.mature && u.reserved_by_batch.is_none()
+                u.tier == VaultTier::HotPayoutPool
+                    && u.mature
+                    && u.reserved_by_batch.is_none()
+                    && !active_res.contains_key(&u.outpoint)
             })
             .cloned()
             .collect();
@@ -3651,6 +3666,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         .max(self.config.hot_signer_policy.min_tx_fee_grains);
 
         if total_in < est_fee.saturating_add(DUST_FLOOR) {
+            let active_res = self.active_utxo_reservations()?;
             let mut extras: Vec<VaultUtxoRecord> = self
                 .storage
                 .list_vault_utxos()?
@@ -3659,6 +3675,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     u.tier == VaultTier::HotPayoutPool
                         && u.mature
                         && u.reserved_by_batch.is_none()
+                        && !active_res.contains_key(&u.outpoint)
                         && u.outpoint != first_inp.outpoint
                 })
                 .collect();
@@ -3800,6 +3817,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Durably record a verified `PrepareQc` lock in `BFT_LOCK_TABLE` (persisting view-independent
     /// `locked_action_digest` + `locked_proposal` so a higher-view re-proposal of the exact same
     /// action succeeds without deadlocking while conflicting actions are strictly rejected).
+    #[cfg(test)]
     pub fn lock_on_prepare_qc(
         &self,
         proposal: &BftProposal,
@@ -3875,8 +3893,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             None
         };
 
-        // Perform heavy STARK verification off-lock before acquiring `self.inner`.
+        // Perform heavy STARK verification & optional L1 conservation RPC checks off-lock
+        // before acquiring `self.inner` (#7).
         self.verify_action_stark_off_lock(&proposal.action)?;
+        let precomputed_conservation =
+            if matches!(proposal.action, BftAction::ProposeMeltBatch { .. }) {
+                Some(self.compute_conservation_inputs_off_lock()?)
+            } else {
+                None
+            };
 
         let mut guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
@@ -3961,6 +3986,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             proposal.epoch_timestamp,
             &proposal.action,
             false,
+            precomputed_conservation,
         )?;
 
         // DURABLE SAFETY LOCK: persist `voted_prepare` to `redb` BEFORE emitting signed PrepareVote!
@@ -4173,8 +4199,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok((cv, outcome));
         }
 
-        // Defensive off-lock STARK verification (in case replica missed Phase-1 Prepare).
+        // Defensive off-lock STARK verification & optional L1 conservation RPC checks (#7).
         self.verify_action_stark_off_lock(&proposal.action)?;
+        let precomputed_conservation =
+            if matches!(proposal.action, BftAction::ProposeMeltBatch { .. }) {
+                Some(self.compute_conservation_inputs_off_lock()?)
+            } else {
+                None
+            };
 
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
@@ -4201,11 +4233,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             proposal.epoch_timestamp,
             &proposal.action,
             false,
+            precomputed_conservation,
         )?;
 
         let wtx = self.storage.begin_write()?;
-        let (mut outcome, res_tree_id, res_leaf_count, res_anchor_root) =
-            self.apply_bft_action_in_wtx(&wtx, &mut guard, &mut state, &proposal.action, &[])?;
+        let (mut outcome, res_tree_id, res_leaf_count, res_anchor_root) = self
+            .apply_bft_action_in_wtx(
+                &wtx,
+                &mut guard,
+                &mut state,
+                proposal.epoch_seq,
+                &proposal.action,
+                &[],
+            )?;
 
         let att = EpochAttestation {
             federation_id: self.federation_id,
@@ -4563,6 +4603,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             entry.proposal.epoch_timestamp,
             &entry.proposal.action,
             true,
+            None,
         )?;
 
         let wtx = self.storage.begin_write()?;
@@ -4571,6 +4612,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 &wtx,
                 &mut guard,
                 &mut state,
+                entry.epoch_seq,
                 &entry.proposal.action,
                 &att_sigs,
             )?;
@@ -4918,6 +4960,73 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(out)
     }
 
+    /// Returns `true` if there is at least one `Issued` deposit quote that used fast
+    /// confirmations and has not yet had a fast-conf reorg absorbed (used to skip peer polling
+    /// when no fast-confirmed quotes exist).
+    pub fn has_unabsorbed_fast_issued_quotes(&self) -> FedResult<bool> {
+        Ok(self.storage.list_all_deposits()?.into_iter().any(|q| {
+            q.state == MintQuoteState::Issued && q.used_fast_confirmations && !q.fast_reorg_absorbed
+        }))
+    }
+
+    /// Independently poll THIS guardian's local Scruple L1 full node for any `Issued`
+    /// fast-confirmed deposit quote whose credited L1 transaction has been reorged/orphaned
+    /// (`get_tx` returns error, `None`, `status != "confirmed"`, `double_spend_detected`, or
+    /// appears in `dsproofs`), returning ML-DSA-65 signed [`FastConfReorgObservation`]s (H3, #1).
+    pub fn collect_local_fast_reorg_observations(&self) -> FedResult<Vec<FastConfReorgObservation>> {
+        let local_id = self
+            .quorum
+            .local_guardian_id()
+            .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        let ds_txids: BTreeSet<String> = self
+            .rpc
+            .dsproofs()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| d.original_txid)
+            .collect();
+        let deposits = self.storage.list_all_deposits()?;
+        let mut out = Vec::new();
+        for q in deposits {
+            if q.state != MintQuoteState::Issued
+                || !q.used_fast_confirmations
+                || q.fast_reorg_absorbed
+            {
+                continue;
+            }
+            let mut txids_to_check = q.credited_l1_txids.clone();
+            if let Some(primary) = q.l1_txid {
+                if !txids_to_check.contains(&primary) {
+                    txids_to_check.push(primary);
+                }
+            }
+            for txid in txids_to_check {
+                let is_missing_or_orphaned = match self.rpc.get_tx(&txid) {
+                    Err(_) | Ok(None) => true,
+                    Ok(Some(ti)) => {
+                        ti.status != "confirmed"
+                            || ti.double_spend_detected
+                            || ds_txids.contains(&ti.txid)
+                    }
+                };
+                if is_missing_or_orphaned {
+                    let mut obs = FastConfReorgObservation {
+                        federation_id: self.federation_id,
+                        guardian_id: local_id,
+                        quote_id: q.quote_id.clone(),
+                        missing_l1_txid: txid,
+                        amount_grains: q.credited_grains,
+                        sig: Vec::new(),
+                    };
+                    obs.sig = self.quorum.sign_local_digest(&obs.digest())?.signature;
+                    out.push(obs);
+                    break;
+                }
+            }
+        }
+        Ok(out)
+    }
+
     /// Independently poll THIS guardian's local Scruple L1 full node for confirmation status of
     /// `txids`, returning ML-DSA-65 signed [`TxConfirmObservation`]s (`>= M` distinct guardians'
     /// observations are required to commit `ConfirmMeltBatch` or `RefundMeltBatch`).
@@ -4965,9 +5074,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .local_guardian_id()
             .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
 
-        // H6: Freshly sync local L1 UTXOs BEFORE taking `self.inner` so transient 1-block sync lag
-        // can never false-trip the persistent `IsolatedHotSigner` circuit breaker.
+        // H6 + #7: Freshly sync local L1 UTXOs AND compute global conservation inputs OFF
+        // `self.inner.lock()` so transient 1-block lag cannot false-trip the circuit breaker and
+        // synchronous L1 RPC never blocks concurrent BFT/API lock holders.
         let _ = self.sync_vault_utxos_from_l1();
+        let conservation = self.compute_conservation_inputs_off_lock()?;
 
         let mut guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
@@ -5192,8 +5303,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             saw_change,
         )?;
 
-        // Enforce IsolatedHotSigner conservation invariant & rate limits (after fresh L1 sync).
-        let conservation = self.current_conservation_inputs(&guard, &state)?;
+        // Enforce IsolatedHotSigner conservation invariant & rate limits (computed off-lock above).
         if let Err(e) = guard.hot_signer.check_melt_batch_policy(
             state.epoch_timestamp,
             conservation,
@@ -5235,6 +5345,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .quorum
             .local_guardian_id()
             .ok_or_else(|| FedError::Quorum("no local ML-DSA-65 BFT keypair configured".into()))?;
+        // #7: Check local L1 RPC for original melt confirmation OFF `self.inner.lock()`.
+        let pre_batch = self
+            .storage
+            .load_melt_batch(batch_id)?
+            .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
+        if let Some(tx_info) = self.rpc.get_tx(&pre_batch.l1_txid)? {
+            if tx_info.status == "confirmed" && tx_info.confirmations > 0 {
+                return Err(FedError::PolicyViolation(format!(
+                    "refusing to sign anti-zombie sweep: original melt tx {} already confirmed on local L1",
+                    hex::encode(pre_batch.l1_txid)
+                )));
+            }
+        }
+
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         if let Some(reason) = &guard.hot_signer.circuit_breaker_reason {
@@ -5250,8 +5374,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 batch.state
             )));
         }
-        // C3C: Refuse to sign an anti-zombie sweep before `melt_timeout_secs` has elapsed OR if
-        // our local L1 node already observes the original melt transaction confirmed.
+        // C3C: Refuse to sign an anti-zombie sweep before `melt_timeout_secs` has elapsed.
         if state
             .epoch_timestamp
             .saturating_sub(batch.broadcast_epoch_ts)
@@ -5261,14 +5384,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 "anti-zombie sweep for batch {batch_id} rejected before melt_timeout_secs ({}s)",
                 self.config.l1_policy.melt_timeout_secs
             )));
-        }
-        if let Some(tx_info) = self.rpc.get_tx(&batch.l1_txid)? {
-            if tx_info.status == "confirmed" && tx_info.confirmations > 0 {
-                return Err(FedError::PolicyViolation(format!(
-                    "refusing to sign anti-zombie sweep: original melt tx {} already confirmed on local L1",
-                    hex::encode(batch.l1_txid)
-                )));
-            }
         }
         let inv_txid = batch.invalidation_txid.ok_or_else(|| {
             FedError::PolicyViolation(format!("batch {batch_id} missing invalidation_txid"))
@@ -5337,6 +5452,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         // Resolve spent UTXOs & derivation indices from `batch.spent_inputs[0]` + local vault UTXOs.
+        let active_res_other = self.active_utxo_reservations_excluding(Some(batch_id))?;
         let local_utxos: BTreeMap<OutPoint, VaultUtxoRecord> = self
             .storage
             .list_vault_utxos()?
@@ -5360,6 +5476,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         .reserved_by_batch
                         .as_deref()
                         .is_some_and(|owner| owner != batch_id)
+                    || active_res_other.contains_key(op)
                 {
                     return Err(FedError::PolicyViolation(
                         "anti-zombie sweep extra input is immature or reserved by another batch"
@@ -5874,11 +5991,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
     }
 
-    fn current_conservation_inputs(
-        &self,
-        guard: &EngineMutable,
-        state: &StoredFederationState,
-    ) -> FedResult<ConservationInputs> {
+    /// Compute global conservation inputs WITHOUT holding `self.inner.lock()` across any
+    /// synchronous L1 RPC calls (`rpc.get_tx`, `rpc.utxos`) (#7).
+    fn compute_conservation_inputs_off_lock(&self) -> FedResult<ConservationInputs> {
+        let (state, cached, tracked) = {
+            let guard = self.inner.lock().unwrap();
+            let state = self.load_state()?;
+            let cached = self.storage.list_vault_utxos()?;
+            let tracked = guard.vault_keys.tracked_addr_hashes(None);
+            (state, cached, tracked)
+        };
+        let confirmed_txids = self.snapshot_confirmed_batch_txids_off_lock()?;
+
         let compute = |utxos: &[VaultUtxoRecord]| -> FedResult<ConservationInputs> {
             let confirmed_cold_utxos_grains: u64 = utxos
                 .iter()
@@ -5891,7 +6015,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .map(|u| u.utxo.output.amount)
                 .sum();
             let inflight_mined_melt_liabilities_grains =
-                self.inflight_mined_melt_liabilities(utxos)?;
+                self.inflight_mined_melt_liabilities_with_confirmed(utxos, &confirmed_txids)?;
             Ok(ConservationInputs {
                 confirmed_cold_utxos_grains,
                 confirmed_hot_utxos_grains,
@@ -5902,37 +6026,38 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             })
         };
 
-        let cached = self.storage.list_vault_utxos()?;
         let c = compute(&cached)?;
         if c.is_solvent() {
             return Ok(c);
         }
 
         // If cached VAULT_UTXOS_TABLE appears behind (e.g., newly confirmed deposit not yet synced),
-        // cross-check directly against THIS guardian's local Scruple L1 full node.
-        let tracked = guard.vault_keys.tracked_addr_hashes(None);
+        // cross-check directly against THIS guardian's local Scruple L1 full node OFF-LOCK.
         if let Ok(live) = self.rpc.utxos(&tracked) {
-            let live_recs: Vec<VaultUtxoRecord> = live
-                .into_iter()
-                .filter_map(|su| {
-                    guard
-                        .vault_keys
-                        .lookup_by_hash(&su.utxo.output.addr_hash)
-                        .map(|d| VaultUtxoRecord {
-                            tier: d.tier,
-                            derivation_index: d.index,
-                            outpoint: su.outpoint,
-                            utxo: su.utxo,
-                            mature: su.mature,
-                            reserved_by_batch: None,
-                        })
-                })
-                .collect();
+            let live_recs: Vec<VaultUtxoRecord> = {
+                let guard = self.inner.lock().unwrap();
+                live.into_iter()
+                    .filter_map(|su| {
+                        guard
+                            .vault_keys
+                            .lookup_by_hash(&su.utxo.output.addr_hash)
+                            .map(|d| VaultUtxoRecord {
+                                tier: d.tier,
+                                derivation_index: d.index,
+                                outpoint: su.outpoint,
+                                utxo: su.utxo,
+                                mature: su.mature,
+                                reserved_by_batch: None,
+                            })
+                    })
+                    .collect()
+            };
             return compute(&live_recs);
         }
         Ok(c)
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn validate_bft_action(
         &self,
         guard: &mut EngineMutable,
@@ -5941,6 +6066,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         proposal_ts: u64,
         action: &BftAction,
         is_replay: bool,
+        precomputed_conservation: Option<ConservationInputs>,
     ) -> FedResult<()> {
         let std_confs = self.config.l1_policy.standard_confirmations;
 
@@ -5973,10 +6099,41 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "mint quote amount out of bounds".into(),
                     ));
                 }
+                if *created_unix != state.epoch_timestamp {
+                    return Err(FedError::InvalidRequest(format!(
+                        "mint quote created_unix {created_unix} != current consensus timestamp {}",
+                        state.epoch_timestamp
+                    )));
+                }
                 if expiry_unix < created_unix || monitor_until_unix < expiry_unix {
                     return Err(FedError::InvalidRequest(
                         "invalid mint quote expiry/monitor timestamps".into(),
                     ));
+                }
+                if expiry_unix.saturating_sub(*created_unix) > self.config.mint_quote_ttl_secs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "mint quote TTL {}s exceeds mint_quote_ttl_secs {}s",
+                        expiry_unix.saturating_sub(*created_unix),
+                        self.config.mint_quote_ttl_secs
+                    )));
+                }
+                if monitor_until_unix.saturating_sub(*expiry_unix)
+                    > self.config.l1_policy.late_deposit_monitor_secs
+                {
+                    return Err(FedError::PolicyViolation(format!(
+                        "mint quote monitor window {}s exceeds late_deposit_monitor_secs {}s",
+                        monitor_until_unix.saturating_sub(*expiry_unix),
+                        self.config.l1_policy.late_deposit_monitor_secs
+                    )));
+                }
+                // #10: 100% deterministic static Hot Pool cap guard (never depends on async local hot_balance).
+                if *is_hot_address
+                    && *amount_grains > self.config.hot_signer_policy.hot_pool_cap_grains
+                {
+                    return Err(FedError::PolicyViolation(format!(
+                        "hot deposit quote amount {} exceeds hot_pool_cap_grains {}",
+                        amount_grains, self.config.hot_signer_policy.hot_pool_cap_grains
+                    )));
                 }
                 if !is_replay && self.config.max_active_unpaid_mint_quotes > 0 {
                     let active_unpaid = self
@@ -6099,6 +6256,66 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 if valid_guardians.len() < self.quorum.threshold as usize {
                     return Err(FedError::Quorum(format!(
                         "ConfirmDeposit requires >= {} distinct valid DepositObservations, got {}",
+                        self.quorum.threshold,
+                        valid_guardians.len()
+                    )));
+                }
+                Ok(())
+            }
+            BftAction::RecordFastConfReorg {
+                quote_id,
+                observations,
+            } => {
+                let q = self
+                    .storage
+                    .load_deposit(quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                if q.state != MintQuoteState::Issued {
+                    return Err(FedError::Conflict(format!(
+                        "RecordFastConfReorg requires Issued quote {quote_id}, got {:?}",
+                        q.state
+                    )));
+                }
+                if !q.used_fast_confirmations {
+                    return Err(FedError::PolicyViolation(format!(
+                        "RecordFastConfReorg rejected: quote {quote_id} did not use fast confirmations"
+                    )));
+                }
+                if q.fast_reorg_absorbed {
+                    return Err(FedError::Conflict(format!(
+                        "RecordFastConfReorg already absorbed for quote {quote_id}"
+                    )));
+                }
+                if observations.len() > self.quorum.guardians.len() {
+                    return Err(FedError::Quorum(format!(
+                        "RecordFastConfReorg observations length {} exceeds guardian count {}",
+                        observations.len(),
+                        self.quorum.guardians.len()
+                    )));
+                }
+                let mut expected_txids = q.credited_l1_txids.clone();
+                if let Some(primary) = q.l1_txid {
+                    if !expected_txids.contains(&primary) {
+                        expected_txids.push(primary);
+                    }
+                }
+                let mut valid_guardians = BTreeSet::new();
+                for obs in observations {
+                    let txid_ok =
+                        expected_txids.is_empty() || expected_txids.contains(&obs.missing_l1_txid);
+                    if obs.federation_id == self.federation_id
+                        && obs.quote_id == *quote_id
+                        && obs.amount_grains == q.credited_grains
+                        && txid_ok
+                        && !valid_guardians.contains(&obs.guardian_id)
+                        && obs.verify(&self.quorum).is_ok()
+                    {
+                        valid_guardians.insert(obs.guardian_id);
+                    }
+                }
+                if valid_guardians.len() < self.quorum.threshold as usize {
+                    return Err(FedError::Quorum(format!(
+                        "RecordFastConfReorg requires >= {} distinct valid FastConfReorgObservations, got {}",
                         self.quorum.threshold,
                         valid_guardians.len()
                     )));
@@ -6231,10 +6448,23 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "fee_reserve_grains {fee_reserve_grains} < minimum {min_reserve}"
                     )));
                 }
+                if *created_unix != state.epoch_timestamp {
+                    return Err(FedError::InvalidRequest(format!(
+                        "melt quote created_unix {created_unix} != current consensus timestamp {}",
+                        state.epoch_timestamp
+                    )));
+                }
                 if expiry_unix < created_unix {
                     return Err(FedError::InvalidRequest(
                         "melt quote expiry < created".into(),
                     ));
+                }
+                if expiry_unix.saturating_sub(*created_unix) > self.config.melt_quote_ttl_secs {
+                    return Err(FedError::PolicyViolation(format!(
+                        "melt quote TTL {}s exceeds melt_quote_ttl_secs {}s",
+                        expiry_unix.saturating_sub(*created_unix),
+                        self.config.melt_quote_ttl_secs
+                    )));
                 }
                 Ok(())
             }
@@ -6580,7 +6810,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 )?;
 
                 if !is_replay {
-                    let conservation = self.current_conservation_inputs(guard, state)?;
+                    let conservation = precomputed_conservation.ok_or_else(|| {
+                        FedError::Storage(
+                            "missing off-lock conservation inputs for ProposeMeltBatch".into(),
+                        )
+                    })?;
                     guard.hot_signer.check_melt_batch_policy(
                         proposal_ts,
                         conservation,
@@ -6729,15 +6963,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                             .into(),
                     ));
                 }
-                let local_utxos: BTreeMap<OutPoint, VaultUtxoRecord> = if !is_replay && inputs.len() > 1
-                {
-                    self.storage
-                        .list_vault_utxos()?
-                        .into_iter()
-                        .map(|u| (u.outpoint, u))
-                        .collect()
+                let (local_utxos, active_res): (
+                    BTreeMap<OutPoint, VaultUtxoRecord>,
+                    BTreeMap<OutPoint, String>,
+                ) = if !is_replay && inputs.len() > 1 {
+                    (
+                        self.storage
+                            .list_vault_utxos()?
+                            .into_iter()
+                            .map(|u| (u.outpoint, u))
+                            .collect(),
+                        self.active_utxo_reservations()?,
+                    )
                 } else {
-                    BTreeMap::new()
+                    (BTreeMap::new(), BTreeMap::new())
                 };
                 let mut seen_ops = BTreeSet::new();
                 let mut total_in = 0u64;
@@ -6769,6 +7008,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         })?;
                         if !rec.mature
                             || rec.reserved_by_batch.is_some()
+                            || active_res.contains_key(&inp.outpoint)
                             || rec.utxo.output.amount != inp.utxo.output.amount
                             || rec.utxo.output.addr_hash != inp.utxo.output.addr_hash
                             || rec.utxo.output.addr_version != inp.utxo.output.addr_version
@@ -6900,6 +7140,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         &GovernanceCert::payload_hash_force_rotate_tree(),
                         proposal_epoch_seq,
                     )?;
+                    if self.storage.is_gov_cert_used(&cert.digest())? {
+                        return Err(FedError::InvalidRequest(
+                            "governance certificate already used".into(),
+                        ));
+                    }
                     let wtx = self.storage.begin_write()?;
                     let has_inflight = FedStorage::has_inflight_melts_targeting_tree_in_wtx(
                         &wtx,
@@ -6923,6 +7168,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &GovernanceCert::payload_hash_prune_tree(*tree_id),
                     proposal_epoch_seq,
                 )?;
+                if self.storage.is_gov_cert_used(&gov_cert.digest())? {
+                    return Err(FedError::InvalidRequest(
+                        "governance certificate already used".into(),
+                    ));
+                }
                 let meta = self
                     .storage
                     .load_tree_meta(*tree_id)?
@@ -6958,6 +7208,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &GovernanceCert::payload_hash_enter_migrating(target_fed_id, *deadline_unix),
                     proposal_epoch_seq,
                 )?;
+                if self.storage.is_gov_cert_used(&gov_cert.digest())? {
+                    return Err(FedError::InvalidRequest(
+                        "governance certificate already used".into(),
+                    ));
+                }
                 if *target_fed_id == self.federation_id {
                     return Err(FedError::InvalidRequest(
                         "migration_target_fed_id cannot equal current federation_id".into(),
@@ -6974,20 +7229,36 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 }
                 Ok(())
             }
-            BftAction::ResetCircuitBreaker { gov_cert } => gov_cert.verify(
-                &self.quorum,
-                &self.federation_id,
-                GovernanceActionKind::ResetCircuitBreaker,
-                &GovernanceCert::payload_hash_reset_circuit_breaker(),
-                proposal_epoch_seq,
-            ),
-            BftAction::ResetFastConfs { gov_cert } => gov_cert.verify(
-                &self.quorum,
-                &self.federation_id,
-                GovernanceActionKind::ResetFastConfs,
-                &GovernanceCert::payload_hash_reset_fast_confs(),
-                proposal_epoch_seq,
-            ),
+            BftAction::ResetCircuitBreaker { gov_cert } => {
+                gov_cert.verify(
+                    &self.quorum,
+                    &self.federation_id,
+                    GovernanceActionKind::ResetCircuitBreaker,
+                    &GovernanceCert::payload_hash_reset_circuit_breaker(),
+                    proposal_epoch_seq,
+                )?;
+                if self.storage.is_gov_cert_used(&gov_cert.digest())? {
+                    return Err(FedError::InvalidRequest(
+                        "governance certificate already used".into(),
+                    ));
+                }
+                Ok(())
+            }
+            BftAction::ResetFastConfs { gov_cert } => {
+                gov_cert.verify(
+                    &self.quorum,
+                    &self.federation_id,
+                    GovernanceActionKind::ResetFastConfs,
+                    &GovernanceCert::payload_hash_reset_fast_confs(),
+                    proposal_epoch_seq,
+                )?;
+                if self.storage.is_gov_cert_used(&gov_cert.digest())? {
+                    return Err(FedError::InvalidRequest(
+                        "governance certificate already used".into(),
+                    ));
+                }
+                Ok(())
+            }
         }
     }
 
@@ -7072,6 +7343,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         wtx: &redb::WriteTransaction,
         guard: &mut EngineMutable,
         state: &mut StoredFederationState,
+        committed_epoch_seq: u64,
         action: &BftAction,
         attestation_sigs: &[GuardianSignature],
     ) -> FedResult<(BftActionOutcome, u32, u32, Hash32)> {
@@ -7185,6 +7457,26 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 FedStorage::write_deposit_in_wtx(wtx, &q)?;
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
                 Ok((BftActionOutcome::MintQuote(q.to_public()), tid, lc, root))
+            }
+            BftAction::RecordFastConfReorg { quote_id, .. } => {
+                let mut q = self
+                    .storage
+                    .load_deposit(quote_id)?
+                    .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                state.epoch_id += 1;
+                state.fast_confirmations_paused = true;
+                if q.credited_grains > state.fee_reserve_grains {
+                    let _ = guard.hot_signer.trip(format!(
+                        "fast-conf reorg loss ({}) exceeds fee_reserve_grains ({})",
+                        q.credited_grains, state.fee_reserve_grains
+                    ));
+                }
+                state.fee_reserve_grains =
+                    state.fee_reserve_grains.saturating_sub(q.credited_grains);
+                q.fast_reorg_absorbed = true;
+                FedStorage::write_deposit_in_wtx(wtx, &q)?;
+                let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
+                Ok((BftActionOutcome::Applied, tid, lc, root))
             }
             BftAction::Mint { req } => {
                 let mut quote = self
@@ -7697,7 +7989,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     root,
                 ))
             }
-            BftAction::RotateTree { force, .. } => {
+            BftAction::RotateTree { force, gov_cert } => {
+                if *force {
+                    if let Some(cert) = gov_cert {
+                        FedStorage::mark_gov_cert_used_in_wtx(
+                            wtx,
+                            &cert.digest(),
+                            committed_epoch_seq,
+                        )?;
+                    }
+                }
                 state.epoch_id += 1;
                 let meta = FedStorage::load_tree_meta_in_wtx(wtx, state.active_tree_id)?
                     .ok_or_else(|| FedError::Storage("missing active tree meta".into()))?;
@@ -7712,7 +8013,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     root,
                 ))
             }
-            BftAction::PruneTree { tree_id, .. } => {
+            BftAction::PruneTree { tree_id, gov_cert } => {
+                FedStorage::mark_gov_cert_used_in_wtx(
+                    wtx,
+                    &gov_cert.digest(),
+                    committed_epoch_seq,
+                )?;
                 let mut meta = FedStorage::load_tree_meta_in_wtx(wtx, *tree_id)?
                     .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
                 if FedStorage::has_inflight_melts_targeting_tree_in_wtx(wtx, *tree_id)? {
@@ -7748,8 +8054,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             BftAction::EnterMigrating {
                 target_fed_id,
                 deadline_unix,
-                ..
+                gov_cert,
             } => {
+                FedStorage::mark_gov_cert_used_in_wtx(
+                    wtx,
+                    &gov_cert.digest(),
+                    committed_epoch_seq,
+                )?;
                 state.epoch_id += 1;
                 state.status = FederationStatus::Migrating;
                 state.migration_target_fed_id = Some(*target_fed_id);
@@ -7757,13 +8068,23 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
                 Ok((BftActionOutcome::Applied, tid, lc, root))
             }
-            BftAction::ResetCircuitBreaker { .. } => {
+            BftAction::ResetCircuitBreaker { gov_cert } => {
+                FedStorage::mark_gov_cert_used_in_wtx(
+                    wtx,
+                    &gov_cert.digest(),
+                    committed_epoch_seq,
+                )?;
                 state.epoch_id += 1;
                 guard.hot_signer.reset_circuit_breaker();
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
                 Ok((BftActionOutcome::Applied, tid, lc, root))
             }
-            BftAction::ResetFastConfs { .. } => {
+            BftAction::ResetFastConfs { gov_cert } => {
+                FedStorage::mark_gov_cert_used_in_wtx(
+                    wtx,
+                    &gov_cert.digest(),
+                    committed_epoch_seq,
+                )?;
                 state.epoch_id += 1;
                 state.fast_confirmations_paused = false;
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
@@ -14737,5 +15058,787 @@ mod tests {
         } else {
             panic!("expected ProposeAntiZombieSweep");
         }
+    }
+
+    #[test]
+    fn pr1_review_fast_conf_reorg_distributed_accounting() {
+        use crate::vault::{build_single_guardian_setup, generate_local_guardian_keys_from_seeds};
+
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let mut secrets = Vec::with_capacity(4);
+        let mut bundles = Vec::with_capacity(4);
+        for i in 0u8..4 {
+            let gid = i + 1;
+            let (_cold, secret, bundle) = generate_local_guardian_keys_from_seeds(
+                gid,
+                format!("guardian-{gid}"),
+                format!("https://g{gid}.scruple.local"),
+                format!("https://g{gid}-p2p.scruple.local"),
+                8,
+                16,
+                [0x40u8.wrapping_add(gid); 64],
+                [0x80u8.wrapping_add(gid); 64],
+                [0x10u8.wrapping_add(gid); 32],
+            )
+            .unwrap();
+            secrets.push(secret);
+            bundles.push(bundle);
+        }
+        let nodes: Vec<_> = secrets
+            .into_iter()
+            .map(|secret| {
+                let (descriptors, quorum, vault_keys) =
+                    build_single_guardian_setup(Network::Testnet, 3, &bundles, &secret).unwrap();
+                let mut cfg = FederationConfig::default_for_network(
+                    Network::Testnet,
+                    3,
+                    descriptors,
+                    1_750_000_000,
+                );
+                cfg.l1_policy.fast_confirmations = Some(2);
+                cfg.l1_policy.standard_confirmations = 6;
+                cfg.l1_policy.fast_mint_max_grains = 100_000;
+                FederationEngine::new(
+                    cfg,
+                    quorum,
+                    vault_keys,
+                    FedStorage::in_memory().unwrap(),
+                    rpc.clone(),
+                    TestDigestStarkVerifier,
+                )
+                .unwrap()
+            })
+            .collect();
+        let all = [0usize, 1, 2, 3];
+        let fed_id = nodes[0].federation_id();
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+        let fast_confs = nodes[0]
+            .config()
+            .l1_policy
+            .fast_confirmations
+            .expect("fast confirmations enabled for test");
+        assert!(fast_confs < nodes[0].config().l1_policy.standard_confirmations);
+
+        // Seed deterministic fee_reserve_grains = 100_000 on all 4 replicas so we can verify
+        // exact deduction after fast-conf reorg.
+        for n in &nodes {
+            let mut st = n.load_state().unwrap();
+            st.fee_reserve_grains = 100_000;
+            let wtx = n.storage.begin_write().unwrap();
+            FedStorage::write_fed_state(&wtx, &st).unwrap();
+            wtx.commit().unwrap();
+        }
+
+        // 1. Create a small mint quote eligible for fast confirmations.
+        let fast_amt = 40_000u64.min(nodes[0].config().l1_policy.fast_mint_max_grains);
+        let mq_act = nodes[0]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: fast_amt,
+            })
+            .unwrap();
+        let mq = match run_bft_round(&nodes, &all, 0, ts, mq_act).0 {
+            BftActionOutcome::MintQuote(q) => q,
+            other => panic!("expected MintQuote, got {other:?}"),
+        };
+        let (_, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Testnet).unwrap();
+
+        // 2. Fund deposit with exactly `fast_confs` confirmations (< standard_confirmations).
+        let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, fast_amt)]);
+        if fast_confs > 1 {
+            rpc.mine_empty_blocks(fast_confs - 1);
+        }
+        let dep_obs: Vec<DepositObservation> = [0, 1, 2]
+            .iter()
+            .map(|&i| {
+                nodes[i]
+                    .collect_local_deposit_observations()
+                    .unwrap()
+                    .into_iter()
+                    .find(|o| o.quote_id == mq.quote_id)
+                    .expect("guardian must observe fast-confirmed deposit")
+            })
+            .collect();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: mq.quote_id.clone(),
+                l1_txid: dep_txid,
+                confirmed_grains: fast_amt,
+                confirmations: fast_confs,
+                observations: dep_obs,
+            },
+        );
+        assert!(
+            nodes[0]
+                .storage
+                .load_deposit(&mq.quote_id)
+                .unwrap()
+                .unwrap()
+                .used_fast_confirmations
+        );
+
+        // 3. Mint eCash so quote transitions to `Issued`.
+        let note = Note::new_bearer(fed_id, 0, fast_amt, [0x51; 32]).unwrap();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Mint {
+                req: MintRequest {
+                    quote_id: mq.quote_id.clone(),
+                    tree_id: 0,
+                    outputs: vec![MintOutputSpec {
+                        amount: fast_amt,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: note.note_id(),
+                        recovery_hint: None,
+                    }],
+                },
+            },
+        );
+
+        // Before reorg: no fast-reorg observations emitted.
+        assert!(nodes[0]
+            .collect_local_fast_reorg_observations()
+            .unwrap()
+            .is_empty());
+
+        // 4. Simulate L1 reorg orphaning the fast-confirmed deposit transaction!
+        rpc.simulate_reorg((fast_confs as usize) + 1, fast_confs + 2);
+        let reorg_obs: Vec<FastConfReorgObservation> = [0, 1, 2]
+            .iter()
+            .map(|&i| {
+                let obs = nodes[i].collect_local_fast_reorg_observations().unwrap();
+                assert_eq!(obs.len(), 1);
+                assert_eq!(obs[0].quote_id, mq.quote_id);
+                assert_eq!(obs[0].missing_l1_txid, dep_txid);
+                assert_eq!(obs[0].amount_grains, fast_amt);
+                obs[0].clone()
+            })
+            .collect();
+
+        // 5. Commit `BftAction::RecordFastConfReorg` across the 4-node cluster.
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::RecordFastConfReorg {
+                quote_id: mq.quote_id.clone(),
+                observations: reorg_obs.clone(),
+            },
+        );
+
+        for n in &nodes {
+            assert!(
+                n.is_fast_confirmations_paused().unwrap(),
+                "#1: fast_confirmations_paused must be true after RecordFastConfReorg"
+            );
+            let stored = n.storage.load_deposit(&mq.quote_id).unwrap().unwrap();
+            assert!(
+                stored.fast_reorg_absorbed,
+                "#1: fast_reorg_absorbed must be true"
+            );
+            let st = n.load_state().unwrap();
+            assert_eq!(
+                st.fee_reserve_grains,
+                100_000 - fast_amt,
+                "#1: fee_reserve_grains must be deducted by reorg loss"
+            );
+            assert!(n.collect_local_fast_reorg_observations().unwrap().is_empty());
+        }
+
+        // 6. Second RecordFastConfReorg on the same already-absorbed quote MUST be rejected.
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let lgid = nodes[0].expected_leader(next_seq, 0);
+        let lidx = (0..4)
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(lgid))
+            .unwrap();
+        let fidx = (lidx + 1) % 4;
+        let dup_prop = nodes[lidx]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::RecordFastConfReorg {
+                    quote_id: mq.quote_id.clone(),
+                    observations: reorg_obs,
+                },
+            )
+            .unwrap();
+        assert!(matches!(
+            nodes[fidx].handle_prepare(&dup_prop),
+            Err(FedError::Conflict(_))
+        ));
+    }
+
+    #[test]
+    fn pr1_review_active_utxo_reservations_in_builders_and_anti_zombie() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+            None,
+        );
+        let all = [0usize, 1, 2, 3];
+        let fed_id = nodes[0].federation_id();
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+
+        // Seed 2 Hot Pool UTXOs: one large (`u_reserved`) and one tiny (`u_tiny < single_input_est_fee + DUST_FLOOR`).
+        let hot0 = {
+            let mut g = nodes[0].inner.lock().unwrap();
+            g.vault_keys
+                .derive_address(VaultTier::HotPayoutPool, 0)
+                .unwrap()
+        };
+        let (tx_res, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 500_000)]);
+        let (tx_tiny, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 1_500)]);
+        rpc.mine_empty_blocks(6);
+        for n in &nodes {
+            n.sync_vault_utxos_from_l1().unwrap();
+        }
+        let all_utxos = nodes[0].storage.list_vault_utxos().unwrap();
+        let u_reserved = all_utxos
+            .iter()
+            .find(|u| u.utxo.txid == tx_res)
+            .unwrap()
+            .clone();
+        let u_tiny = all_utxos
+            .iter()
+            .find(|u| u.utxo.txid == tx_tiny)
+            .unwrap()
+            .clone();
+
+        // Persist an active `Broadcast` melt batch (`mb_active`) spending `u_reserved`, while
+        // leaving `u_reserved.reserved_by_batch == None` in `VAULT_UTXOS_TABLE` (simulating a
+        // post-reorg reservation drop in `VAULT_UTXOS_TABLE`).
+        let active_batch = StoredMeltBatch {
+            batch_id: "mb_active_res".into(),
+            quote_ids: vec!["mlq_dummy_active".into()],
+            state: MeltBatchState::Broadcast,
+            l1_txid: [0xA1; 32],
+            raw_tx_bytes: Vec::new(),
+            spent_inputs: vec![PartialInput {
+                outpoint: u_reserved.outpoint,
+                utxo: u_reserved.utxo.clone(),
+            }],
+            input_derivation_indices: vec![0],
+            input_descriptors: vec![hot0.descriptor.clone()],
+            change_descriptor: hot0.descriptor.clone(),
+            change_derivation_index: 0,
+            change_amount_grains: 0,
+            change_out_index: None,
+            fee_grains: 5_000,
+            rbf_count: 0,
+            broadcast_epoch_ts: ts,
+            last_retry_epoch_ts: ts,
+            pending_rbf_txid: None,
+            pending_rbf_raw_tx_bytes: None,
+            pending_rbf_fee_grains: None,
+            pending_rbf_change_amount_grains: None,
+            pending_rbf_change_out_index: None,
+            invalidation_txid: None,
+            invalidation_raw_tx_bytes: None,
+            invalidation_reserved_outpoints: Vec::new(),
+        };
+        // Persist a second timed-out `Broadcast` batch (`mb_tiny`) spending `u_tiny` (which alone
+        // cannot cover `single_input_est_fee + DUST_FLOOR`, so anti-zombie needs an extra input).
+        let tiny_batch = StoredMeltBatch {
+            batch_id: "mb_tiny_az".into(),
+            quote_ids: vec!["mlq_dummy_tiny".into()],
+            state: MeltBatchState::Broadcast,
+            l1_txid: [0xA2; 32],
+            raw_tx_bytes: Vec::new(),
+            spent_inputs: vec![PartialInput {
+                outpoint: u_tiny.outpoint,
+                utxo: u_tiny.utxo.clone(),
+            }],
+            input_derivation_indices: vec![0],
+            input_descriptors: vec![hot0.descriptor.clone()],
+            change_descriptor: hot0.descriptor.clone(),
+            change_derivation_index: 0,
+            change_amount_grains: 0,
+            change_out_index: None,
+            fee_grains: 5_000,
+            rbf_count: 0,
+            broadcast_epoch_ts: ts,
+            last_retry_epoch_ts: ts,
+            pending_rbf_txid: None,
+            pending_rbf_raw_tx_bytes: None,
+            pending_rbf_fee_grains: None,
+            pending_rbf_change_amount_grains: None,
+            pending_rbf_change_out_index: None,
+            invalidation_txid: None,
+            invalidation_raw_tx_bytes: None,
+            invalidation_reserved_outpoints: Vec::new(),
+        };
+        // Queue a pending melt requiring 50_000 grains (could only be funded if `u_reserved` were reused).
+        let queued_melt = StoredMeltRecord {
+            quote_id: "mlq_queued_c5".into(),
+            request_id: Some("req_queued_c5".into()),
+            recipient_address: format_address_bech32m(
+                Network::Testnet,
+                ADDR_VERSION_SQISIGN_L1,
+                &[0x33; 32],
+            ),
+            recipient_addr_version: ADDR_VERSION_SQISIGN_L1,
+            recipient_addr_hash: [0x33; 32],
+            payout_amount_grains: 50_000,
+            fee_reserve_grains: 5_000,
+            speed: MeltSpeed::Batched,
+            state: MeltState::Pending,
+            created_epoch_ts: ts,
+            expiry_unix: ts + 3_600,
+            in_tree_id: Some(0),
+            out_tree_id: Some(0),
+            nullifiers: vec![[0x77; 32]],
+            pending_out_commitments: Vec::new(),
+            pending_hints: Vec::new(),
+            fee_grains: 0,
+            bind_digest: [0x88; 32],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            batch_id: None,
+            l1_txid: None,
+            confirmations: 0,
+            required_confirmations: 6,
+            rbf_count: 0,
+            change_leaf_indices: Vec::new(),
+            refund_leaf_index: None,
+            last_epoch_id: 0,
+            last_epoch_timestamp: ts,
+            guardian_sigs: Vec::new(),
+        };
+        for n in &nodes {
+            let wtx = n.storage.begin_write().unwrap();
+            FedStorage::write_melt_batch_in_wtx(&wtx, &active_batch).unwrap();
+            FedStorage::write_melt_batch_in_wtx(&wtx, &tiny_batch).unwrap();
+            FedStorage::write_melt_in_wtx(&wtx, &queued_melt).unwrap();
+            wtx.commit().unwrap();
+        }
+        // Confirm `reserved_by_batch` is indeed `None` on `u_reserved` in `VAULT_UTXOS_TABLE`.
+        assert!(nodes[0]
+            .storage
+            .list_vault_utxos()
+            .unwrap()
+            .iter()
+            .find(|u| u.outpoint == u_reserved.outpoint)
+            .unwrap()
+            .reserved_by_batch
+            .is_none());
+
+        // #2: `build_melt_batch_proposal_action` MUST skip `u_reserved` via `active_utxo_reservations()`.
+        assert!(
+            nodes[0]
+                .build_melt_batch_proposal_action()
+                .unwrap()
+                .is_none(),
+            "#2: build_melt_batch_proposal_action must not select outpoint reserved in active melt batch"
+        );
+
+        // #3A: `build_anti_zombie_proposal_action` MUST skip `u_reserved` as an extra input.
+        let expired_ts = ts + nodes[0].config().l1_policy.melt_timeout_secs + 60;
+        for n in &nodes {
+            n.set_consensus_timestamp_for_test(expired_ts).unwrap();
+        }
+        let unconf_obs: Vec<TxConfirmObservation> = [0, 1, 2]
+            .iter()
+            .map(|&i| nodes[i].collect_local_tx_observations(&[[0xA2; 32]]).unwrap()[0].clone())
+            .collect();
+        assert!(
+            nodes[0]
+                .build_anti_zombie_proposal_action("mb_tiny_az", unconf_obs.clone())
+                .unwrap()
+                .is_none(),
+            "#3: build_anti_zombie_proposal_action must not select outpoint reserved in active melt batch"
+        );
+
+        // #3B: `validate_bft_action(ProposeAntiZombieSweep)` MUST reject a forged proposal pulling `u_reserved`.
+        let mut forged_inputs = vec![
+            PartialInput {
+                outpoint: u_tiny.outpoint,
+                utxo: u_tiny.utxo.clone(),
+            },
+            PartialInput {
+                outpoint: u_reserved.outpoint,
+                utxo: u_reserved.utxo.clone(),
+            },
+        ];
+        forged_inputs.sort_by_key(|i| i.outpoint);
+        let total_in: u64 = forged_inputs.iter().map(|i| i.utxo.output.amount).sum();
+        let est_fee = crate::vault::estimate_multisig_tx_fee(
+            2,
+            1,
+            3,
+            4,
+            &nodes[0].config().hot_signer_policy,
+        )
+        .max(nodes[0].config().hot_signer_policy.min_tx_fee_grains);
+        let outs = vec![Output::new_v2(hot0.addr_hash, total_in - est_fee)];
+        let sweep_tx = Transaction {
+            inputs: forged_inputs.iter().map(|i| i.outpoint).collect(),
+            outputs: outs.clone(),
+            auth: Vec::new(),
+            coinbase_height: None,
+        };
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let lgid = nodes[0].expected_leader(next_seq, 0);
+        let lidx = (0..4)
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(lgid))
+            .unwrap();
+        let fidx = (lidx + 1) % 4;
+        let forged_prop = nodes[lidx]
+            .build_proposal(
+                0,
+                expired_ts,
+                BftAction::ProposeAntiZombieSweep {
+                    batch_id: "mb_tiny_az".into(),
+                    invalidation_txid: sweep_tx.txid(),
+                    inputs: forged_inputs,
+                    outputs: outs,
+                    fee_grains: est_fee,
+                    unsigned_tx_bytes: sweep_tx.to_bytes(),
+                    unconfirmed_observations: unconf_obs,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx].handle_prepare(&forged_prop),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "#3: validate_bft_action(ProposeAntiZombieSweep) must reject extra input in active_utxo_reservations()"
+        );
+
+        // #3C: `sign_local_anti_zombie_sweep` MUST also reject signing if `batch` is in `Invalidating`
+        // state referencing `u_reserved` (which is reserved by `mb_active_res`).
+        let mut inv_batch = tiny_batch;
+        inv_batch.state = MeltBatchState::Invalidating;
+        inv_batch.invalidation_txid = Some(sweep_tx.txid());
+        inv_batch.invalidation_raw_tx_bytes = Some(sweep_tx.to_bytes());
+        inv_batch.invalidation_reserved_outpoints = vec![u_reserved.outpoint];
+        let wtx = nodes[0].storage.begin_write().unwrap();
+        FedStorage::write_melt_batch_in_wtx(&wtx, &inv_batch).unwrap();
+        wtx.commit().unwrap();
+        assert!(
+            matches!(
+                nodes[0].sign_local_anti_zombie_sweep("mb_tiny_az"),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "#3: sign_local_anti_zombie_sweep must reject extra input reserved by another active batch"
+        );
+        let _ = (all, fed_id);
+    }
+
+    #[test]
+    fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc,
+            TestDigestStarkVerifier,
+            None,
+        );
+        let all = [0usize, 1, 2, 3];
+        let fed_id = nodes[0].federation_id();
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+
+        let leader_and_follower = |nodes: &[FederationEngine<_, _>]| -> (usize, usize) {
+            let seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+            let lgid = nodes[0].expected_leader(seq, 0);
+            let lidx = (0..4)
+                .find(|&i| nodes[i].quorum().local_guardian_id() == Some(lgid))
+                .unwrap();
+            (lidx, (lidx + 1) % 4)
+        };
+
+        // --- #9: GovernanceCert replay protection across epochs <= max_epoch_seq ---
+        let rot_cert = GovernanceCert::sign_with_quorums(
+            fed_id,
+            GovernanceActionKind::ForceRotateTree,
+            GovernanceCert::payload_hash_force_rotate_tree(),
+            777,
+            100,
+            &[nodes[0].quorum(), nodes[1].quorum(), nodes[2].quorum()],
+        )
+        .unwrap();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::RotateTree {
+                force: true,
+                gov_cert: Some(rot_cert.clone()),
+            },
+        );
+        assert_eq!(nodes[0].info().unwrap().trees.active_tree_id, 1);
+
+        // Replaying the exact same committed GovernanceCert on the next epoch (<= 100) MUST fail!
+        let (lidx, fidx) = leader_and_follower(&nodes);
+        let replay_rot = nodes[lidx]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::RotateTree {
+                    force: true,
+                    gov_cert: Some(rot_cert),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx].handle_prepare(&replay_rot),
+                Err(FedError::InvalidRequest(_))
+            ),
+            "#9: replaying a committed ForceRotateTree GovernanceCert MUST be rejected"
+        );
+
+        let rfc_cert = GovernanceCert::sign_with_quorums(
+            fed_id,
+            GovernanceActionKind::ResetFastConfs,
+            GovernanceCert::payload_hash_reset_fast_confs(),
+            888,
+            100,
+            &[nodes[0].quorum(), nodes[1].quorum(), nodes[2].quorum()],
+        )
+        .unwrap();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ResetFastConfs {
+                gov_cert: rfc_cert.clone(),
+            },
+        );
+        let (lidx2, fidx2) = leader_and_follower(&nodes);
+        let replay_rfc = nodes[lidx2]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::ResetFastConfs { gov_cert: rfc_cert },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx2].handle_prepare(&replay_rfc),
+                Err(FedError::InvalidRequest(_))
+            ),
+            "#9: replaying a committed ResetFastConfs GovernanceCert MUST be rejected"
+        );
+        // Fresh nonce succeeds.
+        let fresh_rfc_cert = GovernanceCert::sign_with_quorums(
+            fed_id,
+            GovernanceActionKind::ResetFastConfs,
+            GovernanceCert::payload_hash_reset_fast_confs(),
+            889,
+            100,
+            &[nodes[0].quorum(), nodes[1].quorum(), nodes[2].quorum()],
+        )
+        .unwrap();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ResetFastConfs {
+                gov_cert: fresh_rfc_cert,
+            },
+        );
+
+        // --- #10: Deterministic Hot Pool cap guard in CreateMintQuote ---
+        let hot1_addr = {
+            let mut g = nodes[0].inner.lock().unwrap();
+            g.vault_keys
+                .derive_address(VaultTier::HotPayoutPool, 1)
+                .unwrap()
+                .address
+        };
+        let over_cap_amt = nodes[0].config().hot_signer_policy.hot_pool_cap_grains + 1;
+        assert!(over_cap_amt <= nodes[0].config().limits.max_mint_grains);
+        let (lidx3, fidx3) = leader_and_follower(&nodes);
+        let over_cap_prop = nodes[lidx3]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::CreateMintQuote {
+                    quote_id: "mq_over_hot_cap".into(),
+                    deposit_index: 1,
+                    amount_grains: over_cap_amt,
+                    created_unix: ts,
+                    expiry_unix: ts + nodes[0].config().mint_quote_ttl_secs,
+                    monitor_until_unix: ts
+                        + nodes[0].config().mint_quote_ttl_secs
+                        + nodes[0].config().l1_policy.late_deposit_monitor_secs,
+                    is_hot_address: true,
+                    address: hot1_addr.clone(),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx3].handle_prepare(&over_cap_prop),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "#10: CreateMintQuote with is_hot_address=true and amount > hot_pool_cap_grains MUST be rejected"
+        );
+
+        // --- #11: Deterministic quote TTL & monitor window bounds ---
+        let mint_bad_expiry = nodes[lidx3]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::CreateMintQuote {
+                    quote_id: "mq_inf_expiry".into(),
+                    deposit_index: 1,
+                    amount_grains: 50_000,
+                    created_unix: ts,
+                    expiry_unix: u64::MAX,
+                    monitor_until_unix: u64::MAX,
+                    is_hot_address: true,
+                    address: hot1_addr.clone(),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx3].handle_prepare(&mint_bad_expiry),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "#11: CreateMintQuote with expiry_unix = u64::MAX MUST be rejected"
+        );
+
+        let mint_bad_monitor = nodes[lidx3]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::CreateMintQuote {
+                    quote_id: "mq_inf_monitor".into(),
+                    deposit_index: 1,
+                    amount_grains: 50_000,
+                    created_unix: ts,
+                    expiry_unix: ts + nodes[0].config().mint_quote_ttl_secs,
+                    monitor_until_unix: u64::MAX,
+                    is_hot_address: true,
+                    address: hot1_addr.clone(),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx3].handle_prepare(&mint_bad_monitor),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "#11: CreateMintQuote with monitor_until_unix = u64::MAX MUST be rejected"
+        );
+
+        let mint_bad_created = nodes[lidx3]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::CreateMintQuote {
+                    quote_id: "mq_bad_created".into(),
+                    deposit_index: 1,
+                    amount_grains: 50_000,
+                    created_unix: ts + 1,
+                    expiry_unix: ts + 1 + nodes[0].config().mint_quote_ttl_secs,
+                    monitor_until_unix: ts + 1 + nodes[0].config().mint_quote_ttl_secs,
+                    is_hot_address: true,
+                    address: hot1_addr,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx3].handle_prepare(&mint_bad_created),
+                Err(FedError::InvalidRequest(_))
+            ),
+            "#11: CreateMintQuote with created_unix != state.epoch_timestamp MUST be rejected"
+        );
+
+        let rx_addr = format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &[0x21; 32]);
+        let melt_bad_expiry = nodes[lidx3]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::CreateMeltQuote {
+                    quote_id: "mlq_inf_expiry".into(),
+                    req: MeltQuoteRequest {
+                        address: rx_addr.clone(),
+                        amount_grains: 50_000,
+                        speed: MeltSpeed::Batched,
+                    },
+                    fee_reserve_grains: nodes[0].config().fees.min_melt_fee_reserve_grains,
+                    created_unix: ts,
+                    expiry_unix: u64::MAX,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx3].handle_prepare(&melt_bad_expiry),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "#11: CreateMeltQuote with expiry_unix = u64::MAX MUST be rejected"
+        );
+
+        let melt_bad_created = nodes[lidx3]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::CreateMeltQuote {
+                    quote_id: "mlq_bad_created".into(),
+                    req: MeltQuoteRequest {
+                        address: rx_addr,
+                        amount_grains: 50_000,
+                        speed: MeltSpeed::Batched,
+                    },
+                    fee_reserve_grains: nodes[0].config().fees.min_melt_fee_reserve_grains,
+                    created_unix: ts - 1,
+                    expiry_unix: ts - 1 + nodes[0].config().melt_quote_ttl_secs,
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[fidx3].handle_prepare(&melt_bad_created),
+                Err(FedError::InvalidRequest(_))
+            ),
+            "#11: CreateMeltQuote with created_unix != state.epoch_timestamp MUST be rejected"
+        );
+
+        // --- #5: Server-side verify_mint_quote_sigs vector cap ---
+        let mq_act = nodes[0]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .unwrap();
+        let (created_mq, _commit_qc) = match run_bft_round(&nodes, &all, 0, ts, mq_act) {
+            (BftActionOutcome::MintQuote(q), cqc) => (q, cqc),
+            other => panic!("expected MintQuote, got {other:?}"),
+        };
+        let mut valid_mq = nodes[0].get_mint_quote(&created_mq.quote_id).unwrap();
+        nodes[0].verify_mint_quote_sigs(&valid_mq).unwrap();
+        let extra = valid_mq.guardian_sigs[0].clone();
+        while valid_mq.guardian_sigs.len() <= nodes[0].quorum().guardians.len() {
+            valid_mq.guardian_sigs.push(extra.clone());
+        }
+        assert!(
+            matches!(
+                nodes[0].verify_mint_quote_sigs(&valid_mq),
+                Err(FedError::Quorum(_))
+            ),
+            "#5: verify_mint_quote_sigs must reject guardian_sigs.len() > guardians.len()"
+        );
     }
 }

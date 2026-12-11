@@ -52,6 +52,10 @@ pub const BFT_LOCK_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("B
 /// credited to two different mint quotes (C2 defense-in-depth).
 pub const CREDITED_DEPOSIT_OUTPOINTS_TABLE: TableDefinition<&[u8], &str> =
     TableDefinition::new("CREDITED_DEPOSIT_OUTPOINTS_TABLE");
+/// Tracks committed `GovernanceCert::digest()` -> `committed_epoch_seq` so an operator governance
+/// certificate can never be replayed on a subsequent epoch before `max_epoch_seq` (#9).
+pub const USED_GOV_CERTS_TABLE: TableDefinition<&[u8; 32], u64> =
+    TableDefinition::new("USED_GOV_CERTS_TABLE");
 
 const META_KEY_STATE: &str = "federation_state";
 const VAULT_KEY_HOT_SIGNER: &str = "signer:hot";
@@ -463,6 +467,9 @@ impl FedStorage {
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
                 .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let _ = wtx
+                .open_table(USED_GOV_CERTS_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
         }
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
@@ -1358,20 +1365,43 @@ impl FedStorage {
         Ok(guard.map(|g| g.value().to_string()))
     }
 
-    /// Check inside an open `WriteTransaction` whether `(txid, out_index)` is already credited (C2).
-    pub fn is_deposit_outpoint_credited_in_wtx(
+    /// Check whether a `GovernanceCert` digest has already been committed (#9 replay protection).
+    pub fn is_gov_cert_used(&self, cert_digest: &Hash32) -> FedResult<bool> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(USED_GOV_CERTS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(tbl
+            .get(cert_digest)
+            .map_err(|e| FedError::Storage(e.to_string()))?
+            .is_some())
+    }
+
+    /// Atomically record `cert_digest -> committed_epoch_seq` in `USED_GOV_CERTS_TABLE`,
+    /// rejecting any replay of a previously committed governance certificate (#9).
+    pub fn mark_gov_cert_used_in_wtx(
         wtx: &WriteTransaction,
-        txid: &Hash32,
-        out_index: u32,
-    ) -> FedResult<Option<String>> {
-        let tbl = wtx
-            .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
+        cert_digest: &Hash32,
+        committed_epoch_seq: u64,
+    ) -> FedResult<()> {
+        let mut tbl = wtx
+            .open_table(USED_GOV_CERTS_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        let key = Self::deposit_outpoint_key(txid, out_index);
-        let guard = tbl
-            .get(key.as_slice())
+        if tbl
+            .get(cert_digest)
+            .map_err(|e| FedError::Storage(e.to_string()))?
+            .is_some()
+        {
+            return Err(FedError::InvalidRequest(
+                "governance certificate already used".into(),
+            ));
+        }
+        tbl.insert(cert_digest, committed_epoch_seq)
             .map_err(|e| FedError::Storage(e.to_string()))?;
-        Ok(guard.map(|g| g.value().to_string()))
+        Ok(())
     }
 
     /// Atomically record credited L1 outpoints `(txid, out_index) -> quote_id` in
@@ -1783,17 +1813,18 @@ impl FedStorage {
             let tbl = wtx
                 .open_table(VAULT_UTXOS_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
-            for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            for item in tbl
+                .range("utxo:".."utxo;")
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
                 let (k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-                if k.value().starts_with("utxo:") {
-                    let mut rec: VaultUtxoRecord = serde_json::from_slice(v.value())
-                        .map_err(|e| FedError::Storage(format!("decode vault utxo: {e}")))?;
-                    if rec.reserved_by_batch.as_deref() == Some(batch_id) {
-                        rec.reserved_by_batch = None;
-                        let bytes = serde_json::to_vec(&rec)
-                            .map_err(|e| FedError::Storage(format!("encode vault utxo: {e}")))?;
-                        to_update.push((k.value().to_string(), bytes));
-                    }
+                let mut rec: VaultUtxoRecord = serde_json::from_slice(v.value())
+                    .map_err(|e| FedError::Storage(format!("decode vault utxo: {e}")))?;
+                if rec.reserved_by_batch.as_deref() == Some(batch_id) {
+                    rec.reserved_by_batch = None;
+                    let bytes = serde_json::to_vec(&rec)
+                        .map_err(|e| FedError::Storage(format!("encode vault utxo: {e}")))?;
+                    to_update.push((k.value().to_string(), bytes));
                 }
             }
         }
@@ -1818,13 +1849,14 @@ impl FedStorage {
             .open_table(VAULT_UTXOS_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         let mut out = Vec::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            if k.value().starts_with("utxo:") {
-                let rec: VaultUtxoRecord = serde_json::from_slice(v.value())
-                    .map_err(|e| FedError::Storage(format!("decode vault utxo: {e}")))?;
-                out.push(rec);
-            }
+        for item in tbl
+            .range("utxo:".."utxo;")
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            let (_k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let rec: VaultUtxoRecord = serde_json::from_slice(v.value())
+                .map_err(|e| FedError::Storage(format!("decode vault utxo: {e}")))?;
+            out.push(rec);
         }
         out.sort_by_key(|u| u.outpoint);
         Ok(out)
@@ -1874,13 +1906,14 @@ impl FedStorage {
             .open_table(VAULT_UTXOS_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         let mut out = Vec::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            if k.value().starts_with("transfer:") {
-                let t: StoredVaultTransfer = serde_json::from_slice(v.value())
-                    .map_err(|e| FedError::Storage(format!("decode vault transfer: {e}")))?;
-                out.push(t);
-            }
+        for item in tbl
+            .range("transfer:".."transfer;")
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            let (_k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let t: StoredVaultTransfer = serde_json::from_slice(v.value())
+                .map_err(|e| FedError::Storage(format!("decode vault transfer: {e}")))?;
+            out.push(t);
         }
         out.sort_by(|a, b| a.transfer_id.cmp(&b.transfer_id));
         Ok(out)
@@ -1932,13 +1965,14 @@ impl FedStorage {
             .open_table(VAULT_UTXOS_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
         let mut out = Vec::new();
-        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
-            let (k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
-            if k.value().starts_with("batch:") {
-                let b: StoredMeltBatch = serde_json::from_slice(v.value())
-                    .map_err(|e| FedError::Storage(format!("decode melt batch: {e}")))?;
-                out.push(b);
-            }
+        for item in tbl
+            .range("batch:".."batch;")
+            .map_err(|e| FedError::Storage(e.to_string()))?
+        {
+            let (_k, v) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let b: StoredMeltBatch = serde_json::from_slice(v.value())
+                .map_err(|e| FedError::Storage(format!("decode melt batch: {e}")))?;
+            out.push(b);
         }
         out.sort_by(|a, b| a.batch_id.cmp(&b.batch_id));
         Ok(out)

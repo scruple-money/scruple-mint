@@ -1782,3 +1782,199 @@ async fn wave2_c3_c7_h4_h5_m1_distributed_http_regressions() {
         let _ = node.shutdown_tx.send(true);
     }
 }
+
+#[tokio::test]
+async fn distributed_fast_conf_reorg_http_end_to_end() {
+    let tmp = tempfile::tempdir().unwrap();
+    let db_paths: Vec<PathBuf> = (1..=4)
+        .map(|i| tmp.path().join(format!("fast_reorg_g{i}.redb")))
+        .collect();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+
+    // Build a 4-server HTTP cluster with `fast_confirmations = Some(2)` (< `standard_confirmations = 6`).
+    let network = Network::Devnet;
+    let mut public_listeners = Vec::new();
+    let mut peer_listeners = Vec::new();
+    let mut public_urls = Vec::new();
+    let mut peer_urls_vec = Vec::new();
+    let mut peer_url_map = BTreeMap::new();
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let pub_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let peer_l = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+            .await
+            .unwrap();
+        let pub_url = format!("http://{}", pub_l.local_addr().unwrap());
+        let peer_url = format!("http://{}", peer_l.local_addr().unwrap());
+        peer_url_map.insert(gid, peer_url.clone());
+        public_listeners.push(pub_l);
+        peer_listeners.push(peer_l);
+        public_urls.push(pub_url);
+        peer_urls_vec.push(peer_url);
+    }
+    let mut bundles = Vec::with_capacity(4);
+    let mut secrets = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let (_cold_seed, secret, bundle) = generate_local_guardian_keys_from_seeds(
+            gid,
+            format!("guardian-{gid}"),
+            public_urls[idx].clone(),
+            peer_urls_vec[idx].clone(),
+            16,
+            16,
+            [gid.wrapping_add(10); 64],
+            [gid.wrapping_add(50); 64],
+            [gid.wrapping_add(90); 32],
+        )
+        .unwrap();
+        bundles.push(bundle);
+        secrets.push(secret);
+    }
+    let mut nodes = Vec::with_capacity(4);
+    for idx in 0..4usize {
+        let gid = (idx + 1) as u8;
+        let (descriptors, quorum, vault_keys) =
+            build_single_guardian_setup(network, 3, &bundles, &secrets[idx]).unwrap();
+        let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
+        cfg.l1_policy.fast_confirmations = Some(2);
+        cfg.l1_policy.standard_confirmations = 6;
+        cfg.l1_policy.fast_mint_max_grains = 100_000;
+        let storage = FedStorage::open(&db_paths[idx]).unwrap();
+        let engine = Arc::new(
+            FederationEngine::new(
+                cfg,
+                quorum,
+                vault_keys,
+                storage,
+                rpc.clone(),
+                TestDigestStarkVerifier,
+            )
+            .unwrap(),
+        );
+        let driver = Arc::new(
+            DistributedBftDriver::new(
+                Arc::clone(&engine),
+                peer_url_map.clone(),
+                Some(Duration::from_millis(800)),
+            )
+            .unwrap(),
+        );
+        let state = ApiState::new(
+            Arc::clone(&engine),
+            ApiConfig {
+                rate_limit: RateLimitConfig::permissive(),
+                ..ApiConfig::default()
+            },
+        )
+        .with_bft_driver(Arc::clone(&driver));
+        let (shutdown_tx, shutdown_rx) = watch::channel(false);
+        let pub_router = build_router(state);
+        let peer_router = build_peer_router(Arc::clone(&driver));
+        let pub_l = public_listeners.remove(0);
+        let peer_l = peer_listeners.remove(0);
+        let rx1 = shutdown_rx.clone();
+        tokio::spawn(async move {
+            let _ = serve_listener(pub_l, pub_router, rx1).await;
+        });
+        tokio::spawn(async move {
+            let _ = serve_listener(peer_l, peer_router, shutdown_rx).await;
+        });
+        nodes.push(LiveGuardianNode {
+            guardian_id: gid,
+            public_url: public_urls[idx].clone(),
+            peer_url: peer_urls_vec[idx].clone(),
+            db_path: db_paths[idx].clone(),
+            engine,
+            driver,
+            shutdown_tx,
+        });
+    }
+
+    let client = reqwest::Client::new();
+    let fast_confs = nodes[0]
+        .engine
+        .config()
+        .l1_policy
+        .fast_confirmations
+        .expect("fast confirmations enabled");
+    assert!(fast_confs < nodes[0].engine.config().l1_policy.standard_confirmations);
+
+    // 1. Unauthenticated GET /internal/v1/bft/fast-reorg-observations MUST return 401.
+    let unauth = client
+        .get(format!(
+            "{}/internal/v1/bft/fast-reorg-observations",
+            nodes[0].peer_url
+        ))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(unauth.status(), reqwest::StatusCode::UNAUTHORIZED);
+
+    // 2. Create fast-confirmed mint quote, pay with `fast_confs` confirmations, and mint eCash.
+    let fast_amt = 40_000u64.min(nodes[0].engine.config().l1_policy.fast_mint_max_grains);
+    let mq: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[1].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: fast_amt,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, fast_amt)]);
+    if fast_confs > 1 {
+        rpc.mine_empty_blocks(fast_confs - 1);
+    }
+
+    let rep = drive_deposits_as_leader(&nodes).await;
+    assert_eq!(rep.quotes_confirmed, 1);
+
+    let note_id = compute_note_id(&[0x7A; 32]);
+    let mint_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes[2].public_url))
+        .json(&MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: fast_amt,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id,
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(mint_resp.leaf_indices.len(), 1);
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+        assert!(!n.engine.is_fast_confirmations_paused().unwrap());
+    }
+
+    // 3. Simulate an L1 reorg orphaning the fast-confirmed deposit, then drive deposits on leader.
+    rpc.simulate_reorg((fast_confs as usize) + 1, fast_confs + 2);
+    let _ = drive_deposits_as_leader(&nodes).await;
+
+    // 4. All 4 nodes must converge on `fast_confirmations_paused == true`.
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+        assert!(
+            n.engine.is_fast_confirmations_paused().unwrap(),
+            "#1 HTTP E2E: fast_confirmations_paused must be true on guardian {} after reorg",
+            n.guardian_id
+        );
+    }
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}
