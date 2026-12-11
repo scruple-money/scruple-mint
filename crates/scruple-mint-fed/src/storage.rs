@@ -48,6 +48,10 @@ pub const VAULT_UTXOS_TABLE: TableDefinition<&str, &[u8]> =
 pub const FED_META_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("FED_META_TABLE");
 pub const BFT_LOG_TABLE: TableDefinition<u64, &[u8]> = TableDefinition::new("BFT_LOG_TABLE");
 pub const BFT_LOCK_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("BFT_LOCK_TABLE");
+/// Tracks `(l1_txid_32 || u32_le(out_index))` -> `quote_id` so no L1 deposit output can ever be
+/// credited to two different mint quotes (C2 defense-in-depth).
+pub const CREDITED_DEPOSIT_OUTPOINTS_TABLE: TableDefinition<&[u8], &str> =
+    TableDefinition::new("CREDITED_DEPOSIT_OUTPOINTS_TABLE");
 
 const META_KEY_STATE: &str = "federation_state";
 const VAULT_KEY_HOT_SIGNER: &str = "signer:hot";
@@ -177,6 +181,12 @@ pub struct StoredDepositQuote {
     pub issued_request_hash: Option<Hash32>,
     /// Cached `MintResponse` returned on identical retries after `ISSUED`.
     pub issued_response: Option<MintResponse>,
+    /// ML-DSA-65 quorum signatures attesting `(fed_id, quote_id, address, amount_grains, expiry_unix)` (C7).
+    #[serde(default)]
+    pub guardian_sigs: Vec<GuardianSignature>,
+    /// All L1 transaction IDs whose outputs were credited toward this deposit quote (H3 reorg safety).
+    #[serde(default)]
+    pub credited_l1_txids: Vec<Hash32>,
 }
 
 impl StoredDepositQuote {
@@ -192,6 +202,7 @@ impl StoredDepositQuote {
             expiry_unix: self.expiry_unix,
             monitor_until_unix: self.monitor_until_unix,
             l1_txid: self.l1_txid,
+            guardian_sigs: self.guardian_sigs.clone(),
         }
     }
 }
@@ -449,6 +460,9 @@ impl FedStorage {
                 .map_err(|e| FedError::Storage(e.to_string()))?;
             let _ = wtx
                 .open_table(BFT_LOCK_TABLE)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+            let _ = wtx
+                .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
                 .map_err(|e| FedError::Storage(e.to_string()))?;
         }
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
@@ -1078,6 +1092,13 @@ impl FedStorage {
         tree_id: u32,
         nullifiers: &[Hash32],
     ) -> FedResult<()> {
+        // C6 defense-in-depth: never treat nullifiers as unspent on a PRUNED sunset tree whose
+        // SPENT_NULLIFIERS_TABLE partition was already wiped!
+        let meta = Self::load_tree_meta_in_wtx(wtx, tree_id)?
+            .ok_or_else(|| FedError::NotFound(format!("merkle tree {tree_id}")))?;
+        if meta.state == TreeState::Pruned {
+            return Err(FedError::PrunedTree(tree_id));
+        }
         let spent = wtx
             .open_table(SPENT_NULLIFIERS_TABLE)
             .map_err(|e| FedError::Storage(e.to_string()))?;
@@ -1263,6 +1284,125 @@ impl FedStorage {
             out.push(q);
         }
         Ok(out)
+    }
+
+    /// Returns `true` if any persisted deposit quote in `FED_DEPOSITS_TABLE` already uses `addr_hash` (C2).
+    pub fn has_deposit_with_addr_hash(&self, addr_hash: &Hash32) -> FedResult<bool> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(FED_DEPOSITS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let q: StoredDepositQuote = serde_json::from_slice(val.value())
+                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+            if &q.addr_hash == addr_hash {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    /// Count currently active (unpaid & unexpired) mint quotes (H1 HD-pool exhaustion cap).
+    /// Counts both `Unpaid` and `SeenMempool` (pre-confirmation) so distributed BFT validation
+    /// remains 100% deterministic regardless of local mempool observation state.
+    pub fn count_active_unpaid_deposits(&self, now_unix: u64) -> FedResult<usize> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(FED_DEPOSITS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let mut count = 0usize;
+        for item in tbl.iter().map_err(|e| FedError::Storage(e.to_string()))? {
+            let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
+            let q: StoredDepositQuote = serde_json::from_slice(val.value())
+                .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
+            if matches!(q.state, MintQuoteState::Unpaid | MintQuoteState::SeenMempool)
+                && now_unix <= q.expiry_unix
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    }
+
+    fn deposit_outpoint_key(txid: &Hash32, out_index: u32) -> [u8; 36] {
+        let mut key = [0u8; 36];
+        key[..32].copy_from_slice(txid);
+        key[32..].copy_from_slice(&out_index.to_le_bytes());
+        key
+    }
+
+    /// Check whether L1 outpoint `(txid, out_index)` has already been credited to a mint quote (C2).
+    pub fn is_deposit_outpoint_credited(
+        &self,
+        txid: &Hash32,
+        out_index: u32,
+    ) -> FedResult<Option<String>> {
+        let rtx = self
+            .db
+            .begin_read()
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let tbl = rtx
+            .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let key = Self::deposit_outpoint_key(txid, out_index);
+        let guard = tbl
+            .get(key.as_slice())
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(guard.map(|g| g.value().to_string()))
+    }
+
+    /// Check inside an open `WriteTransaction` whether `(txid, out_index)` is already credited (C2).
+    pub fn is_deposit_outpoint_credited_in_wtx(
+        wtx: &WriteTransaction,
+        txid: &Hash32,
+        out_index: u32,
+    ) -> FedResult<Option<String>> {
+        let tbl = wtx
+            .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        let key = Self::deposit_outpoint_key(txid, out_index);
+        let guard = tbl
+            .get(key.as_slice())
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(guard.map(|g| g.value().to_string()))
+    }
+
+    /// Atomically record credited L1 outpoints `(txid, out_index) -> quote_id` in
+    /// `CREDITED_DEPOSIT_OUTPOINTS_TABLE`, rejecting any duplicate credit attempt (C2).
+    pub fn mark_deposit_outpoints_credited_in_wtx(
+        wtx: &WriteTransaction,
+        outpoints: &[(Hash32, u32)],
+        quote_id: &str,
+    ) -> FedResult<()> {
+        let mut tbl = wtx
+            .open_table(CREDITED_DEPOSIT_OUTPOINTS_TABLE)
+            .map_err(|e| FedError::Storage(e.to_string()))?;
+        for &(txid, out_index) in outpoints {
+            let key = Self::deposit_outpoint_key(&txid, out_index);
+            if let Some(existing) = tbl
+                .get(key.as_slice())
+                .map_err(|e| FedError::Storage(e.to_string()))?
+            {
+                if existing.value() != quote_id {
+                    return Err(FedError::Conflict(format!(
+                        "L1 deposit outpoint {}:{} already credited to quote {}",
+                        hex::encode(txid),
+                        out_index,
+                        existing.value()
+                    )));
+                }
+            }
+            tbl.insert(key.as_slice(), quote_id)
+                .map_err(|e| FedError::Storage(e.to_string()))?;
+        }
+        Ok(())
     }
 
     // --- Melts (`MELTS_TABLE`) ---

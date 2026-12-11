@@ -12,8 +12,9 @@ use std::collections::BTreeSet;
 use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{
-    blake3_domain, GuardianSignature, Hash32, MeltQuote, MeltQuoteRequest, MeltRequest,
-    MeltResponse, MintQuote, MintRequest, MintResponse, SwapRequest, SwapResponse, SIG_LEN,
+    blake3_domain, compute_mint_quote_attestation_digest, GuardianSignature, Hash32, MeltQuote,
+    MeltQuoteRequest, MeltRequest, MeltResponse, MintQuote, MintRequest, MintResponse, SwapRequest,
+    SwapResponse, SIG_LEN,
 };
 
 use crate::bft::{EpochAttestation, GuardianQuorum};
@@ -534,6 +535,10 @@ pub struct CommitVote {
     pub voter_id: u8,
     pub commit_sig: Vec<u8>,
     pub attestation_sig: Vec<u8>,
+    /// Optional ML-DSA-65 signature over `compute_mint_quote_attestation_digest` (populated on
+    /// `BftAction::CreateMintQuote` commits for C7 quorum-attested deposit addresses).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mint_quote_sig: Option<Vec<u8>>,
 }
 
 impl CommitVote {
@@ -634,6 +639,64 @@ impl CommitQc {
             )));
         }
         Ok(att_sigs)
+    }
+
+    /// Verify `>= M` distinct valid ML-DSA-65 [`MintQuote`] attestation signatures carried in
+    /// [`CommitVote::mint_quote_sig`] for a committed `BftAction::CreateMintQuote` (C7).
+    pub fn verify_and_extract_mint_quote_sigs(
+        &self,
+        quorum: &GuardianQuorum,
+        expected_fed_id: &Hash32,
+        quote_id: &str,
+        address: &str,
+        amount_grains: u64,
+        expiry_unix: u64,
+    ) -> FedResult<Vec<GuardianSignature>> {
+        if &self.federation_id != expected_fed_id {
+            return Err(FedError::Quorum(
+                "CommitQc federation_id mismatch for MintQuote attestation".into(),
+            ));
+        }
+        let mq_digest = compute_mint_quote_attestation_digest(
+            expected_fed_id,
+            quote_id,
+            address,
+            amount_grains,
+            expiry_unix,
+        );
+        let mut seen = BTreeSet::new();
+        let mut mq_sigs = Vec::with_capacity(quorum.threshold as usize);
+        for v in &self.votes {
+            let Some(sig) = &v.mint_quote_sig else {
+                continue;
+            };
+            if v.federation_id != self.federation_id
+                || v.epoch_seq != self.epoch_seq
+                || v.view != self.view
+                || v.proposal_hash != self.proposal_hash
+            {
+                continue;
+            }
+            if !seen.contains(&v.voter_id)
+                && quorum
+                    .verify_single_sig(v.voter_id, &mq_digest, sig)
+                    .is_ok()
+            {
+                seen.insert(v.voter_id);
+                mq_sigs.push(GuardianSignature {
+                    guardian_id: v.voter_id,
+                    signature: sig.clone(),
+                });
+            }
+        }
+        if mq_sigs.len() < quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "CommitQc has {} valid ML-DSA-65 MintQuote attestation sigs, need >= {}",
+                mq_sigs.len(),
+                quorum.threshold
+            )));
+        }
+        Ok(mq_sigs)
     }
 }
 

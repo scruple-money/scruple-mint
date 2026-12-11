@@ -12,17 +12,17 @@ use serde::{Deserialize, Serialize};
 
 use scruple_cash_core::{
     blake3_domain, compute_commitment, compute_federation_id, compute_melt_bind_digest_with_refund,
-    compute_spend_digest, compute_swap_bind_digest, format_address_bech32m,
-    parse_bech32m_for_network, validate_and_compute_mint_commitments, validate_federation_quorum,
-    validate_non_negative_amount, CheckStateRequest, CheckStateResponse, CustodyConfig,
-    CustodyMode, FederationInfo, FederationStatus, FeePolicy, GuardianDescriptor,
-    GuardianSignature, Hash32, L1Policy, MeltQuote, MeltQuoteRequest, MeltRequest, MeltResponse,
-    MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse, MerkleSubtreeResponse,
-    MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest, MintResponse, Network,
-    RestoreRequest, RestoreResponse, SwapRequest, SwapResponse, TreeState, TreesInfo,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DUST_FLOOR, MAX_CHECKSTATE_BATCH,
-    MAX_NOTE_AMOUNT_EXCLUSIVE, MAX_RESTORE_BATCH, MAX_STARK_PROOF_BYTES, MAX_SWAP_INPUTS,
-    MAX_SWAP_OUTPUTS, MAX_TREE_LEAVES, MIN_SWAP_INPUTS, SUITE_PQ_STARK_BLAKE3,
+    compute_mint_quote_attestation_digest, compute_spend_digest, compute_swap_bind_digest,
+    format_address_bech32m, parse_bech32m_for_network, validate_and_compute_mint_commitments,
+    validate_federation_quorum, validate_non_negative_amount, CheckStateRequest,
+    CheckStateResponse, CustodyConfig, CustodyMode, FederationInfo, FederationStatus, FeePolicy,
+    GuardianDescriptor, GuardianSignature, Hash32, L1Policy, MeltQuote, MeltQuoteRequest,
+    MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePathResponse, MerkleRootResponse,
+    MerkleSubtreeResponse, MintLimits, MintQuote, MintQuoteRequest, MintQuoteState, MintRequest,
+    MintResponse, Network, RestoreRequest, RestoreResponse, SwapRequest, SwapResponse, TreeState,
+    TreesInfo, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DUST_FLOOR,
+    MAX_CHECKSTATE_BATCH, MAX_NOTE_AMOUNT_EXCLUSIVE, MAX_RESTORE_BATCH, MAX_STARK_PROOF_BYTES,
+    MAX_SWAP_INPUTS, MAX_SWAP_OUTPUTS, MAX_TREE_LEAVES, MIN_SWAP_INPUTS, SUITE_PQ_STARK_BLAKE3,
     TREE_ROTATION_THRESHOLD_LEAVES,
 };
 
@@ -65,6 +65,9 @@ pub const MIN_MAINNET_MIGRATION_GRACE_SECS: u64 = 90 * 86_400;
 /// Default late-deposit monitoring window (30 days per SIP-0002 §6.2).
 pub const DEFAULT_LATE_DEPOSIT_MONITOR_SECS: u64 = 30 * 86_400;
 
+/// Default maximum number of concurrent active unpaid mint quotes (H1 HD-pool exhaustion cap).
+pub const DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES: usize = 128;
+
 /// Configuration for initializing a `FederationEngine`.
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
@@ -85,6 +88,7 @@ pub struct FederationConfig {
     pub max_tree_age_epochs: Option<u64>,
     pub max_clock_step_secs: u64,
     pub initial_epoch_timestamp: u64,
+    pub max_active_unpaid_mint_quotes: usize,
 }
 
 impl FederationConfig {
@@ -140,6 +144,7 @@ impl FederationConfig {
             max_tree_age_epochs: None,
             max_clock_step_secs: DEFAULT_MAX_CLOCK_STEP_SECS,
             initial_epoch_timestamp,
+            max_active_unpaid_mint_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES,
         }
     }
 
@@ -430,6 +435,241 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         &self.config
     }
 
+    /// Produce THIS guardian's single ML-DSA-65 attestation signature over a [`MintQuote`] (C7).
+    pub fn sign_mint_quote(&self, quote: &MintQuote) -> FedResult<GuardianSignature> {
+        let digest = compute_mint_quote_attestation_digest(
+            &self.federation_id,
+            &quote.quote_id,
+            &quote.address,
+            quote.amount_grains,
+            quote.expiry_unix,
+        );
+        self.quorum.sign_local_digest(&digest)
+    }
+
+    /// Sign a [`MintQuote`] with the local guardian quorum (or single local guardian in distributed
+    /// single-key mode) over [`compute_mint_quote_attestation_digest`] (C7).
+    pub fn attest_mint_quote(&self, quote: &MintQuote) -> FedResult<Vec<GuardianSignature>> {
+        let digest = compute_mint_quote_attestation_digest(
+            &self.federation_id,
+            &quote.quote_id,
+            &quote.address,
+            quote.amount_grains,
+            quote.expiry_unix,
+        );
+        if self.quorum.is_distributed_single_key() {
+            Ok(vec![self.quorum.sign_local_digest(&digest)?])
+        } else {
+            self.quorum.sign_quorum_digest(&digest)
+        }
+    }
+
+    /// Verify that a [`MintQuote`] carries `>= M` distinct valid ML-DSA-65 guardian signatures
+    /// over [`compute_mint_quote_attestation_digest`] (C7).
+    pub fn verify_mint_quote_sigs(&self, quote: &MintQuote) -> FedResult<()> {
+        let digest = compute_mint_quote_attestation_digest(
+            &self.federation_id,
+            &quote.quote_id,
+            &quote.address,
+            quote.amount_grains,
+            quote.expiry_unix,
+        );
+        let mut seen = BTreeSet::new();
+        for gs in &quote.guardian_sigs {
+            if !seen.contains(&gs.guardian_id)
+                && self
+                    .quorum
+                    .verify_single_sig(gs.guardian_id, &digest, &gs.signature)
+                    .is_ok()
+            {
+                seen.insert(gs.guardian_id);
+            }
+        }
+        if seen.len() < self.quorum.threshold as usize {
+            return Err(FedError::Quorum(format!(
+                "MintQuote {} has {} valid ML-DSA-65 sigs, need >= {}",
+                quote.quote_id,
+                seen.len(),
+                self.quorum.threshold
+            )));
+        }
+        Ok(())
+    }
+
+    /// Attach verified `>= M` ML-DSA-65 quorum signatures to a persisted [`MintQuote`] (C7).
+    pub fn attach_mint_quote_sigs(
+        &self,
+        quote_id: &str,
+        sigs: Vec<GuardianSignature>,
+    ) -> FedResult<MintQuote> {
+        let _guard = self.inner.lock().unwrap();
+        let mut q = self
+            .storage
+            .load_deposit(quote_id)?
+            .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+        let mut pub_q = q.to_public();
+        pub_q.guardian_sigs = sigs.clone();
+        self.verify_mint_quote_sigs(&pub_q)?;
+        q.guardian_sigs = sigs;
+        let wtx = self.storage.begin_write()?;
+        FedStorage::write_deposit_in_wtx(&wtx, &q)?;
+        wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
+        Ok(q.to_public())
+    }
+
+    /// Authoritatively reconstruct all active UTXO reservations from persisted melt batches
+    /// (`Broadcasting | Broadcast | Invalidating`) and active vault transfers
+    /// (`PendingExport | Broadcasting | Broadcast`) so an L1 reorg can NEVER drop a reservation
+    /// after a confirming spend briefly removes an outpoint from `VAULT_UTXOS_TABLE` (C5).
+    fn active_utxo_reservations(&self) -> FedResult<BTreeMap<OutPoint, String>> {
+        let mut reserved = BTreeMap::new();
+        for batch in self.storage.list_melt_batches()? {
+            if matches!(
+                batch.state,
+                MeltBatchState::Broadcasting
+                    | MeltBatchState::Broadcast
+                    | MeltBatchState::Invalidating
+            ) {
+                for inp in &batch.spent_inputs {
+                    reserved
+                        .entry(inp.outpoint)
+                        .or_insert_with(|| batch.batch_id.clone());
+                }
+                for op in &batch.invalidation_reserved_outpoints {
+                    reserved
+                        .entry(*op)
+                        .or_insert_with(|| batch.batch_id.clone());
+                }
+            }
+        }
+        for vt in self.storage.list_vault_transfers()? {
+            if matches!(
+                vt.state,
+                VaultTransferState::PendingExport
+                    | VaultTransferState::Broadcasting
+                    | VaultTransferState::Broadcast
+            ) {
+                for op in &vt.reserved_outpoints {
+                    reserved
+                        .entry(*op)
+                        .or_insert_with(|| vt.transfer_id.clone());
+                }
+            }
+        }
+        Ok(reserved)
+    }
+
+    /// Collect all federation-originated L1 transaction IDs (melt batches, RBF replacements,
+    /// anti-zombie sweeps, and optionally vault transfers) so vault change/sweep/refill outputs
+    /// can NEVER be mis-credited as external user deposits (C2).
+    fn federation_originated_txids(&self, include_vault_transfers: bool) -> FedResult<BTreeSet<Hash32>> {
+        let mut txids = BTreeSet::new();
+        for batch in self.storage.list_melt_batches()? {
+            txids.insert(batch.l1_txid);
+            if let Some(rbf) = batch.pending_rbf_txid {
+                txids.insert(rbf);
+            }
+            if let Some(inv) = batch.invalidation_txid {
+                txids.insert(inv);
+            }
+        }
+        if include_vault_transfers {
+            for vt in self.storage.list_vault_transfers()? {
+                if let Some(txid) = vt.l1_txid {
+                    txids.insert(txid);
+                }
+            }
+        }
+        Ok(txids)
+    }
+
+    /// Compute total eCash liabilities (`payout + fee_reserve + fee`) for active unfinalized melt
+    /// batches (`Broadcasting | Broadcast | Invalidating`) whose L1 tx is verified `confirmed`
+    /// (`>= 1` confirmation) on THIS guardian's local L1 RPC, whose spent inputs are already absent
+    /// from `utxos`, and whose melts' nullifiers are locked in `PENDING_NULLIFIERS_TABLE` (H2).
+    fn inflight_mined_melt_liabilities(&self, utxos: &[VaultUtxoRecord]) -> FedResult<u64> {
+        let batches = self.storage.list_melt_batches()?;
+        let live_outpoints: BTreeSet<OutPoint> = utxos.iter().map(|u| u.outpoint).collect();
+        let mut total_liabilities = 0u64;
+
+        for batch in batches {
+            if !matches!(
+                batch.state,
+                MeltBatchState::Broadcasting
+                    | MeltBatchState::Broadcast
+                    | MeltBatchState::Invalidating
+            ) {
+                continue;
+            }
+            if batch.spent_inputs.is_empty() {
+                continue;
+            }
+            // Only credit inflight mined melt liabilities if ALL of the batch's spent inputs have
+            // already dropped out of `utxos` (prevents double-counting input UTXO + liability).
+            if batch
+                .spent_inputs
+                .iter()
+                .any(|inp| live_outpoints.contains(&inp.outpoint))
+            {
+                continue;
+            }
+
+            // Independently verify on local L1 RPC that the batch tx (or its pending RBF tx) is
+            // currently mined (`status == "confirmed"` and `confirmations >= 1`).
+            let tx_confirmed_on_l1 = match self.rpc.get_tx(&batch.l1_txid) {
+                Ok(Some(info)) if info.status == "confirmed" && info.confirmations >= 1 => true,
+                _ => match batch.pending_rbf_txid {
+                    Some(rbf_txid) => matches!(
+                        self.rpc.get_tx(&rbf_txid),
+                        Ok(Some(info)) if info.status == "confirmed" && info.confirmations >= 1
+                    ),
+                    None => false,
+                },
+            };
+            if !tx_confirmed_on_l1 {
+                continue;
+            }
+
+            // Sum `payout + fee_reserve + fee` ONLY if EVERY melt in the batch still has all of
+            // its nullifiers locked in `PENDING_NULLIFIERS_TABLE`.
+            let mut batch_liability = 0u64;
+            let mut all_locked = !batch.quote_ids.is_empty();
+            for qid in &batch.quote_ids {
+                let Some(m) = self.storage.load_melt(qid)? else {
+                    all_locked = false;
+                    break;
+                };
+                if m.batch_id.as_deref() != Some(batch.batch_id.as_str())
+                    || matches!(m.state, MeltState::Confirmed | MeltState::Refunded)
+                {
+                    all_locked = false;
+                    break;
+                }
+                let Some(in_tree) = m.in_tree_id else {
+                    all_locked = false;
+                    break;
+                };
+                if !self.storage.all_nullifiers_pending_for_quote(
+                    in_tree,
+                    &m.nullifiers,
+                    &m.quote_id,
+                )? {
+                    all_locked = false;
+                    break;
+                }
+                batch_liability = batch_liability
+                    .saturating_add(m.payout_amount_grains)
+                    .saturating_add(m.fee_reserve_grains)
+                    .saturating_add(m.fee_grains);
+            }
+            if all_locked {
+                total_liabilities = total_liabilities.saturating_add(batch_liability);
+            }
+        }
+
+        Ok(total_liabilities)
+    }
+
     fn attest_epoch_for_read(
         &self,
         state: &StoredFederationState,
@@ -652,6 +892,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             )));
         }
 
+        if self.config.max_active_unpaid_mint_quotes > 0 {
+            let active_unpaid = self
+                .storage
+                .count_active_unpaid_deposits(state.epoch_timestamp)?;
+            if active_unpaid >= self.config.max_active_unpaid_mint_quotes {
+                return Err(FedError::PolicyViolation(format!(
+                    "active unpaid mint quote cap reached ({active_unpaid}/{})",
+                    self.config.max_active_unpaid_mint_quotes
+                )));
+            }
+        }
+
         let utxos = self.storage.list_vault_utxos()?;
         let hot_balance: u64 = utxos
             .iter()
@@ -663,21 +915,27 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             hot_balance,
             req.amount_grains,
             &self.config.hot_signer_policy,
-            state.next_cold_index,
-        );
+            state.next_cold_index.max(1),
+        )?;
         let deriv_index = match tier {
             VaultTier::ColdReserve => {
-                let idx = state.next_cold_index;
-                state.next_cold_index = state.next_cold_index.saturating_add(1);
+                let idx = state.next_cold_index.max(1);
+                state.next_cold_index = idx.saturating_add(1);
                 idx
             }
             VaultTier::HotPayoutPool => {
-                let idx = state.next_hot_index;
-                state.next_hot_index = state.next_hot_index.saturating_add(1);
+                let idx = state.next_hot_index.max(1);
+                state.next_hot_index = idx.saturating_add(1);
                 idx
             }
         };
         let derived = guard.vault_keys.derive_address(tier, deriv_index)?;
+        if self.storage.has_deposit_with_addr_hash(&derived.addr_hash)? {
+            return Err(FedError::Conflict(format!(
+                "vault address {} at ({tier:?}, {deriv_index}) already assigned to a deposit quote",
+                derived.address
+            )));
+        }
         let seq = state.next_quote_seq;
         state.next_quote_seq += 1;
         let quote_id = format!("mq_{seq:016x}");
@@ -699,6 +957,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             _ => (self.config.l1_policy.standard_confirmations, false),
         };
 
+        let mq_digest = compute_mint_quote_attestation_digest(
+            &self.federation_id,
+            &quote_id,
+            &derived.address,
+            req.amount_grains,
+            expiry_unix,
+        );
+        let guardian_sigs = if self.quorum.is_distributed_single_key() {
+            vec![self.quorum.sign_local_digest(&mq_digest)?]
+        } else {
+            self.quorum.sign_quorum_digest(&mq_digest)?
+        };
+
         let stored = StoredDepositQuote {
             quote_id,
             tier,
@@ -718,6 +989,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             fast_reorg_absorbed: false,
             issued_request_hash: None,
             issued_response: None,
+            guardian_sigs,
+            credited_l1_txids: Vec::new(),
         };
 
         let wtx = self.storage.begin_write()?;
@@ -1023,6 +1296,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         )?;
 
         let wtx = self.storage.begin_write()?;
+        // C6: Re-verify in_tree_id is NOT Pruned and anchor_root is still valid under lock + wtx!
+        let in_meta_locked = FedStorage::load_tree_meta_in_wtx(&wtx, req.in_tree_id)?
+            .ok_or_else(|| FedError::NotFound(format!("in_tree_id {}", req.in_tree_id)))?;
+        if in_meta_locked.state == TreeState::Pruned {
+            return Err(FedError::PrunedTree(req.in_tree_id));
+        }
+        if !in_meta_locked.is_valid_anchor_root(&req.anchor_root) {
+            return Err(FedError::InvalidAnchorRoot(req.in_tree_id));
+        }
         FedStorage::ensure_nullifiers_unspent_in_wtx(&wtx, req.in_tree_id, &req.nullifiers)?;
 
         state.epoch_id += 1;
@@ -1328,6 +1610,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if state.epoch_timestamp > quote.expiry_unix {
             return Err(FedError::QuoteExpired);
         }
+        // C6: Re-verify out_tree_id == active_tree_id under lock in case a rotation occurred off-lock.
+        if req.out_tree_id != state.active_tree_id {
+            return Err(FedError::Conflict(format!(
+                "active_tree_id rotated to {} during melt verification; retry against new active tree",
+                state.active_tree_id
+            )));
+        }
 
         // Verify any P2PK/HTLC input locks strictly against BFT consensus `epoch_timestamp`.
         verify_input_locks(
@@ -1366,6 +1655,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .ok_or_else(|| FedError::Storage("missing active tree meta".into()))?;
 
         let wtx = self.storage.begin_write()?;
+        // C6: Re-verify in_tree_id is NOT Pruned and anchor_root is still valid under lock + wtx!
+        let in_meta_locked = FedStorage::load_tree_meta_in_wtx(&wtx, req.in_tree_id)?
+            .ok_or_else(|| FedError::NotFound(format!("in_tree_id {}", req.in_tree_id)))?;
+        if in_meta_locked.state == TreeState::Pruned {
+            return Err(FedError::PrunedTree(req.in_tree_id));
+        }
+        if !in_meta_locked.is_valid_anchor_root(&req.anchor_root) {
+            return Err(FedError::InvalidAnchorRoot(req.in_tree_id));
+        }
         FedStorage::ensure_nullifiers_unspent_in_wtx(&wtx, req.in_tree_id, &req.nullifiers)?;
         // Lock nullifiers strictly in PENDING_NULLIFIERS_TABLE (NOT SPENT!).
         FedStorage::lock_nullifiers_pending_in_wtx(
@@ -1497,12 +1795,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let dsproofs = self.rpc.dsproofs()?;
         let ds_txids: BTreeSet<String> = dsproofs.iter().map(|d| d.original_txid.clone()).collect();
 
-        // 1. Sync Cold & Hot vault UTXOs from L1 (preserving existing batch reservations).
+        // 1. Sync Cold & Hot vault UTXOs from L1 (authoritatively preserving active batch &
+        //    vault-transfer reservations even across L1 reorgs, C5).
         let existing_utxos = self.storage.list_vault_utxos()?;
-        let existing_reservations: BTreeMap<OutPoint, Option<String>> = existing_utxos
-            .iter()
-            .map(|u| (u.outpoint, u.reserved_by_batch.clone()))
-            .collect();
+        let active_reservations = self.active_utxo_reservations()?;
         let tracked_hashes = guard.vault_keys.tracked_addr_hashes(None);
         let l1_utxos = self.rpc.utxos(&tracked_hashes)?;
 
@@ -1510,10 +1806,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut new_outpoints = BTreeSet::new();
         for su in l1_utxos {
             if let Some(derived) = guard.vault_keys.lookup_by_hash(&su.utxo.output.addr_hash) {
-                let reserved = existing_reservations
-                    .get(&su.outpoint)
-                    .cloned()
-                    .unwrap_or(None);
+                let reserved = active_reservations.get(&su.outpoint).cloned();
                 match derived.tier {
                     VaultTier::ColdReserve => {
                         report.cold_vault_balance_grains = report
@@ -1553,39 +1846,53 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         // 2. Sync deposit quotes (including 30-day late-deposit re-opening & fast-conf reorg check).
         let deposits = self.storage.list_all_deposits()?;
+        let fed_txids = self.federation_originated_txids(true)?;
         let now = state.epoch_timestamp;
         let std_confs = self.config.l1_policy.standard_confirmations;
         let mut deposit_updates = Vec::new();
+        let mut credited_outpoints_to_mark: Vec<(String, Vec<(Hash32, u32)>)> = Vec::new();
+        let mut newly_claimed_outpoints: BTreeSet<(Hash32, u32)> = BTreeSet::new();
         let mut state_dirty = false;
         let mut signer_dirty = false;
 
         for mut q in deposits {
-            // Fast-conf reorg safety check on already-ISSUED fast-confirmed quotes (§8.6).
+            // Fast-conf reorg safety check on already-ISSUED fast-confirmed quotes (§8.6, H3).
             if q.state == MintQuoteState::Issued
                 && q.used_fast_confirmations
                 && !q.fast_reorg_absorbed
             {
-                if let Some(txid) = q.l1_txid {
+                let mut txids_to_check = q.credited_l1_txids.clone();
+                if let Some(primary) = q.l1_txid {
+                    if !txids_to_check.contains(&primary) {
+                        txids_to_check.push(primary);
+                    }
+                }
+                let mut orphaned = false;
+                for txid in txids_to_check {
                     let tx_info = self.rpc.get_tx(&txid)?;
-                    let orphaned = match &tx_info {
+                    let tx_orphaned = match &tx_info {
                         None => true,
                         Some(ti) => ti.double_spend_detected || ds_txids.contains(&ti.txid),
                     };
-                    if orphaned {
-                        state.fast_confirmations_paused = true;
-                        state_dirty = true;
-                        if q.credited_grains <= state.fee_reserve_grains {
-                            state.fee_reserve_grains -= q.credited_grains;
-                            q.fast_reorg_absorbed = true;
-                            report.fast_reorgs_absorbed += 1;
-                            deposit_updates.push(q);
-                        } else {
-                            let _ = guard.hot_signer.trip(format!(
-                                "fast-conf reorg loss ({}) exceeds fee_reserve_grains ({})",
-                                q.credited_grains, state.fee_reserve_grains
-                            ));
-                            signer_dirty = true;
-                        }
+                    if tx_orphaned {
+                        orphaned = true;
+                        break;
+                    }
+                }
+                if orphaned {
+                    state.fast_confirmations_paused = true;
+                    state_dirty = true;
+                    if q.credited_grains <= state.fee_reserve_grains {
+                        state.fee_reserve_grains -= q.credited_grains;
+                        q.fast_reorg_absorbed = true;
+                        report.fast_reorgs_absorbed += 1;
+                        deposit_updates.push(q);
+                    } else {
+                        let _ = guard.hot_signer.trip(format!(
+                            "fast-conf reorg loss ({}) exceeds fee_reserve_grains ({})",
+                            q.credited_grains, state.fee_reserve_grains
+                        ));
+                        signer_dirty = true;
                     }
                 }
                 continue;
@@ -1603,11 +1910,63 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
             let history = self.rpc.address_history(&[q.addr_hash], true, 64, 0)?;
             let addr_hex = hex::encode(q.addr_hash);
-            // Late deposits arriving after expiry require standard_confirmations.
-            let needed = if q.state == MintQuoteState::Expired || state.fast_confirmations_paused {
+            // Late deposits arriving after expiry require standard_confirmations (H3).
+            let base_needed = if q.state == MintQuoteState::Expired
+                || now > q.expiry_unix
+                || state.fast_confirmations_paused
+            {
                 std_confs
             } else {
                 q.required_confirmations
+            };
+
+            // Collect candidate non-federation, uncredited outputs paying `q.addr_hash` (C2).
+            let mut candidate_entries: Vec<(Hash32, u64, u64, bool, Vec<u32>)> = Vec::new();
+            let mut fast_candidate_sum: u64 = 0;
+            for entry in &history {
+                let Ok(raw_txid) = hex::decode(&entry.txid) else {
+                    continue;
+                };
+                let Ok(txid) = Hash32::try_from(raw_txid) else {
+                    continue;
+                };
+                // C2: Never credit federation-originated melt/sweep/transfer txs as user deposits.
+                if fed_txids.contains(&txid) {
+                    continue;
+                }
+                let mut received: u64 = 0;
+                let mut out_indices: Vec<u32> = Vec::new();
+                for o in &entry.wallet_outputs {
+                    if o.addr_hash != addr_hex {
+                        continue;
+                    }
+                    if newly_claimed_outpoints.contains(&(txid, o.out_index))
+                        || self
+                            .storage
+                            .is_deposit_outpoint_credited(&txid, o.out_index)?
+                            .is_some()
+                    {
+                        continue;
+                    }
+                    received = received.saturating_add(o.amount);
+                    out_indices.push(o.out_index);
+                }
+                if received == 0 {
+                    continue;
+                }
+                let has_ds = ds_txids.contains(&entry.txid);
+                if entry.confirmations >= base_needed {
+                    fast_candidate_sum = fast_candidate_sum.saturating_add(received);
+                }
+                candidate_entries.push((txid, received, entry.confirmations, has_ds, out_indices));
+            }
+
+            // H3: Enforce `standard_confirmations` whenever the actual deposited amount exceeds
+            // `fast_mint_max_grains` (prevents bypassing fast-mint cap via overpaid small quotes!).
+            let needed = if fast_candidate_sum > self.config.l1_policy.fast_mint_max_grains {
+                std_confs
+            } else {
+                base_needed
             };
 
             // Sum ALL confirmed outputs (>= needed confs) paying `q.addr_hash` so double-paying a
@@ -1615,45 +1974,37 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             let mut ready_amount: u64 = 0;
             let mut ready_min_confs: Option<u64> = None;
             let mut ready_primary_txid: Option<(Hash32, u64)> = None; // (txid, confs)
+            let mut ready_outpoints: Vec<(Hash32, u32)> = Vec::new();
+            let mut ready_txids: Vec<Hash32> = Vec::new();
             let mut best_pending_confirmed: Option<(Hash32, u64, u64)> = None; // (txid, amount, confs)
             let mut best_mempool: Option<(Hash32, u64, bool)> = None; // (txid, amount, ds)
 
-            for entry in &history {
-                let received: u64 = entry
-                    .wallet_outputs
-                    .iter()
-                    .filter(|o| o.addr_hash == addr_hex)
-                    .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
-                    .unwrap_or(u64::MAX);
-                if received == 0 {
-                    continue;
-                }
-                let Ok(raw_txid) = hex::decode(&entry.txid) else {
-                    continue;
-                };
-                let Ok(txid) = Hash32::try_from(raw_txid) else {
-                    continue;
-                };
-                let has_ds = ds_txids.contains(&entry.txid);
-                if entry.confirmations >= needed {
+            for (txid, received, confs, has_ds, out_indices) in candidate_entries {
+                if confs >= needed {
                     ready_amount = ready_amount.saturating_add(received);
                     ready_min_confs = Some(
                         ready_min_confs
-                            .map(|c| c.min(entry.confirmations))
-                            .unwrap_or(entry.confirmations),
+                            .map(|c| c.min(confs))
+                            .unwrap_or(confs),
                     );
                     let replace = ready_primary_txid
-                        .map(|(_, c)| entry.confirmations > c)
+                        .map(|(_, c)| confs > c)
                         .unwrap_or(true);
                     if replace {
-                        ready_primary_txid = Some((txid, entry.confirmations));
+                        ready_primary_txid = Some((txid, confs));
                     }
-                } else if entry.confirmations > 0 {
+                    if !ready_txids.contains(&txid) {
+                        ready_txids.push(txid);
+                    }
+                    for oi in out_indices {
+                        ready_outpoints.push((txid, oi));
+                    }
+                } else if confs > 0 {
                     let replace = best_pending_confirmed
-                        .map(|(_, _, c)| entry.confirmations > c)
+                        .map(|(_, _, c)| confs > c)
                         .unwrap_or(true);
                     if replace {
-                        best_pending_confirmed = Some((txid, received, entry.confirmations));
+                        best_pending_confirmed = Some((txid, received, confs));
                     }
                 } else {
                     best_mempool = Some((txid, received, has_ds));
@@ -1674,6 +2025,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     let was_expired = q.state == MintQuoteState::Expired;
                     q.state = MintQuoteState::Paid;
                     q.credited_grains = ready_amount;
+                    q.used_fast_confirmations = needed < std_confs;
+                    q.credited_l1_txids = ready_txids;
+                    for &op in &ready_outpoints {
+                        newly_claimed_outpoints.insert(op);
+                    }
+                    credited_outpoints_to_mark.push((q.quote_id.clone(), ready_outpoints));
                     if was_expired {
                         report.late_deposits_reopened += 1;
                     }
@@ -1750,6 +2107,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
         if !deposit_updates.is_empty() || state_dirty || signer_dirty {
             let wtx = self.storage.begin_write()?;
+            for (qid, outpoints) in &credited_outpoints_to_mark {
+                FedStorage::mark_deposit_outpoints_credited_in_wtx(&wtx, outpoints, qid)?;
+            }
             for q in &deposit_updates {
                 FedStorage::write_deposit_in_wtx(&wtx, q)?;
             }
@@ -2188,17 +2548,21 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             });
         }
 
-        let change_idx = state.next_hot_index;
+        // C2 + H1: Always return melt batch change to reserved Hot Payout Pool index 0
+        // (strictly decoupled from user deposit quotes starting at index 1).
         let change_addr = guard
             .vault_keys
-            .derive_address(VaultTier::HotPayoutPool, change_idx)?;
+            .derive_address(VaultTier::HotPayoutPool, 0)?;
 
+        let inflight_mined_melt_liabilities_grains =
+            self.inflight_mined_melt_liabilities(&all_utxos)?;
         let conservation = ConservationInputs {
             confirmed_cold_utxos_grains: confirmed_cold_grains,
             confirmed_hot_utxos_grains: confirmed_hot_grains,
             total_minted_grains: state.total_minted_grains,
             total_confirmed_melted_grains: state.total_confirmed_melted_grains,
             total_swap_fees_grains: state.total_swap_fees_grains,
+            inflight_mined_melt_liabilities_grains,
         };
 
         let EngineMutable {
@@ -2230,7 +2594,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         // signed `raw_tx_bytes` + `l1_txid` to `redb` BEFORE calling `self.rpc.submit_tx`!
         let batch_seq = state.next_batch_seq;
         state.next_batch_seq += 1;
-        state.next_hot_index = state.next_hot_index.saturating_add(1);
         let batch_id = format!("mb_{batch_seq:016x}");
 
         let change_out_index =
@@ -2433,12 +2796,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
         let utxos = self.storage.list_vault_utxos()?;
+        // C2 + H1: Use reserved index 0 for internal Cold <-> Hot refill destinations so refills
+        // never exhaust deposit HD slots or collide with user deposit quote addresses.
         let hot_target = guard
             .vault_keys
-            .derive_address(VaultTier::HotPayoutPool, state.next_hot_index)?;
+            .derive_address(VaultTier::HotPayoutPool, 0)?;
         let cold_change = guard
             .vault_keys
-            .derive_address(VaultTier::ColdReserve, state.next_cold_index)?;
+            .derive_address(VaultTier::ColdReserve, 0)?;
 
         let export = export_cold_to_hot_refill(
             self.config.network,
@@ -2471,11 +2836,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             created_epoch_ts: state.epoch_timestamp,
             expiry_epoch_ts: state.epoch_timestamp.saturating_add(86_400),
         };
-
-        state.next_hot_index = state.next_hot_index.saturating_add(1);
-        if export.cold_change_address.is_some() {
-            state.next_cold_index = state.next_cold_index.saturating_add(1);
-        }
 
         let wtx = self.storage.begin_write()?;
         FedStorage::write_vault_transfer_in_wtx(&wtx, &transfer)?;
@@ -2529,7 +2889,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         let utxos = self.storage.list_vault_utxos()?;
-        Ok(Self::build_solvency_snapshot(&guard, &state, &utxos))
+        let inflight_liabilities = self.inflight_mined_melt_liabilities(&utxos)?;
+        Ok(Self::build_solvency_snapshot(
+            &guard,
+            &state,
+            &utxos,
+            inflight_liabilities,
+        ))
     }
 
     /// Return a complete public proof-of-reserves snapshot including solvency accounting,
@@ -2538,7 +2904,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         let utxos = self.storage.list_vault_utxos()?;
-        let solvency = Self::build_solvency_snapshot(&guard, &state, &utxos);
+        let inflight_liabilities = self.inflight_mined_melt_liabilities(&utxos)?;
+        let solvency = Self::build_solvency_snapshot(&guard, &state, &utxos, inflight_liabilities);
 
         let active_meta = self.storage.load_tree_meta(state.active_tree_id)?;
         let (active_tree_leaf_count, active_tree_root) = match active_meta {
@@ -2650,6 +3017,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         guard: &EngineMutable,
         state: &StoredFederationState,
         utxos: &[VaultUtxoRecord],
+        inflight_mined_melt_liabilities_grains: u64,
     ) -> SolvencySnapshot {
         let confirmed_cold_utxos_grains: u64 = utxos
             .iter()
@@ -2667,6 +3035,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             total_minted_grains: state.total_minted_grains,
             total_confirmed_melted_grains: state.total_confirmed_melted_grains,
             total_swap_fees_grains: state.total_swap_fees_grains,
+            inflight_mined_melt_liabilities_grains,
         };
         SolvencySnapshot {
             confirmed_cold_utxos_grains,
@@ -2783,10 +3152,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let guard = self.inner.lock().unwrap();
         let state = self.load_state()?;
         let existing_utxos = self.storage.list_vault_utxos()?;
-        let existing_reservations: BTreeMap<OutPoint, Option<String>> = existing_utxos
-            .iter()
-            .map(|u| (u.outpoint, u.reserved_by_batch.clone()))
-            .collect();
+        // C5: Authoritatively preserve reservations from active melt batches & vault transfers
+        // so L1 reorgs can never drop a reservation after a confirming spend briefly removes it.
+        let active_reservations = self.active_utxo_reservations()?;
 
         let mut cold_balance = 0u64;
         let mut hot_balance = 0u64;
@@ -2797,10 +3165,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut confirmed_by_addr: BTreeMap<Hash32, (u64, u64, Hash32)> = BTreeMap::new();
         for su in l1_utxos {
             if let Some(derived) = guard.vault_keys.lookup_by_hash(&su.utxo.output.addr_hash) {
-                let reserved = existing_reservations
-                    .get(&su.outpoint)
-                    .cloned()
-                    .unwrap_or(None);
+                let reserved = active_reservations.get(&su.outpoint).cloned();
                 match derived.tier {
                     VaultTier::ColdReserve => {
                         cold_balance = cold_balance.saturating_add(su.utxo.output.amount);
@@ -2894,6 +3259,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 self.config.limits.max_mint_grains
             )));
         }
+        if self.config.max_active_unpaid_mint_quotes > 0 {
+            let active_unpaid = self
+                .storage
+                .count_active_unpaid_deposits(state.epoch_timestamp)?;
+            if active_unpaid >= self.config.max_active_unpaid_mint_quotes {
+                return Err(FedError::PolicyViolation(format!(
+                    "active unpaid mint quote cap reached ({active_unpaid}/{})",
+                    self.config.max_active_unpaid_mint_quotes
+                )));
+            }
+        }
         let utxos = self.storage.list_vault_utxos()?;
         let hot_balance: u64 = utxos
             .iter()
@@ -2904,13 +3280,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             hot_balance,
             req.amount_grains,
             &self.config.hot_signer_policy,
-            state.next_cold_index,
-        );
+            state.next_cold_index.max(1),
+        )?;
         let deposit_index = match tier {
-            VaultTier::ColdReserve => state.next_cold_index,
-            VaultTier::HotPayoutPool => state.next_hot_index,
+            VaultTier::ColdReserve => state.next_cold_index.max(1),
+            VaultTier::HotPayoutPool => state.next_hot_index.max(1),
         };
         let derived = guard.vault_keys.derive_address(tier, deposit_index)?;
+        if self.storage.has_deposit_with_addr_hash(&derived.addr_hash)? {
+            return Err(FedError::Conflict(format!(
+                "vault address {} at ({tier:?}, {deposit_index}) already assigned to a deposit quote",
+                derived.address
+            )));
+        }
         let quote_id = format!("mq_{:016x}", state.next_quote_seq);
         let created_unix = state.epoch_timestamp;
         let expiry_unix = created_unix.saturating_add(self.config.mint_quote_ttl_secs);
@@ -3030,9 +3412,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok(None);
         }
 
+        // C2 + H1: Always return melt batch change to reserved Hot Payout Pool index 0.
         let change_addr = guard
             .vault_keys
-            .derive_address(VaultTier::HotPayoutPool, state.next_hot_index)?;
+            .derive_address(VaultTier::HotPayoutPool, 0)?;
 
         let mut outputs: Vec<Output> = batch_melts
             .iter()
@@ -3045,22 +3428,34 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             })
             .collect();
         let raw_change = selected_sum - min_needed;
-        let (change_amount_grains, change_out_index) = if raw_change >= DUST_FLOOR {
-            let idx = outputs.len() as u32;
+        let change_amount_grains = if raw_change >= DUST_FLOOR {
             outputs.push(Output::new_v2(change_addr.addr_hash, raw_change));
-            (raw_change, Some(idx))
+            raw_change
         } else {
-            (0, None)
+            0
+        };
+        // C4: Canonically sort L1 outputs BEFORE building unsigned_tx and compute change_out_index post-sort!
+        outputs.sort();
+        let change_out_index = if change_amount_grains >= DUST_FLOOR {
+            let change_out = Output::new_v2(change_addr.addr_hash, change_amount_grains);
+            outputs
+                .iter()
+                .position(|o| o == &change_out)
+                .map(|idx| idx as u32)
+        } else {
+            None
         };
         let fee_grains = selected_sum - total_payout - change_amount_grains;
 
-        let inputs: Vec<PartialInput> = selected_inputs
+        let mut inputs: Vec<PartialInput> = selected_inputs
             .iter()
             .map(|u| PartialInput {
                 outpoint: u.outpoint,
                 utxo: u.utxo.clone(),
             })
             .collect();
+        // C4: Sort L1 inputs strictly ascending by OutPoint before building unsigned_tx.
+        inputs.sort_by_key(|i| i.outpoint);
         let unsigned_tx = Transaction {
             inputs: inputs.iter().map(|i| i.outpoint).collect(),
             outputs: outputs.clone(),
@@ -3093,7 +3488,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         batch_id: &str,
     ) -> FedResult<Option<BftAction>> {
         let mut guard = self.inner.lock().unwrap();
-        let state = self.load_state()?;
         let Some(batch) = self.storage.load_melt_batch(batch_id)? else {
             return Ok(None);
         };
@@ -3154,9 +3548,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok(None);
         }
 
+        // C4: Sort anti-zombie sweep inputs strictly ascending by OutPoint for Scruple L1 validity.
+        inputs.sort_by_key(|i| i.outpoint);
+        // C2 + H1: Always sweep back to reserved Hot Payout Pool index 0.
         let sweep_dest = guard
             .vault_keys
-            .derive_address(VaultTier::HotPayoutPool, state.next_hot_index)?;
+            .derive_address(VaultTier::HotPayoutPool, 0)?;
         let outputs = vec![Output::new_v2(sweep_dest.addr_hash, total_in - est_fee)];
         let unsigned_tx = Transaction {
             inputs: inputs.iter().map(|i| i.outpoint).collect(),
@@ -3486,6 +3883,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 anchor_root: existing.commit_qc.result_anchor_root,
             };
             let att_sig = self.quorum.sign_local_digest(&att.digest())?;
+            let mint_quote_sig = match &existing.proposal.action {
+                BftAction::CreateMintQuote {
+                    quote_id,
+                    address,
+                    amount_grains,
+                    expiry_unix,
+                    ..
+                } => {
+                    let mq_digest = compute_mint_quote_attestation_digest(
+                        &self.federation_id,
+                        quote_id,
+                        address,
+                        *amount_grains,
+                        *expiry_unix,
+                    );
+                    Some(self.quorum.sign_local_digest(&mq_digest)?.signature)
+                }
+                _ => None,
+            };
             let mut cv = CommitVote {
                 federation_id: self.federation_id,
                 epoch_seq: existing.epoch_seq,
@@ -3499,6 +3915,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 voter_id: local_id,
                 commit_sig: Vec::new(),
                 attestation_sig: att_sig.signature,
+                mint_quote_sig,
             };
             cv.commit_sig = self
                 .quorum
@@ -3552,6 +3969,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             anchor_root: res_anchor_root,
         };
         let att_sig = self.quorum.sign_local_digest(&att.digest())?;
+        let mq_sig = match &proposal.action {
+            BftAction::CreateMintQuote {
+                quote_id,
+                address,
+                amount_grains,
+                expiry_unix,
+                ..
+            } => {
+                let mq_digest = compute_mint_quote_attestation_digest(
+                    &self.federation_id,
+                    quote_id,
+                    address,
+                    *amount_grains,
+                    *expiry_unix,
+                );
+                Some(self.quorum.sign_local_digest(&mq_digest)?)
+            }
+            _ => None,
+        };
         let mut cv = CommitVote {
             federation_id: self.federation_id,
             epoch_seq: proposal.epoch_seq,
@@ -3565,6 +4001,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             voter_id: local_id,
             commit_sig: Vec::new(),
             attestation_sig: att_sig.signature.clone(),
+            mint_quote_sig: mq_sig.as_ref().map(|s| s.signature.clone()),
         };
         cv.commit_sig = self
             .quorum
@@ -3572,6 +4009,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .signature;
 
         let initial_sigs = vec![att_sig];
+        // Attach local MintQuote attestation signature on CreateMintQuote commit (full M-of-N
+        // quorum sigs are persisted on `handle_finalize_commit_qc` / `replay_committed_entry`, C7).
+        if let (Some(ms), BftAction::CreateMintQuote { quote_id, .. }) =
+            (&mq_sig, &proposal.action)
+        {
+            if let Some(mut q) = FedStorage::load_deposit_in_wtx(&wtx, quote_id)? {
+                q.guardian_sigs = vec![ms.clone()];
+                FedStorage::write_deposit_in_wtx(&wtx, &q)?;
+            }
+            if let BftActionOutcome::MintQuote(ref mut pub_q) = outcome {
+                pub_q.guardian_sigs = vec![ms.clone()];
+            }
+        }
         // H4: NEVER overwrite sigs on an already-issued cached response from an older epoch!
         let outcome_epoch_matches = match &outcome {
             BftActionOutcome::MintResponse(r) => r.epoch_id == state.epoch_id,
@@ -3674,6 +4124,27 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             )));
         }
 
+        let mq_sigs_to_persist = match &entry.proposal.action {
+            BftAction::CreateMintQuote {
+                quote_id,
+                address,
+                amount_grains,
+                expiry_unix,
+                ..
+            } => Some((
+                quote_id.clone(),
+                commit_qc.verify_and_extract_mint_quote_sigs(
+                    &self.quorum,
+                    &self.federation_id,
+                    quote_id,
+                    address,
+                    *amount_grains,
+                    *expiry_unix,
+                )?,
+            )),
+            _ => None,
+        };
+
         let state = self.load_state()?;
         entry.commit_qc = commit_qc.clone();
 
@@ -3702,6 +4173,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             entry.result_epoch_id,
             &att_sigs,
         )?;
+        if let Some((ref qid, ref mq_sigs)) = mq_sigs_to_persist {
+            if let Some(mut q) = FedStorage::load_deposit_in_wtx(&wtx, qid)? {
+                q.guardian_sigs = mq_sigs.clone();
+                FedStorage::write_deposit_in_wtx(&wtx, &q)?;
+            }
+        }
         wtx.commit().map_err(|e| FedError::Storage(e.to_string()))?;
         Ok(())
     }
@@ -3737,6 +4214,26 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 "BftLogEntry commit_qc.result_epoch_id != result_epoch_id".into(),
             ));
         }
+        let replay_mq_sigs = match &entry.proposal.action {
+            BftAction::CreateMintQuote {
+                quote_id,
+                address,
+                amount_grains,
+                expiry_unix,
+                ..
+            } => Some((
+                quote_id.clone(),
+                entry.commit_qc.verify_and_extract_mint_quote_sigs(
+                    &self.quorum,
+                    &self.federation_id,
+                    quote_id,
+                    address,
+                    *amount_grains,
+                    *expiry_unix,
+                )?,
+            )),
+            _ => None,
+        };
 
         // Idempotent check if already applied at or past `entry.epoch_seq`.
         let cur_replica = self.bft_replica_state()?;
@@ -3803,6 +4300,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 &entry.proposal.action,
                 &att_sigs,
             )?;
+        if let Some((ref qid, ref mq_sigs)) = replay_mq_sigs {
+            if let Some(mut q) = FedStorage::load_deposit_in_wtx(&wtx, qid)? {
+                q.guardian_sigs = mq_sigs.clone();
+                FedStorage::write_deposit_in_wtx(&wtx, &q)?;
+            }
+        }
 
         if state.epoch_id != entry.result_epoch_id
             || res_anchor_root != entry.result_anchor_root
@@ -3968,6 +4471,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let ds_txids: BTreeSet<String> = dsproofs.iter().map(|d| d.original_txid.clone()).collect();
 
         let deposits = self.storage.list_all_deposits()?;
+        let fed_txids = self.federation_originated_txids(true)?;
         let mut out = Vec::new();
         // `(quote_id, l1_txid, confirmations)` local preview updates applied safely under lock.
         let mut progress_updates: Vec<(String, Hash32, u64)> = Vec::new();
@@ -3981,29 +4485,22 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
             let history = self.rpc.address_history(&[q.addr_hash], true, 64, 0)?;
             let addr_hex = hex::encode(q.addr_hash);
-            let needed = if q.state == MintQuoteState::Expired || state.fast_confirmations_paused {
+            // H3: Enforce standard_confirmations for expired quotes (even in distributed mode
+            // where quotes don't transition to Expired locally) or when fast confs are paused.
+            let base_needed = if q.state == MintQuoteState::Expired
+                || now > q.expiry_unix
+                || state.fast_confirmations_paused
+            {
                 std_confs
             } else {
                 q.required_confirmations
             };
 
-            let mut ready_amount = 0u64;
-            let mut ready_min_confs: Option<u64> = None;
-            let mut ready_primary_txid: Option<(Hash32, u64)> = None;
-            let mut best_pending_confirmed: Option<(Hash32, u64)> = None;
-            let mut best_mempool: Option<Hash32> = None;
+            let mut candidate_entries: Vec<(Hash32, u64, u64)> = Vec::new();
+            let mut fast_candidate_sum: u64 = 0;
 
             for entry in &history {
                 if ds_txids.contains(&entry.txid) {
-                    continue;
-                }
-                let received: u64 = entry
-                    .wallet_outputs
-                    .iter()
-                    .filter(|o| o.addr_hash == addr_hex)
-                    .try_fold(0u64, |acc, o| acc.checked_add(o.amount))
-                    .unwrap_or(u64::MAX);
-                if received == 0 {
                     continue;
                 }
                 let Ok(raw_txid) = hex::decode(&entry.txid) else {
@@ -4012,25 +4509,66 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 let Ok(txid) = Hash32::try_from(raw_txid) else {
                     continue;
                 };
-                if entry.confirmations >= needed {
+                // C2: Never credit federation-originated melt/sweep/transfer txs as user deposits.
+                if fed_txids.contains(&txid) {
+                    continue;
+                }
+                let mut received: u64 = 0;
+                for o in &entry.wallet_outputs {
+                    if o.addr_hash != addr_hex {
+                        continue;
+                    }
+                    if self
+                        .storage
+                        .is_deposit_outpoint_credited(&txid, o.out_index)?
+                        .is_some()
+                    {
+                        continue;
+                    }
+                    received = received.saturating_add(o.amount);
+                }
+                if received == 0 {
+                    continue;
+                }
+                if entry.confirmations >= base_needed {
+                    fast_candidate_sum = fast_candidate_sum.saturating_add(received);
+                }
+                candidate_entries.push((txid, received, entry.confirmations));
+            }
+
+            // H3: Enforce standard_confirmations if deposited amount exceeds fast_mint_max_grains.
+            let needed = if fast_candidate_sum > self.config.l1_policy.fast_mint_max_grains {
+                std_confs
+            } else {
+                base_needed
+            };
+
+            let mut ready_amount = 0u64;
+            let mut ready_min_confs: Option<u64> = None;
+            let mut ready_primary_txid: Option<(Hash32, u64)> = None;
+            let mut best_pending_confirmed: Option<(Hash32, u64)> = None;
+            let mut best_mempool: Option<Hash32> = None;
+
+            for (txid, received, confs) in candidate_entries {
+                if confs >= needed {
                     ready_amount = ready_amount.saturating_add(received);
                     ready_min_confs = Some(
                         ready_min_confs
-                            .map(|c| c.min(entry.confirmations))
-                            .unwrap_or(entry.confirmations),
+                            .map(|c| c.min(confs))
+                            .unwrap_or(confs),
                     );
                     let replace = ready_primary_txid
-                        .map(|(_, c)| entry.confirmations > c)
+                        .map(|(_, c)| confs > c)
                         .unwrap_or(true);
                     if replace {
-                        ready_primary_txid = Some((txid, entry.confirmations));
+                        ready_primary_txid = Some((txid, confs));
                     }
-                } else if entry.confirmations > 0 {
+                } else if confs > 0 {
                     let replace = best_pending_confirmed
-                        .map(|(_, c)| entry.confirmations > c)
+                        .map(|(_, c)| confs > c)
                         .unwrap_or(true);
                     if replace {
-                        best_pending_confirmed = Some((txid, entry.confirmations));
+                        best_pending_confirmed = Some((txid, confs));
                     }
                 } else {
                     best_mempool = Some(txid);
@@ -4179,6 +4717,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 "melt batch raw_tx_bytes txid mismatch".into(),
             ));
         }
+        // C4: Enforce canonical Scruple L1 input & output ordering before partial-signing.
+        if !unsigned_tx.inputs.windows(2).all(|w| w[0] < w[1]) {
+            return Err(FedError::PolicyViolation(
+                "melt batch inputs are not sorted strictly ascending by OutPoint".into(),
+            ));
+        }
+        if !unsigned_tx.outputs.windows(2).all(|w| w[0] <= w[1]) {
+            return Err(FedError::PolicyViolation(
+                "melt batch outputs are not canonically sorted".into(),
+            ));
+        }
 
         // Verify every payout output strictly against BFT-committed STARK-verified melts with
         // locked nullifiers in PENDING_NULLIFIERS_TABLE.
@@ -4242,6 +4791,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     continue;
                 }
             }
+            // C2: Change MUST go strictly to reserved Hot Payout Pool index 0 and NEVER to any
+            // user deposit quote address in FED_DEPOSITS_TABLE!
             if !saw_change
                 && batch.change_amount_grains >= DUST_FLOOR
                 && out.addr_version == ADDR_VERSION_MULTISIG_SQISIGN_L1
@@ -4250,7 +4801,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 && guard
                     .vault_keys
                     .lookup_by_hash(&out.addr_hash)
-                    .is_some_and(|d| d.tier == VaultTier::HotPayoutPool)
+                    .is_some_and(|d| d.tier == VaultTier::HotPayoutPool && d.index == 0)
+                && !self.storage.has_deposit_with_addr_hash(&out.addr_hash)?
             {
                 saw_change = true;
                 continue;
@@ -4392,9 +4944,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .spent_inputs
             .first()
             .ok_or_else(|| FedError::Storage("melt batch missing spent_inputs".into()))?;
-        if unsigned_tx.inputs.first() != Some(&first_inp.outpoint) {
+        // C4: Allow sorted multi-input anti-zombie sweeps containing batch.spent_inputs[0] at any
+        // canonical position while enforcing strictly ascending L1 OutPoint order.
+        if !unsigned_tx.inputs.contains(&first_inp.outpoint) {
             return Err(FedError::PolicyViolation(
                 "anti-zombie sweep does not spend batch.spent_inputs[0]".into(),
+            ));
+        }
+        if !unsigned_tx.inputs.windows(2).all(|w| w[0] < w[1]) {
+            return Err(FedError::PolicyViolation(
+                "anti-zombie sweep inputs are not sorted strictly ascending by OutPoint".into(),
             ));
         }
         if unsigned_tx.outputs.len() != 1 {
@@ -4402,16 +4961,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 "anti-zombie sweep must have exactly 1 Hot Pool self-spend output".into(),
             ));
         }
+        // C2: Sweep destination MUST be reserved Hot Payout Pool index 0 and NEVER a deposit quote address.
         let dest = &unsigned_tx.outputs[0];
         if dest.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
             || dest.amount < DUST_FLOOR
             || !guard
                 .vault_keys
                 .lookup_by_hash(&dest.addr_hash)
-                .is_some_and(|d| d.tier == VaultTier::HotPayoutPool)
+                .is_some_and(|d| d.tier == VaultTier::HotPayoutPool && d.index == 0)
+            || self.storage.has_deposit_with_addr_hash(&dest.addr_hash)?
         {
             return Err(FedError::PolicyViolation(
-                "anti-zombie sweep output is not a valid Hot Pool xsl2: address".into(),
+                "anti-zombie sweep output must be reserved Hot Payout Pool index 0".into(),
             ));
         }
 
@@ -4850,7 +5411,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         guard: &EngineMutable,
         state: &StoredFederationState,
     ) -> FedResult<ConservationInputs> {
-        let compute = |utxos: &[VaultUtxoRecord]| -> ConservationInputs {
+        let compute = |utxos: &[VaultUtxoRecord]| -> FedResult<ConservationInputs> {
             let confirmed_cold_utxos_grains: u64 = utxos
                 .iter()
                 .filter(|u| u.tier == VaultTier::ColdReserve)
@@ -4861,17 +5422,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .filter(|u| u.tier == VaultTier::HotPayoutPool)
                 .map(|u| u.utxo.output.amount)
                 .sum();
-            ConservationInputs {
+            let inflight_mined_melt_liabilities_grains =
+                self.inflight_mined_melt_liabilities(utxos)?;
+            Ok(ConservationInputs {
                 confirmed_cold_utxos_grains,
                 confirmed_hot_utxos_grains,
                 total_minted_grains: state.total_minted_grains,
                 total_confirmed_melted_grains: state.total_confirmed_melted_grains,
                 total_swap_fees_grains: state.total_swap_fees_grains,
-            }
+                inflight_mined_melt_liabilities_grains,
+            })
         };
 
         let cached = self.storage.list_vault_utxos()?;
-        let c = compute(&cached);
+        let c = compute(&cached)?;
         if c.is_solvent() {
             return Ok(c);
         }
@@ -4896,7 +5460,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         })
                 })
                 .collect();
-            return Ok(compute(&live_recs));
+            return compute(&live_recs);
         }
         Ok(c)
     }
@@ -4946,16 +5510,49 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "invalid mint quote expiry/monitor timestamps".into(),
                     ));
                 }
+                if !is_replay && self.config.max_active_unpaid_mint_quotes > 0 {
+                    let active_unpaid = self
+                        .storage
+                        .count_active_unpaid_deposits(state.epoch_timestamp)?;
+                    if active_unpaid >= self.config.max_active_unpaid_mint_quotes {
+                        return Err(FedError::PolicyViolation(format!(
+                            "active unpaid mint quote cap reached ({active_unpaid}/{})",
+                            self.config.max_active_unpaid_mint_quotes
+                        )));
+                    }
+                }
                 let tier = if *is_hot_address {
                     VaultTier::HotPayoutPool
                 } else {
                     VaultTier::ColdReserve
                 };
+                // C2 + H1: Index 0 is reserved exclusively for internal change/sweep/refill;
+                // deposit quotes MUST start at index 1 and strictly match `expected_next_index`
+                // so a Byzantine leader cannot reuse historical deposit addresses or jump indices!
+                if *deposit_index == 0 {
+                    return Err(FedError::PolicyViolation(
+                        "deposit_index 0 is reserved for internal vault change/sweeps".into(),
+                    ));
+                }
+                let expected_next_index = match tier {
+                    VaultTier::ColdReserve => state.next_cold_index.max(1),
+                    VaultTier::HotPayoutPool => state.next_hot_index.max(1),
+                };
+                if *deposit_index != expected_next_index {
+                    return Err(FedError::PolicyViolation(format!(
+                        "mint quote deposit_index {deposit_index} != expected {expected_next_index} for {tier:?}"
+                    )));
+                }
                 let derived = guard.vault_keys.derive_address(tier, *deposit_index)?;
                 if &derived.address != address {
                     return Err(FedError::InvalidRequest(format!(
                         "mint quote address {address} does not match derived {} at ({tier:?}, {deposit_index})",
                         derived.address
+                    )));
+                }
+                if self.storage.has_deposit_with_addr_hash(&derived.addr_hash)? {
+                    return Err(FedError::Conflict(format!(
+                        "mint quote address {address} already assigned to an existing deposit quote"
                     )));
                 }
                 Ok(())
@@ -4987,12 +5584,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "confirmed deposit amount out of bounds".into(),
                     ));
                 }
-                let needed =
-                    if q.state == MintQuoteState::Expired || state.fast_confirmations_paused {
-                        std_confs
-                    } else {
-                        q.required_confirmations
-                    };
+                // C2: Never allow a federation-originated melt/sweep txid to confirm a user deposit.
+                if self.federation_originated_txids(false)?.contains(l1_txid) {
+                    return Err(FedError::PolicyViolation(
+                        "ConfirmDeposit cannot credit a federation-originated melt/sweep transaction"
+                            .into(),
+                    ));
+                }
+                // H3: Enforce standard_confirmations when quote is expired (even if distributed
+                // quote stayed Unpaid/SeenMempool), fast confs are paused, OR actual confirmed
+                // amount exceeds fast_mint_max_grains!
+                let needed = if q.state == MintQuoteState::Expired
+                    || proposal_ts > q.expiry_unix
+                    || state.fast_confirmations_paused
+                    || *confirmed_grains > self.config.l1_policy.fast_mint_max_grains
+                {
+                    std_confs
+                } else {
+                    q.required_confirmations
+                };
                 if *confirmations < needed {
                     return Err(FedError::PolicyViolation(format!(
                         "deposit confirmations {confirmations} < required {needed}"
@@ -5277,6 +5887,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "ProposeMeltBatch unsigned_tx inputs mismatch".into(),
                     ));
                 }
+                // C4: Enforce canonical Scruple L1 input & output ordering!
+                if !tx.inputs.windows(2).all(|w| w[0] < w[1]) {
+                    return Err(FedError::PolicyViolation(
+                        "ProposeMeltBatch inputs must be sorted strictly ascending by OutPoint"
+                            .into(),
+                    ));
+                }
+                if !tx.outputs.windows(2).all(|w| w[0] <= w[1]) {
+                    return Err(FedError::PolicyViolation(
+                        "ProposeMeltBatch outputs must be canonically sorted".into(),
+                    ));
+                }
 
                 let mut seen_qids = BTreeSet::new();
                 let mut approved = Vec::with_capacity(melt_quote_ids.len());
@@ -5375,14 +5997,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                                 "invalid change output amount".into(),
                             ));
                         }
+                        // C2: Change MUST return strictly to reserved Hot Payout Pool index 0 and
+                        // NEVER to any deposit quote address in FED_DEPOSITS_TABLE!
                         if out.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
                             || !guard
                                 .vault_keys
                                 .lookup_by_hash(&out.addr_hash)
-                                .is_some_and(|d| d.tier == VaultTier::HotPayoutPool)
+                                .is_some_and(|d| d.tier == VaultTier::HotPayoutPool && d.index == 0)
+                            || self.storage.has_deposit_with_addr_hash(&out.addr_hash)?
                         {
                             return Err(FedError::PolicyViolation(
-                                "change output is not a federation Hot Pool xsl2: address".into(),
+                                "change output must be reserved Hot Payout Pool index 0".into(),
                             ));
                         }
                         saw_change = true;
@@ -5510,9 +6135,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     .spent_inputs
                     .first()
                     .ok_or_else(|| FedError::Storage("melt batch missing spent_inputs".into()))?;
-                if inputs.is_empty() || inputs[0] != *first_batch_inp {
+                // C4: Enforce that inputs contain `batch.spent_inputs[0]` and are sorted strictly
+                // ascending by OutPoint for Scruple L1 consensus validity.
+                if inputs.is_empty() || !inputs.iter().any(|i| i == first_batch_inp) {
                     return Err(FedError::PolicyViolation(
-                        "ProposeAntiZombieSweep inputs[0] must equal batch.spent_inputs[0]".into(),
+                        "ProposeAntiZombieSweep inputs must include batch.spent_inputs[0]".into(),
+                    ));
+                }
+                if !inputs.windows(2).all(|w| w[0].outpoint < w[1].outpoint) {
+                    return Err(FedError::PolicyViolation(
+                        "ProposeAntiZombieSweep inputs must be sorted strictly ascending by OutPoint"
+                            .into(),
                     ));
                 }
                 if outputs.len() != 1 {
@@ -5521,16 +6154,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                             .into(),
                     ));
                 }
+                // C2: Sweep destination MUST be reserved Hot Payout Pool index 0 and NEVER a deposit quote address.
                 let dest = &outputs[0];
                 if dest.addr_version != ADDR_VERSION_MULTISIG_SQISIGN_L1
                     || dest.amount < DUST_FLOOR
                     || !guard
                         .vault_keys
                         .lookup_by_hash(&dest.addr_hash)
-                        .is_some_and(|d| d.tier == VaultTier::HotPayoutPool)
+                        .is_some_and(|d| d.tier == VaultTier::HotPayoutPool && d.index == 0)
+                    || self.storage.has_deposit_with_addr_hash(&dest.addr_hash)?
                 {
                     return Err(FedError::PolicyViolation(
-                        "ProposeAntiZombieSweep destination must be a Hot Pool xsl2: address"
+                        "ProposeAntiZombieSweep destination must be reserved Hot Payout Pool index 0"
                             .into(),
                     ));
                 }
@@ -5833,6 +6468,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     fast_reorg_absorbed: false,
                     issued_request_hash: None,
                     issued_response: None,
+                    guardian_sigs: Vec::new(),
+                    credited_l1_txids: Vec::new(),
                 };
                 FedStorage::write_deposit_in_wtx(wtx, &stored)?;
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
@@ -5857,8 +6494,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 state.epoch_id += 1;
                 q.state = MintQuoteState::Paid;
                 q.l1_txid = Some(*l1_txid);
+                if !q.credited_l1_txids.contains(l1_txid) {
+                    q.credited_l1_txids.push(*l1_txid);
+                }
                 q.credited_grains = *confirmed_grains;
                 q.confirmations = *confirmations;
+                q.used_fast_confirmations =
+                    *confirmations < self.config.l1_policy.standard_confirmations;
                 FedStorage::write_deposit_in_wtx(wtx, &q)?;
                 let (tid, lc, root) = active_snapshot(wtx, state.active_tree_id)?;
                 Ok((BftActionOutcome::MintQuote(q.to_public()), tid, lc, root))
@@ -6178,8 +6820,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                                         "missing hot change descriptor".into(),
                                     )
                                 })?;
-                        state.next_hot_index =
-                            state.next_hot_index.max(derived.index.saturating_add(1));
                         (derived.descriptor.clone(), derived.index)
                     }
                     None => {
@@ -6300,7 +6940,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 batch_id,
                 invalidation_txid,
                 inputs,
-                outputs,
                 unsigned_tx_bytes,
                 ..
             } => {
@@ -6310,14 +6949,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     .ok_or_else(|| FedError::NotFound(format!("melt batch {batch_id}")))?;
                 state.epoch_id += 1;
 
-                if let Some(dest) = outputs.first() {
-                    if let Some(derived) = guard.vault_keys.lookup_by_hash(&dest.addr_hash) {
-                        state.next_hot_index =
-                            state.next_hot_index.max(derived.index.saturating_add(1));
-                    }
-                }
-                let extra_ops: BTreeSet<OutPoint> =
-                    inputs.iter().skip(1).map(|i| i.outpoint).collect();
+                let first_batch_op = batch.spent_inputs.first().map(|i| i.outpoint);
+                // C4: Reserve all additional inputs by filtering out `batch.spent_inputs[0]`
+                // (never `.skip(1)` because inputs are canonically sorted by OutPoint!).
+                let extra_ops: BTreeSet<OutPoint> = inputs
+                    .iter()
+                    .filter(|i| Some(i.outpoint) != first_batch_op)
+                    .map(|i| i.outpoint)
+                    .collect();
                 batch.state = MeltBatchState::Invalidating;
                 batch.invalidation_txid = Some(*invalidation_txid);
                 batch.invalidation_raw_tx_bytes = Some(unsigned_tx_bytes.clone());
@@ -6859,10 +7498,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
         }
 
+        // C2 + H1: Always sweep back to reserved Hot Payout Pool index 0.
         let sweep_dest = guard
             .vault_keys
-            .derive_address(VaultTier::HotPayoutPool, state.next_hot_index)?;
-        state.next_hot_index = state.next_hot_index.saturating_add(1);
+            .derive_address(VaultTier::HotPayoutPool, 0)?;
 
         let EngineMutable {
             ref vault_keys,
@@ -7062,15 +7701,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if surplus < DUST_FLOOR || avail_hot_utxos.is_empty() {
             return Ok(None);
         }
+        // C2 + H1: Always sweep surplus to reserved Cold index 0 and change to reserved Hot index 0.
         let Ok(cold_dest) = guard
             .vault_keys
-            .derive_address(VaultTier::ColdReserve, state.next_cold_index)
+            .derive_address(VaultTier::ColdReserve, 0)
         else {
             return Ok(None);
         };
         let hot_change = guard
             .vault_keys
-            .derive_address(VaultTier::HotPayoutPool, state.next_hot_index)?;
+            .derive_address(VaultTier::HotPayoutPool, 0)?;
 
         let tx = guard.hot_signer.build_hot_surplus_sweep(
             avail_hot_utxos,
@@ -7094,8 +7734,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         // H7 + C5 WAL: reserve selected Hot Pool UTXOs and persist `Broadcasting` BEFORE `submit_tx`!
         let seq = state.next_batch_seq;
         state.next_batch_seq += 1;
-        state.next_cold_index = state.next_cold_index.saturating_add(1);
-        state.next_hot_index = state.next_hot_index.saturating_add(1);
         let transfer_id = format!("vt_sweep_{seq:016x}");
         let mut transfer = StoredVaultTransfer {
             transfer_id: transfer_id.clone(),
@@ -7248,9 +7886,11 @@ fn validate_swap_shape(req: &SwapRequest, fees: &FeePolicy, limits: &MintLimits)
         }
     }
     validate_non_negative_amount(req.fee)?;
-    if req.fee < fees.swap_fee_grains {
+    // H6: Enforce exact swap fee match so a Byzantine guardian cannot trick wallets into
+    // burning user funds as excessive swap fees into `fee_reserve_grains`.
+    if req.fee != fees.swap_fee_grains {
         return Err(FedError::InvalidRequest(format!(
-            "swap fee {} below required swap_fee_grains {}",
+            "swap fee {} does not match required swap_fee_grains {}",
             req.fee, fees.swap_fee_grains
         )));
     }
@@ -11569,5 +12209,1211 @@ mod tests {
             assert_eq!(q.credited_grains, 1_000_000);
             assert_eq!(q.l1_txid, Some(dep_txid));
         }
+    }
+
+    // -----------------------------------------------------------------------
+    // Pre-Mainnet Audit Wave 1 Regression Tests (C2, C4, C5, C6, C7, H1, H2, H3, H6)
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn wave1_c2_c7_h1_vault_isolation_mint_quote_quorum_sigs_and_cold_hd_exhaustion() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+            None,
+        );
+        let all = [0usize, 1, 2, 3];
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+
+        // 1. C7 (Distributed): CreateMintQuote collects & persists >= M valid ML-DSA-65 sigs!
+        let mq1_act = nodes[0]
+            .build_create_mint_quote_action(&MintQuoteRequest {
+                amount_grains: 500_000,
+            })
+            .unwrap();
+        let q1_out = match run_bft_round(&nodes, &all, 0, ts, mq1_act).0 {
+            BftActionOutcome::MintQuote(q) => q,
+            other => panic!("expected MintQuote, got {other:?}"),
+        };
+        for n in &nodes {
+            let persisted = n.get_mint_quote(&q1_out.quote_id).unwrap();
+            assert!(
+                persisted.guardian_sigs.len() >= 3,
+                "C7: distributed CreateMintQuote must persist >= M MintQuote attestation sigs"
+            );
+            n.verify_mint_quote_sigs(&persisted)
+                .expect("C7: persisted MintQuote guardian_sigs must verify");
+        }
+
+        // 2. C2 (Attack 2A): Byzantine leader reusing `deposit_index = 1` (or `0`, or jumping to `5`)
+        //    MUST be rejected during `handle_prepare`!
+        let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let leader_gid = nodes[0].expected_leader(next_seq, 0);
+        let leader_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+            .unwrap();
+        let follower_idx = (leader_idx + 1) % 4;
+        for bad_idx in [0u32, 1u32, 5u32] {
+            let bad_addr = {
+                let mut g = nodes[leader_idx].inner.lock().unwrap();
+                g.vault_keys
+                    .derive_address(VaultTier::HotPayoutPool, bad_idx)
+                    .unwrap()
+                    .address
+            };
+            let evil_prop = nodes[leader_idx]
+                .build_proposal(
+                    0,
+                    ts,
+                    BftAction::CreateMintQuote {
+                        quote_id: format!("mq_evil_{bad_idx}"),
+                        deposit_index: bad_idx,
+                        amount_grains: 500_000,
+                        created_unix: ts,
+                        expiry_unix: ts + 3_600,
+                        monitor_until_unix: ts + 3_600 + 86_400,
+                        is_hot_address: true,
+                        address: bad_addr,
+                    },
+                )
+                .unwrap();
+            assert!(
+                matches!(
+                    nodes[follower_idx].handle_prepare(&evil_prop),
+                    Err(FedError::PolicyViolation(_))
+                ),
+                "C2: bad deposit_index={bad_idx} must be rejected"
+            );
+        }
+
+        // 3. C2 (Attack 2B): Routing melt batch change or anti-zombie sweep to deposit quote address
+        //    (Hot index 1 instead of reserved index 0) MUST be rejected!
+        let (_, q1_hash) = parse_bech32m_for_network(&q1_out.address, Network::Testnet).unwrap();
+        let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(q1_hash, 500_000)]);
+        rpc.mine_empty_blocks(6);
+        let obs: Vec<DepositObservation> = [0, 1, 2]
+            .iter()
+            .map(|&i| nodes[i].collect_local_deposit_observations().unwrap()[0].clone())
+            .collect();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: q1_out.quote_id.clone(),
+                l1_txid: dep_txid,
+                confirmed_grains: 500_000,
+                confirmations: obs[0].confirmations,
+                observations: obs,
+            },
+        );
+        let fed_id = nodes[0].federation_id();
+        let n_in = Note::new_bearer(fed_id, 0, 500_000, [0xA1; 32]).unwrap();
+        let mint_resp = match run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Mint {
+                req: MintRequest {
+                    quote_id: q1_out.quote_id.clone(),
+                    tree_id: 0,
+                    outputs: vec![MintOutputSpec {
+                        amount: 500_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n_in.note_id(),
+                        recovery_hint: None,
+                    }],
+                },
+            },
+        )
+        .0
+        {
+            BftActionOutcome::MintResponse(r) => r,
+            other => panic!("expected MintResponse, got {other:?}"),
+        };
+        let rx_hash = [0x99u8; 32];
+        let rx_addr = format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+        let mq_melt_act = nodes[0]
+            .build_create_melt_quote_action(MeltQuoteRequest {
+                address: rx_addr,
+                amount_grains: 100_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let melt_q = match run_bft_round(&nodes, &all, 0, ts, mq_melt_act).0 {
+            BftActionOutcome::MeltQuote(q) => q,
+            other => panic!("expected MeltQuote, got {other:?}"),
+        };
+        let cm_chg = Note::new_bearer(fed_id, 0, 395_000, [0xA2; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd = compute_melt_bind_digest_with_refund(
+            "req_c2_melt",
+            &melt_q.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &rx_hash,
+            100_000,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+            None,
+        );
+        let stmt = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![n_in.nullifier().unwrap()],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 105_000,
+            fee: 0,
+            bind_digest: bd,
+        };
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Melt {
+                req: MeltRequest {
+                    request_id: "req_c2_melt".into(),
+                    quote_id: melt_q.quote_id.clone(),
+                    in_tree_id: 0,
+                    out_tree_id: 0,
+                    anchor_root: mint_resp.new_root,
+                    nullifiers: vec![n_in.nullifier().unwrap()],
+                    out_commitments: vec![cm_chg],
+                    in_lock_hashes: vec![BEARER_LOCK_HASH],
+                    fee: 0,
+                    bind_digest: bd,
+                    stark_proof_b64: BASE64_STD
+                        .encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+                    lock_witnesses: vec![],
+                    refund_note_id: None,
+                    refund_lock_hash: None,
+                    refund_recovery_hint: None,
+                    recovery_hints: vec![],
+                },
+            },
+        );
+        for n in &nodes {
+            n.sync_vault_utxos_from_l1().unwrap();
+        }
+        let legit = nodes[0]
+            .build_melt_batch_proposal_action()
+            .unwrap()
+            .unwrap();
+        let (legit_inputs, legit_fee, legit_chg) = match legit {
+            BftAction::ProposeMeltBatch {
+                inputs,
+                fee_grains,
+                change_amount_grains,
+                ..
+            } => (inputs, fee_grains, change_amount_grains),
+            other => panic!("expected ProposeMeltBatch, got {other:?}"),
+        };
+        // Route change to deposit quote 1's address (`q1_hash`, index 1) instead of Hot index 0!
+        let mut hijack_outputs = vec![
+            Output::new(ADDR_VERSION_SQISIGN_L1, rx_hash, 100_000),
+            Output::new_v2(q1_hash, legit_chg),
+        ];
+        hijack_outputs.sort();
+        let chg_idx = hijack_outputs
+            .iter()
+            .position(|o| o.addr_hash == q1_hash)
+            .unwrap() as u32;
+        let hijack_tx = Transaction {
+            inputs: legit_inputs.iter().map(|i| i.outpoint).collect(),
+            outputs: hijack_outputs.clone(),
+            auth: Vec::new(),
+            coinbase_height: None,
+        };
+        let seq2 = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+        let l2_gid = nodes[0].expected_leader(seq2, 0);
+        let l2_idx = all
+            .iter()
+            .copied()
+            .find(|&i| nodes[i].quorum().local_guardian_id() == Some(l2_gid))
+            .unwrap();
+        let hijack_prop = nodes[l2_idx]
+            .build_proposal(
+                0,
+                ts,
+                BftAction::ProposeMeltBatch {
+                    batch_id: "mb_hijack".into(),
+                    melt_quote_ids: vec![melt_q.quote_id],
+                    inputs: legit_inputs,
+                    outputs: hijack_outputs,
+                    fee_grains: legit_fee,
+                    change_amount_grains: legit_chg,
+                    change_out_index: Some(chg_idx),
+                    unsigned_tx_bytes: hijack_tx.to_bytes(),
+                    l1_txid: hijack_tx.txid(),
+                },
+            )
+            .unwrap();
+        assert!(
+            matches!(
+                nodes[(l2_idx + 1) % 4].handle_prepare(&hijack_prop),
+                Err(FedError::PolicyViolation(_))
+            ),
+            "C2: change output directed to deposit quote address (index 1) must be rejected"
+        );
+
+        // 4. H1 + C7 (Single-host): Cold HD exhaustion refuses silent Hot spill, active unpaid cap
+        //    enforces limit, single-host MintQuote carries >= M sigs, AND Hot index 0 stays usable!
+        let fx_h1 = build_fixture(
+            Network::Testnet,
+            3,
+            4,
+            FedStorage::in_memory().unwrap(),
+            TestDigestStarkVerifier,
+            |cfg| {
+                cfg.hot_signer_policy.hot_pool_cap_grains = 100_000;
+                cfg.max_active_unpaid_mint_quotes = 10;
+            },
+        );
+        // Fixture pre-derives 4 cold slots (0, 1, 2, 3) -> indices 1, 2, 3 are valid Cold deposit slots.
+        for _ in 0..3 {
+            let q = fx_h1
+                .engine
+                .create_mint_quote(MintQuoteRequest {
+                    amount_grains: 200_000, // > hot_pool_cap_grains -> ColdReserve
+                })
+                .unwrap();
+            assert!(q.guardian_sigs.len() >= 3);
+            fx_h1.engine.verify_mint_quote_sigs(&q).unwrap();
+        }
+        // 4th Cold quote MUST fail with PolicyViolation (503) instead of spilling into Hot Pool!
+        let err_cold = fx_h1
+            .engine
+            .create_mint_quote(MintQuoteRequest {
+                amount_grains: 200_000,
+            })
+            .unwrap_err();
+        assert!(matches!(err_cold, FedError::PolicyViolation(_)));
+        assert_eq!(err_cold.http_status_hint(), 503);
+
+        // Exhaust Hot deposit slots up to active unpaid cap (3 Cold + 7 Hot = 10 active unpaid).
+        for _ in 0..7 {
+            let _ = fx_h1
+                .engine
+                .create_mint_quote(MintQuoteRequest {
+                    amount_grains: 50_000,
+                })
+                .unwrap();
+        }
+        // 11th unpaid quote hits max_active_unpaid_mint_quotes cap!
+        let err_cap = fx_h1
+            .engine
+            .create_mint_quote(MintQuoteRequest {
+                amount_grains: 50_000,
+            })
+            .unwrap_err();
+        assert!(matches!(err_cap, FedError::PolicyViolation(_)));
+    }
+
+    #[test]
+    fn wave1_c4_canonical_sorting_distributed_melt_batch_and_multi_input_anti_zombie_sweep() {
+        let rpc = MockScrupleL1Rpc::new(Network::Testnet);
+        let nodes = build_distributed_cluster(
+            Network::Testnet,
+            3,
+            4,
+            rpc.clone(),
+            TestDigestStarkVerifier,
+            None,
+        );
+        let all = [0usize, 1, 2, 3];
+        let fed_id = nodes[0].federation_id();
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+
+        // 1. Fund Hot Pool with a small UTXO FIRST (lower OutPoint height=1), then a larger UTXO
+        //    (height=2) so we can test BOTH 2 unsorted melts AND a multi-input anti-zombie sweep
+        //    where the extra UTXO has a LOWER OutPoint than the batch's first input!
+        let mq1 = match run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            nodes[0]
+                .build_create_mint_quote_action(&MintQuoteRequest {
+                    amount_grains: 200_000,
+                })
+                .unwrap(),
+        )
+        .0
+        {
+            BftActionOutcome::MintQuote(q) => q,
+            other => panic!("{other:?}"),
+        };
+        let (_, h1) = parse_bech32m_for_network(&mq1.address, Network::Testnet).unwrap();
+        let (dep_txid, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(h1, 200_000)]);
+        rpc.mine_empty_blocks(6);
+        let obs: Vec<DepositObservation> = [0, 1, 2]
+            .iter()
+            .map(|&i| nodes[i].collect_local_deposit_observations().unwrap()[0].clone())
+            .collect();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmDeposit {
+                quote_id: mq1.quote_id.clone(),
+                l1_txid: dep_txid,
+                confirmed_grains: 200_000,
+                confirmations: obs[0].confirmations,
+                observations: obs,
+            },
+        );
+        let n1 = Note::new_bearer(fed_id, 0, 100_000, [0xC1; 32]).unwrap();
+        let n2 = Note::new_bearer(fed_id, 0, 100_000, [0xC2; 32]).unwrap();
+        let mint_resp = match run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::Mint {
+                req: MintRequest {
+                    quote_id: mq1.quote_id,
+                    tree_id: 0,
+                    outputs: vec![
+                        MintOutputSpec {
+                            amount: 100_000,
+                            lock_hash: BEARER_LOCK_HASH,
+                            note_id: n1.note_id(),
+                            recovery_hint: None,
+                        },
+                        MintOutputSpec {
+                            amount: 100_000,
+                            lock_hash: BEARER_LOCK_HASH,
+                            note_id: n2.note_id(),
+                            recovery_hint: None,
+                        },
+                    ],
+                },
+            },
+        )
+        .0
+        {
+            BftActionOutcome::MintResponse(r) => r,
+            other => panic!("{other:?}"),
+        };
+
+        // 2. Create 2 melts in deliberately REVERSE addr_hash order: [0xFF; 32] then [0x01; 32]!
+        let rx_hi = [0xFFu8; 32];
+        let rx_lo = [0x01u8; 32];
+        let melt_q1 = match run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            nodes[0]
+                .build_create_melt_quote_action(MeltQuoteRequest {
+                    address: format_address_bech32m(
+                        Network::Testnet,
+                        ADDR_VERSION_SQISIGN_L1,
+                        &rx_hi,
+                    ),
+                    amount_grains: 30_000,
+                    speed: MeltSpeed::Batched,
+                })
+                .unwrap(),
+        )
+        .0
+        {
+            BftActionOutcome::MeltQuote(q) => q,
+            other => panic!("{other:?}"),
+        };
+        let melt_q2 = match run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            nodes[0]
+                .build_create_melt_quote_action(MeltQuoteRequest {
+                    address: format_address_bech32m(
+                        Network::Testnet,
+                        ADDR_VERSION_SQISIGN_L1,
+                        &rx_lo,
+                    ),
+                    amount_grains: 40_000,
+                    speed: MeltSpeed::Batched,
+                })
+                .unwrap(),
+        )
+        .0
+        {
+            BftActionOutcome::MeltQuote(q) => q,
+            other => panic!("{other:?}"),
+        };
+
+        for (idx, (note, mq, rx, seed)) in [
+            (n1, melt_q1, rx_hi, 0xD1u8),
+            (n2, melt_q2, rx_lo, 0xD2u8),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let chg_amt = 100_000 - (mq.amount_grains + mq.fee_reserve_grains);
+            let cm_chg = Note::new_bearer(fed_id, 0, chg_amt, [seed; 32])
+                .unwrap()
+                .commitment()
+                .unwrap();
+            let req_id = format!("req_c4_{idx}");
+            let bd = compute_melt_bind_digest_with_refund(
+                &req_id,
+                &mq.quote_id,
+                ADDR_VERSION_SQISIGN_L1,
+                &rx,
+                mq.amount_grains,
+                &[0u8; 32],
+                &BEARER_LOCK_HASH,
+                &[],
+                None,
+            );
+            let stmt = SwapMeltStatement {
+                federation_id: fed_id,
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![note.nullifier().unwrap()],
+                out_commitments: vec![cm_chg],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                melt_amount: mq.amount_grains + mq.fee_reserve_grains,
+                fee: 0,
+                bind_digest: bd,
+            };
+            run_bft_round(
+                &nodes,
+                &all,
+                0,
+                ts,
+                BftAction::Melt {
+                    req: MeltRequest {
+                        request_id: req_id,
+                        quote_id: mq.quote_id,
+                        in_tree_id: 0,
+                        out_tree_id: 0,
+                        anchor_root: mint_resp.new_root,
+                        nullifiers: vec![note.nullifier().unwrap()],
+                        out_commitments: vec![cm_chg],
+                        in_lock_hashes: vec![BEARER_LOCK_HASH],
+                        fee: 0,
+                        bind_digest: bd,
+                        stark_proof_b64: BASE64_STD
+                            .encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+                        lock_witnesses: vec![],
+                        refund_note_id: None,
+                        refund_lock_hash: None,
+                        refund_recovery_hint: None,
+                        recovery_hints: vec![],
+                    },
+                },
+            );
+        }
+
+        for n in &nodes {
+            n.sync_vault_utxos_from_l1().unwrap();
+        }
+        let batch_act = nodes[0]
+            .build_melt_batch_proposal_action()
+            .unwrap()
+            .expect("batch proposal must succeed");
+        let batch_id = match run_bft_round(&nodes, &all, 0, ts, batch_act).0 {
+            BftActionOutcome::MeltBatchProposed { batch_id, .. } => batch_id,
+            other => panic!("{other:?}"),
+        };
+        let p0 = nodes[0].sign_local_melt_batch(&batch_id).unwrap();
+        let p1 = nodes[1].sign_local_melt_batch(&batch_id).unwrap();
+        let p2 = nodes[2].sign_local_melt_batch(&batch_id).unwrap();
+        let (_, raw_tx) = nodes[0]
+            .verify_and_assemble_melt_batch(&batch_id, &[p0, p1, p2])
+            .unwrap();
+        let signed_tx = Transaction::from_bytes(&raw_tx).unwrap();
+        assert!(signed_tx.inputs.windows(2).all(|w| w[0] < w[1]));
+        assert!(signed_tx.outputs.windows(2).all(|w| w[0] <= w[1]));
+        // Must pass Scruple L1 canonical tx validation cleanly!
+        rpc.submit_tx(&signed_tx, false)
+            .expect("C4: canonically sorted 2-melt distributed batch must pass submit_tx");
+
+        // 3. C4 multi-input anti-zombie sweep: craft a tiny first input at a HIGHER height than an
+        //    extra Hot Pool UTXO so canonical input sort places the extra UTXO at index 0!
+        let hot0_hash = {
+            let mut g = nodes[0].inner.lock().unwrap();
+            g.vault_keys
+                .derive_address(VaultTier::HotPayoutPool, 0)
+                .unwrap()
+                .addr_hash
+        };
+        // Credit extra UTXO at lower height, then tiny UTXO at higher height.
+        let (extra_txid, extra_h) =
+            rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0_hash, 50_000)]);
+        let (tiny_txid, tiny_h) =
+            rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0_hash, 1_000)]);
+        assert!(extra_h < tiny_h);
+        rpc.mine_empty_blocks(2);
+        for n in &nodes {
+            n.sync_vault_utxos_from_l1().unwrap();
+        }
+        let extra_op = OutPoint {
+            height: extra_h,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let tiny_op = OutPoint {
+            height: tiny_h,
+            tx_index: 0,
+            out_index: 0,
+        };
+        let tiny_inp = PartialInput {
+            outpoint: tiny_op,
+            utxo: Utxo {
+                txid: tiny_txid,
+                output: Output::new_v2(hot0_hash, 1_000),
+                is_coinbase: false,
+            },
+        };
+        let _ = extra_txid;
+        // Inject a Broadcasting batch whose spent_inputs[0] is tiny_inp (1_000 grains < sweep fee + dust).
+        let fake_batch_id = "mb_tiny_az".to_string();
+        let fake_batch = StoredMeltBatch {
+            batch_id: fake_batch_id.clone(),
+            quote_ids: vec![],
+            state: MeltBatchState::Broadcast,
+            l1_txid: [0x55; 32],
+            raw_tx_bytes: vec![],
+            spent_inputs: vec![tiny_inp],
+            input_derivation_indices: vec![0],
+            input_descriptors: vec![],
+            change_descriptor: {
+                let mut g = nodes[0].inner.lock().unwrap();
+                g.vault_keys
+                    .derive_address(VaultTier::HotPayoutPool, 0)
+                    .unwrap()
+                    .descriptor
+            },
+            change_derivation_index: 0,
+            change_amount_grains: 0,
+            change_out_index: None,
+            fee_grains: 500,
+            rbf_count: 0,
+            broadcast_epoch_ts: ts,
+            last_retry_epoch_ts: ts,
+            pending_rbf_txid: None,
+            pending_rbf_raw_tx_bytes: None,
+            pending_rbf_fee_grains: None,
+            pending_rbf_change_amount_grains: None,
+            pending_rbf_change_out_index: None,
+            invalidation_txid: None,
+            invalidation_raw_tx_bytes: None,
+            invalidation_reserved_outpoints: vec![],
+        };
+        for n in &nodes {
+            let wtx = n.storage.begin_write().unwrap();
+            FedStorage::write_melt_batch_in_wtx(&wtx, &fake_batch).unwrap();
+            wtx.commit().unwrap();
+        }
+
+        let az_act = nodes[0]
+            .build_anti_zombie_proposal_action(&fake_batch_id)
+            .unwrap()
+            .expect("multi-input anti-zombie proposal must succeed");
+        run_bft_round(&nodes, &all, 0, ts, az_act);
+        // Verify extra_op (at sorted position 0, NOT tiny_op!) was properly reserved in invalidation_reserved_outpoints!
+        let stored_az = nodes[0]
+            .storage
+            .load_melt_batch(&fake_batch_id)
+            .unwrap()
+            .unwrap();
+        assert_eq!(stored_az.invalidation_reserved_outpoints, vec![extra_op]);
+
+        let az0 = nodes[0]
+            .sign_local_anti_zombie_sweep(&fake_batch_id)
+            .unwrap();
+        let az1 = nodes[1]
+            .sign_local_anti_zombie_sweep(&fake_batch_id)
+            .unwrap();
+        let az2 = nodes[2]
+            .sign_local_anti_zombie_sweep(&fake_batch_id)
+            .unwrap();
+        let (_, az_raw) = nodes[0]
+            .verify_and_assemble_anti_zombie_sweep(&fake_batch_id, &[az0, az1, az2])
+            .unwrap();
+        let az_tx = Transaction::from_bytes(&az_raw).unwrap();
+        assert_eq!(az_tx.inputs, vec![extra_op, tiny_op]);
+        rpc.submit_tx(&az_tx, true)
+            .expect("C4: sorted multi-input anti-zombie sweep must pass submit_tx");
+    }
+
+    #[test]
+    fn wave1_c5_h2_h3_h6_reorg_reservation_inflight_conservation_fast_cap_and_exact_swap_fee() {
+        let fx = build_fixture(
+            Network::Testnet,
+            3,
+            4,
+            FedStorage::in_memory().unwrap(),
+            TestDigestStarkVerifier,
+            |cfg| {
+                cfg.l1_policy.fast_confirmations = Some(1);
+                cfg.l1_policy.fast_mint_max_grains = 10_000;
+                cfg.l1_policy.standard_confirmations = 6;
+                cfg.fees.swap_fee_grains = 1;
+                cfg.hot_signer_policy.hot_pool_cap_grains = 50_000_000;
+            },
+        );
+        let fed_id = fx.engine.federation_id();
+
+        // 1. H3: Small quote (5_000 <= fast_mint_max_grains) overpaid with 500_000 (> 10_000) MUST
+        //    NOT credit at 1 confirmation — must wait for standard_confirmations (6)!
+        let small_q = fx
+            .engine
+            .create_mint_quote(MintQuoteRequest {
+                amount_grains: 5_000,
+            })
+            .unwrap();
+        assert_eq!(small_q.required_confirmations, 1);
+        let (_, small_hash) =
+            parse_bech32m_for_network(&small_q.address, Network::Testnet).unwrap();
+        let (_overpay_txid, _) = fx
+            .rpc
+            .credit_confirmed_outputs(vec![Output::new_v2(small_hash, 500_000)]);
+        fx.engine.tick_l1_sync().unwrap();
+        let after_1 = fx.engine.get_mint_quote(&small_q.quote_id).unwrap();
+        assert_eq!(
+            after_1.state,
+            MintQuoteState::SeenMempool,
+            "H3: overpaid small quote must NOT become Paid at 1 conf"
+        );
+        assert_eq!(after_1.credited_grains, 0);
+
+        fx.rpc.mine_empty_blocks(5); // now 6 confs >= std_confs
+        fx.engine.tick_l1_sync().unwrap();
+        let after_6 = fx.engine.get_mint_quote(&small_q.quote_id).unwrap();
+        assert_eq!(after_6.state, MintQuoteState::Paid);
+        assert_eq!(after_6.credited_grains, 500_000);
+
+        // Mint two 250_000-grain notes from the 500_000-grain deposit.
+        let n1 = Note::new_bearer(fed_id, 0, 250_000, [0xB1; 32]).unwrap();
+        let n2 = Note::new_bearer(fed_id, 0, 250_000, [0xB2; 32]).unwrap();
+        let mint_resp = fx
+            .engine
+            .mint(MintRequest {
+                quote_id: small_q.quote_id,
+                tree_id: 0,
+                outputs: vec![
+                    MintOutputSpec {
+                        amount: 250_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n1.note_id(),
+                        recovery_hint: None,
+                    },
+                    MintOutputSpec {
+                        amount: 250_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n2.note_id(),
+                        recovery_hint: None,
+                    },
+                ],
+            })
+            .unwrap();
+
+        // 2. H6: Exact swap fee check — overpaid swap fee (100 != 1) MUST be rejected!
+        let n_out = Note::new_bearer(fed_id, 0, 249_900, [0xB3; 32]).unwrap();
+        let bd_swap = compute_swap_bind_digest("req_h6_overfee", &[]);
+        let stmt_swap = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![n1.nullifier().unwrap()],
+            out_commitments: vec![n_out.commitment().unwrap()],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 100,
+            bind_digest: bd_swap,
+        };
+        let err_h6 = fx
+            .engine
+            .swap(SwapRequest {
+                request_id: "req_h6_overfee".into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![n1.nullifier().unwrap()],
+                out_commitments: vec![n_out.commitment().unwrap()],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                fee: 100,
+                bind_digest: bd_swap,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt_swap)),
+                lock_witnesses: vec![],
+                recovery_hints: vec![],
+            })
+            .unwrap_err();
+        assert!(
+            matches!(err_h6, FedError::InvalidRequest(_)),
+            "H6: overpaid swap fee must be rejected"
+        );
+
+        // 3. H2 + C5: Submit melt 1 (100_000 payout), broadcast batch mb_1, mine to 1/6 confs,
+        //    sync UTXOs (mb_1's 500_000 input leaves VAULT_UTXOS_TABLE, Hot change ~398_000 enters).
+        //    Submit melt 2 (50_000 payout) while mb_1 is at 1/6 confs -> MUST NOT trip circuit breaker!
+        let rx_addr =
+            format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &[0x44; 32]);
+        let mq1 = fx
+            .engine
+            .create_melt_quote(MeltQuoteRequest {
+                address: rx_addr.clone(),
+                amount_grains: 100_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let cm_c1 = Note::new_bearer(fed_id, 0, 145_000, [0xB4; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd1 = compute_melt_bind_digest_with_refund(
+            "req_h2_m1",
+            &mq1.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x44; 32],
+            100_000,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+            None,
+        );
+        let stmt1 = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![n1.nullifier().unwrap()],
+            out_commitments: vec![cm_c1],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 105_000,
+            fee: 0,
+            bind_digest: bd1,
+        };
+        fx.engine
+            .melt(MeltRequest {
+                request_id: "req_h2_m1".into(),
+                quote_id: mq1.quote_id,
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![n1.nullifier().unwrap()],
+                out_commitments: vec![cm_c1],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                fee: 0,
+                bind_digest: bd1,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt1)),
+                lock_witnesses: vec![],
+                refund_note_id: None,
+                refund_lock_hash: None,
+                refund_recovery_hint: None,
+                recovery_hints: vec![],
+            })
+            .unwrap();
+        let rep1 = fx.engine.tick_melt_batch().unwrap();
+        let mb1_id = rep1.batch_id.expect("mb1 broadcast");
+        let mb1_input_op = fx
+            .engine
+            .storage
+            .load_melt_batch(&mb1_id)
+            .unwrap()
+            .unwrap()
+            .spent_inputs[0]
+            .outpoint;
+
+        // Mine mb1 into 1 block (< 6 std_confs) and sync UTXOs (mb1_input_op is removed from VAULT_UTXOS_TABLE).
+        fx.rpc.mine_mempool_block();
+        fx.engine.tick_l1_sync().unwrap();
+        assert!(
+            !fx.engine
+                .storage
+                .list_vault_utxos()
+                .unwrap()
+                .iter()
+                .any(|u| u.outpoint == mb1_input_op),
+            "spent input should be gone while mb1 is mined at 1 conf"
+        );
+        // C5 test: 1-block reorg orphans mb1's block -> mb1_input_op reappears in rpc.utxos(),
+        // and BOTH sync_vault_utxos_from_l1() and tick_l1_sync() MUST preserve reserved_by_batch = Some(mb1_id)!
+        fx.rpc.simulate_reorg(1, 1);
+        fx.engine.sync_vault_utxos_from_l1().unwrap();
+        let reorg_utxo = fx
+            .engine
+            .storage
+            .list_vault_utxos()
+            .unwrap()
+            .into_iter()
+            .find(|u| u.outpoint == mb1_input_op)
+            .expect("C5: orphaned input must reappear in VAULT_UTXOS_TABLE");
+        assert_eq!(
+            reorg_utxo.reserved_by_batch.as_deref(),
+            Some(mb1_id.as_str()),
+            "C5: sync_vault_utxos_from_l1 MUST preserve active batch reservation across reorg"
+        );
+
+        // Re-broadcast & mine mb1 to 1/6 confs again (via tick_l1_sync retry + 1 mempool block) to verify H2!
+        fx.engine.tick_l1_sync().unwrap();
+        fx.rpc.mine_mempool_block();
+        fx.engine.tick_l1_sync().unwrap();
+        let solv = fx.engine.solvency_snapshot().unwrap();
+        assert!(
+            solv.is_solvent,
+            "H2: federation must remain solvent while mb1 is confirming at 1/6 confs"
+        );
+
+        // Now submit 2nd melt while mb1 is STILL at 1/6 confs -> must succeed without tripping circuit breaker!
+        let mq2 = fx
+            .engine
+            .create_melt_quote(MeltQuoteRequest {
+                address: rx_addr,
+                amount_grains: 50_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let cm_c2 = Note::new_bearer(fed_id, 0, 195_000, [0xB5; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd2 = compute_melt_bind_digest_with_refund(
+            "req_h2_m2",
+            &mq2.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x44; 32],
+            50_000,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+            None,
+        );
+        let stmt2 = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![n2.nullifier().unwrap()],
+            out_commitments: vec![cm_c2],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 55_000,
+            fee: 0,
+            bind_digest: bd2,
+        };
+        fx.engine
+            .melt(MeltRequest {
+                request_id: "req_h2_m2".into(),
+                quote_id: mq2.quote_id,
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![n2.nullifier().unwrap()],
+                out_commitments: vec![cm_c2],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                fee: 0,
+                bind_digest: bd2,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt2)),
+                lock_witnesses: vec![],
+                refund_note_id: None,
+                refund_lock_hash: None,
+                refund_recovery_hint: None,
+                recovery_hints: vec![],
+            })
+            .unwrap();
+        let rep2 = fx
+            .engine
+            .tick_melt_batch()
+            .expect("H2: 2nd melt while 1st batch is at 1/6 confs must NOT trip circuit breaker");
+        assert!(rep2.batch_id.is_some());
+        assert!(!fx.engine.solvency_snapshot().unwrap().circuit_breaker_tripped);
+    }
+
+    #[test]
+    fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
+        use std::sync::{Arc, OnceLock};
+
+        type EngineRef = Arc<OnceLock<Arc<FederationEngine<MockScrupleL1Rpc, PruneRacingVerifier>>>>;
+
+        #[derive(Clone)]
+        struct PruneRacingVerifier {
+            engine_slot: EngineRef,
+            trigger_prune: Arc<std::sync::atomic::AtomicBool>,
+        }
+
+        impl StarkVerifier for PruneRacingVerifier {
+            fn verify_swap_melt(
+                &self,
+                statement: &SwapMeltStatement,
+                proof_bytes: &[u8],
+            ) -> FedResult<()> {
+                TestDigestStarkVerifier.verify_swap_melt(statement, proof_bytes)?;
+                if self
+                    .trigger_prune
+                    .swap(false, std::sync::atomic::Ordering::SeqCst)
+                {
+                    if let Some(eng) = self.engine_slot.get() {
+                        // Simulate concurrent `tick_l1_sync()` pruning sunset Tree 0 while
+                        // `swap()` / `melt()` is off-lock in STARK verification!
+                        let rep = eng.tick_l1_sync().unwrap();
+                        assert_eq!(rep.trees_auto_pruned, 1);
+                    }
+                }
+                Ok(())
+            }
+        }
+
+        let engine_slot: EngineRef = Arc::new(OnceLock::new());
+        let trigger_prune = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let verifier = PruneRacingVerifier {
+            engine_slot: Arc::clone(&engine_slot),
+            trigger_prune: Arc::clone(&trigger_prune),
+        };
+        let fx = build_fixture(
+            Network::Devnet,
+            3,
+            4,
+            FedStorage::in_memory().unwrap(),
+            verifier,
+            |cfg| {
+                cfg.tree_sunset_secs = 10;
+            },
+        );
+        let engine = Arc::new(fx.engine);
+        engine_slot.set(Arc::clone(&engine)).ok().unwrap();
+        let fed_id = engine.federation_id();
+
+        // Mint 2 notes on Tree 0, spend note_spent via swap so its nullifier is in SPENT_NULLIFIERS_TABLE.
+        let q = engine
+            .create_mint_quote(MintQuoteRequest {
+                amount_grains: 200_000,
+            })
+            .unwrap();
+        let (_, qh) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+        fx.rpc
+            .credit_confirmed_outputs(vec![Output::new_v2(qh, 200_000)]);
+        fx.rpc.mine_empty_blocks(2);
+        engine.tick_l1_sync().unwrap();
+        let n_dust = Note::new_bearer(fed_id, 0, 10_000, [0x71; 32]).unwrap();
+        let n_spent = Note::new_bearer(fed_id, 0, 190_000, [0x72; 32]).unwrap();
+        let mint_resp = engine
+            .mint(MintRequest {
+                quote_id: q.quote_id,
+                tree_id: 0,
+                outputs: vec![
+                    MintOutputSpec {
+                        amount: 10_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n_dust.note_id(),
+                        recovery_hint: None,
+                    },
+                    MintOutputSpec {
+                        amount: 190_000,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n_spent.note_id(),
+                        recovery_hint: None,
+                    },
+                ],
+            })
+            .unwrap();
+
+        // Spend n_spent legitimately on Tree 0 first.
+        let n_legit_out = Note::new_bearer(fed_id, 0, 189_999, [0x73; 32]).unwrap();
+        let bd_legit = compute_swap_bind_digest("req_c6_legit", &[]);
+        let stmt_legit = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![n_spent.nullifier().unwrap()],
+            out_commitments: vec![n_legit_out.commitment().unwrap()],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd_legit,
+        };
+        let swap_resp = engine
+            .swap(SwapRequest {
+                request_id: "req_c6_legit".into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: mint_resp.new_root,
+                nullifiers: vec![n_spent.nullifier().unwrap()],
+                out_commitments: vec![n_legit_out.commitment().unwrap()],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                fee: 1,
+                bind_digest: bd_legit,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt_legit)),
+                lock_witnesses: vec![],
+                recovery_hints: vec![],
+            })
+            .unwrap();
+
+        // Force-rotate Tree 0 -> Retired (Tree 1 is now Active) and advance past sunset_unix!
+        assert_eq!(engine.maybe_rotate_active_tree(true).unwrap(), Some(1));
+        let ts_now = engine.info().unwrap().epoch_timestamp;
+        engine
+            .set_consensus_timestamp_for_test(ts_now + 20)
+            .unwrap();
+
+        // Arm the TOCTOU prune race: during off-lock STARK verification, Tree 0 gets auto-pruned
+        // and its SPENT_NULLIFIERS_TABLE partition is wiped. The attacker tries to double-spend
+        // `[n_dust, n_spent]` into active Tree 1!
+        trigger_prune.store(true, std::sync::atomic::Ordering::SeqCst);
+        let n_steal = Note::new_bearer(fed_id, 1, 199_999, [0x74; 32]).unwrap();
+        let bd_attack = compute_swap_bind_digest("req_c6_toctou", &[]);
+        let stmt_attack = SwapMeltStatement {
+            federation_id: fed_id,
+            in_tree_id: 0,
+            out_tree_id: 1,
+            anchor_root: swap_resp.new_root,
+            nullifiers: vec![n_dust.nullifier().unwrap(), n_spent.nullifier().unwrap()],
+            out_commitments: vec![n_steal.commitment().unwrap()],
+            in_lock_hashes: vec![BEARER_LOCK_HASH, BEARER_LOCK_HASH],
+            melt_amount: 0,
+            fee: 1,
+            bind_digest: bd_attack,
+        };
+        let res = engine.swap(SwapRequest {
+            request_id: "req_c6_toctou".into(),
+            in_tree_id: 0,
+            out_tree_id: 1,
+            anchor_root: swap_resp.new_root,
+            nullifiers: vec![n_dust.nullifier().unwrap(), n_spent.nullifier().unwrap()],
+            out_commitments: vec![n_steal.commitment().unwrap()],
+            in_lock_hashes: vec![BEARER_LOCK_HASH, BEARER_LOCK_HASH],
+            fee: 1,
+            bind_digest: bd_attack,
+            stark_proof_b64: BASE64_STD
+                .encode(TestDigestStarkVerifier::make_test_proof(&stmt_attack)),
+            lock_witnesses: vec![],
+            recovery_hints: vec![],
+        });
+        assert!(
+            matches!(res, Err(FedError::PrunedTree(0))),
+            "C6: single-host swap racing against sunset prune MUST fail with PrunedTree(0), got {res:?}"
+        );
+
+        // Also verify single-host `melt()` racing against sunset prune rejects with PrunedTree(0)!
+        let engine_slot2: EngineRef = Arc::new(OnceLock::new());
+        let trigger_prune2 = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let verifier2 = PruneRacingVerifier {
+            engine_slot: Arc::clone(&engine_slot2),
+            trigger_prune: Arc::clone(&trigger_prune2),
+        };
+        let fx2 = build_fixture(
+            Network::Devnet,
+            3,
+            4,
+            FedStorage::in_memory().unwrap(),
+            verifier2,
+            |cfg| {
+                cfg.tree_sunset_secs = 10;
+            },
+        );
+        let engine2 = Arc::new(fx2.engine);
+        engine_slot2.set(Arc::clone(&engine2)).ok().unwrap();
+        let fed2 = engine2.federation_id();
+        let q2 = engine2
+            .create_mint_quote(MintQuoteRequest {
+                amount_grains: 200_000,
+            })
+            .unwrap();
+        let (_, qh2) = parse_bech32m_for_network(&q2.address, Network::Devnet).unwrap();
+        fx2.rpc
+            .credit_confirmed_outputs(vec![Output::new_v2(qh2, 200_000)]);
+        fx2.rpc.mine_empty_blocks(2);
+        engine2.tick_l1_sync().unwrap();
+        let nm = Note::new_bearer(fed2, 0, 200_000, [0x75; 32]).unwrap();
+        let mr2 = engine2
+            .mint(MintRequest {
+                quote_id: q2.quote_id,
+                tree_id: 0,
+                outputs: vec![MintOutputSpec {
+                    amount: 200_000,
+                    lock_hash: BEARER_LOCK_HASH,
+                    note_id: nm.note_id(),
+                    recovery_hint: None,
+                }],
+            })
+            .unwrap();
+        assert_eq!(engine2.maybe_rotate_active_tree(true).unwrap(), Some(1));
+        let ts2 = engine2.info().unwrap().epoch_timestamp;
+        engine2.set_consensus_timestamp_for_test(ts2 + 20).unwrap();
+        let rx_m = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &[0x33; 32]);
+        let mq_m = engine2
+            .create_melt_quote(MeltQuoteRequest {
+                address: rx_m,
+                amount_grains: 50_000,
+                speed: MeltSpeed::Batched,
+            })
+            .unwrap();
+        let cm_mchg = Note::new_bearer(fed2, 1, 145_000, [0x76; 32])
+            .unwrap()
+            .commitment()
+            .unwrap();
+        let bd_m = compute_melt_bind_digest_with_refund(
+            "req_c6_melt_race",
+            &mq_m.quote_id,
+            ADDR_VERSION_SQISIGN_L1,
+            &[0x33; 32],
+            50_000,
+            &[0u8; 32],
+            &BEARER_LOCK_HASH,
+            &[],
+            None,
+        );
+        let stmt_m = SwapMeltStatement {
+            federation_id: fed2,
+            in_tree_id: 0,
+            out_tree_id: 1,
+            anchor_root: mr2.new_root,
+            nullifiers: vec![nm.nullifier().unwrap()],
+            out_commitments: vec![cm_mchg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            melt_amount: 55_000,
+            fee: 0,
+            bind_digest: bd_m,
+        };
+        trigger_prune2.store(true, std::sync::atomic::Ordering::SeqCst);
+        let melt_res = engine2.melt(MeltRequest {
+            request_id: "req_c6_melt_race".into(),
+            quote_id: mq_m.quote_id,
+            in_tree_id: 0,
+            out_tree_id: 1,
+            anchor_root: mr2.new_root,
+            nullifiers: vec![nm.nullifier().unwrap()],
+            out_commitments: vec![cm_mchg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: bd_m,
+            stark_proof_b64: BASE64_STD
+                .encode(TestDigestStarkVerifier::make_test_proof(&stmt_m)),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        });
+        assert!(
+            matches!(melt_res, Err(FedError::PrunedTree(0))),
+            "C6: single-host melt racing against sunset prune MUST fail with PrunedTree(0), got {melt_res:?}"
+        );
     }
 }

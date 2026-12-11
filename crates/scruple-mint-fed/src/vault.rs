@@ -78,6 +78,11 @@ pub struct ConservationInputs {
     pub total_minted_grains: u64,
     pub total_confirmed_melted_grains: u64,
     pub total_swap_fees_grains: u64,
+    /// Liabilities (`payout + fee_reserve + fee`) of active unfinalized melt batches whose L1 tx
+    /// is verified `confirmed` (`>= 1` conf) on local L1 RPC, whose spent inputs are already absent
+    /// from the confirmed UTXO set, and whose melts' nullifiers are locked in `PENDING_NULLIFIERS_TABLE` (H2).
+    #[serde(default)]
+    pub inflight_mined_melt_liabilities_grains: u64,
 }
 
 impl ConservationInputs {
@@ -85,11 +90,13 @@ impl ConservationInputs {
         u128::from(self.confirmed_cold_utxos_grains) + u128::from(self.confirmed_hot_utxos_grains)
     }
 
-    /// Outstanding eCash liabilities: `max(0, minted - confirmed_melted - swap_fees)`.
+    /// Outstanding eCash liabilities:
+    /// `max(0, minted - confirmed_melted - swap_fees - inflight_mined_melt_liabilities)`.
     pub fn outstanding_liabilities_grains(&self) -> u128 {
         u128::from(self.total_minted_grains)
             .saturating_sub(u128::from(self.total_confirmed_melted_grains))
             .saturating_sub(u128::from(self.total_swap_fees_grains))
+            .saturating_sub(u128::from(self.inflight_mined_melt_liabilities_grains))
     }
 
     /// Returns `true` iff `sum(Confirmed L1 Vault UTXOs) >= Minted - ConfirmedMelted - SwapFees`.
@@ -594,11 +601,12 @@ impl VaultKeyManager {
     }
 
     /// Decide whether a new deposit quote routes directly to Cold Reserve Vault or Hot Payout Pool
-    /// per SIP-0002 v1.1 §5.2:
-    /// - Whenever `hot_pool_balance >= hot_pool_cap_grains`, ALL new deposits route directly to
-    ///   air-gapped Cold Reserve Vault.
-    /// - If Cold Reserve has pre-derived pubkeys available and `hot_pool_balance + amount > cap`,
-    ///   route to Cold Reserve.
+    /// per SIP-0002 v1.1 §5.2 & H1:
+    /// - Whenever `hot_pool_balance >= hot_pool_cap_grains` or `hot_pool_balance + amount > cap`,
+    ///   new deposits MUST route directly to air-gapped Cold Reserve Vault.
+    /// - If Cold Reserve pre-derived HD slots are exhausted at `next_cold_index`, returns
+    ///   `Err(FedError::PolicyViolation)` (HTTP 503) rather than silently spilling Cold deposits
+    ///   into the online Hot Payout Pool!
     /// - Otherwise, small deposits may route to Hot Payout Pool to replenish hot liquidity.
     pub fn select_deposit_tier(
         &self,
@@ -606,20 +614,19 @@ impl VaultKeyManager {
         deposit_amount_grains: u64,
         policy: &HotSignerPolicy,
         next_cold_index: u32,
-    ) -> VaultTier {
-        let has_cold_slot = self.cold_pubkey_batches.contains_key(&next_cold_index);
-        if !has_cold_slot {
-            return VaultTier::HotPayoutPool;
+    ) -> FedResult<VaultTier> {
+        let should_route_cold = hot_pool_balance_grains >= policy.hot_pool_cap_grains
+            || hot_pool_balance_grains.saturating_add(deposit_amount_grains)
+                > policy.hot_pool_cap_grains;
+        if should_route_cold {
+            if !self.cold_pubkey_batches.contains_key(&next_cold_index) {
+                return Err(FedError::PolicyViolation(format!(
+                    "cold reserve HD address pool exhausted at index {next_cold_index}; refusing to spill Cold deposit into Hot Payout Pool"
+                )));
+            }
+            return Ok(VaultTier::ColdReserve);
         }
-        if hot_pool_balance_grains >= policy.hot_pool_cap_grains {
-            return VaultTier::ColdReserve;
-        }
-        if hot_pool_balance_grains.saturating_add(deposit_amount_grains)
-            > policy.hot_pool_cap_grains
-        {
-            return VaultTier::ColdReserve;
-        }
-        VaultTier::HotPayoutPool
+        Ok(VaultTier::HotPayoutPool)
     }
 }
 
@@ -793,8 +800,10 @@ impl IsolatedHotSigner {
                 );
             }
         }
-        if change_address.tier != VaultTier::HotPayoutPool {
-            return Err(self.trip("melt batch change address is not in Hot Payout Pool"));
+        if change_address.tier != VaultTier::HotPayoutPool || change_address.index != 0 {
+            return Err(self.trip(
+                "melt batch change address must be reserved Hot Payout Pool index 0",
+            ));
         }
 
         // 5. Assemble deterministic canonical outputs (<= 63 melt payouts + optional 1 Hot change).
@@ -966,11 +975,14 @@ impl IsolatedHotSigner {
             ));
         }
         if sweep_dest.tier != VaultTier::HotPayoutPool
+            || sweep_dest.index != 0
             || sweep_inputs
                 .iter()
                 .any(|u| u.tier != VaultTier::HotPayoutPool)
         {
-            return Err(self.trip("anti-zombie sweep must operate strictly within Hot Payout Pool"));
+            return Err(self.trip(
+                "anti-zombie sweep must operate strictly within Hot Payout Pool and return to reserved index 0",
+            ));
         }
 
         let fee = estimate_multisig_tx_fee(
@@ -1585,7 +1597,6 @@ mod tests {
                 .unwrap();
 
         let hot0 = vault.derive_address(VaultTier::HotPayoutPool, 0).unwrap();
-        let hot1 = vault.derive_address(VaultTier::HotPayoutPool, 1).unwrap();
         assert!(hot0.address.starts_with("txsl1z"));
 
         let hot_utxo = VaultUtxoRecord {
@@ -1630,6 +1641,7 @@ mod tests {
             total_minted_grains: 100_000_000,
             total_confirmed_melted_grains: 0,
             total_swap_fees_grains: 0,
+            inflight_mined_melt_liabilities_grains: 0,
         };
         let signed = signer
             .authorize_and_sign_melt_batch(
@@ -1637,7 +1649,7 @@ mod tests {
                 solvent,
                 std::slice::from_ref(&ok_melt),
                 std::slice::from_ref(&hot_utxo),
-                &hot1,
+                &hot0,
                 &vault,
             )
             .unwrap();
@@ -1656,7 +1668,7 @@ mod tests {
                 solvent,
                 &[over_limit_melt],
                 std::slice::from_ref(&hot_utxo),
-                &hot1,
+                &hot0,
                 &vault,
             )
             .unwrap_err();
@@ -1671,6 +1683,7 @@ mod tests {
             total_minted_grains: 100_000_000,
             total_confirmed_melted_grains: 0,
             total_swap_fees_grains: 0,
+            inflight_mined_melt_liabilities_grains: 0,
         };
         let err2 = signer
             .authorize_and_sign_melt_batch(
@@ -1678,7 +1691,7 @@ mod tests {
                 insolvent,
                 &[ok_melt],
                 &[hot_utxo],
-                &hot1,
+                &hot0,
                 &vault,
             )
             .unwrap_err();

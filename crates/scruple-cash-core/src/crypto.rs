@@ -34,6 +34,7 @@ pub const DOMAIN_HTLC: &[u8] = b"scruple-ecash-htlc-v1";
 pub const DOMAIN_SPEND: &[u8] = b"scruple-ecash-spend-v1";
 pub const DOMAIN_TOKEN: &[u8] = b"scruple-ecash-token-v1";
 pub const DOMAIN_BIND: &[u8] = b"scruple-ecash-bind-v1";
+pub const DOMAIN_MINT_QUOTE: &[u8] = b"scruple-ecash-mint-quote-v1";
 
 /// Context byte for `bind_digest` on `POST /v1/swap`.
 pub const BIND_CONTEXT_SWAP: u8 = 0x01;
@@ -192,6 +193,37 @@ pub fn compute_federation_id(
         hasher.update(&g.canonical_bytes());
     }
     Ok(*hasher.finalize().as_bytes())
+}
+
+/// Compute the canonical quorum attestation digest for a [`crate::MintQuote`] (C7):
+///
+/// ```text
+/// BLAKE3(
+///     "scruple-ecash-mint-quote-v1"
+///     || fed_id (32 B)
+///     || u32_le(quote_id.len()) || quote_id
+///     || u32_le(address.len())  || address
+///     || u64_le(amount_grains)
+///     || u64_le(expiry_unix)
+/// )
+/// ```
+pub fn compute_mint_quote_attestation_digest(
+    fed_id: &Hash32,
+    quote_id: &str,
+    address: &str,
+    amount_grains: u64,
+    expiry_unix: u64,
+) -> Hash32 {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_MINT_QUOTE);
+    hasher.update(fed_id);
+    hasher.update(&(quote_id.len() as u32).to_le_bytes());
+    hasher.update(quote_id.as_bytes());
+    hasher.update(&(address.len() as u32).to_le_bytes());
+    hasher.update(address.as_bytes());
+    hasher.update(&amount_grains.to_le_bytes());
+    hasher.update(&expiry_unix.to_le_bytes());
+    *hasher.finalize().as_bytes()
 }
 
 /// Sentinel byte separating `change_hints` from an optional Path B `refund_recovery_hint` inside
@@ -760,5 +792,19 @@ mod tests {
 
         // Empty outputs rejected.
         assert!(validate_and_compute_mint_commitments(&fed, 0, 0, &[]).is_err());
+    }
+
+    #[test]
+    fn mint_quote_attestation_digest_is_domain_separated_and_collision_free() {
+        let fed = [0x42u8; 32];
+        let d1 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_000, 1_800_000_000);
+        let d2 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabd", 100_000, 1_800_000_000);
+        let d3 = compute_mint_quote_attestation_digest(&fed, "mq_1x", "sl1zabc", 100_000, 1_800_000_000);
+        let d4 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_001, 1_800_000_000);
+        let d5 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_000, 1_800_000_001);
+        assert_ne!(d1, d2);
+        assert_ne!(d1, d3, "length-prefixed strings must prevent boundary ambiguity");
+        assert_ne!(d1, d4);
+        assert_ne!(d1, d5);
     }
 }
