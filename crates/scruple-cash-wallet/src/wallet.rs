@@ -792,7 +792,11 @@ impl Wallet {
         if client.urls().len() > 1 {
             let threshold = rec_info.custody.threshold as usize;
             let mut matched_quorum = false;
-            for attempt in 0..2usize {
+            const RETRY_BACKOFFS_MS: [u64; 3] = [100, 250, 500];
+            for attempt in 0..=RETRY_BACKOFFS_MS.len() {
+                if attempt > 0 {
+                    tokio::time::sleep(Duration::from_millis(RETRY_BACKOFFS_MS[attempt - 1])).await;
+                }
                 let mut set = tokio::task::JoinSet::new();
                 for idx in 0..client.urls().len() {
                     let c = client.clone();
@@ -818,9 +822,6 @@ impl Wallet {
                 }
                 if matched_quorum {
                     break;
-                }
-                if attempt == 0 {
-                    tokio::time::sleep(Duration::from_millis(50)).await;
                 }
             }
             if !matched_quorum {
@@ -859,14 +860,77 @@ impl Wallet {
             .info
             .clone();
         let client = self.client_for(fed_id)?;
-        let quote = client.get_mint_quote(quote_id).await?;
-        if quote.quote_id != quote_id {
-            return Err(WalletError::InvalidResponse(format!(
-                "poll_mint_quote returned quote_id {:?}, expected {quote_id:?}",
-                quote.quote_id
-            )));
-        }
-        verify_mint_quote_sigs(&rec_info, &quote)?;
+        let quote = if client.urls().len() == 1 {
+            let q = client.get_mint_quote_at(quote_id, 0).await?;
+            if q.quote_id != quote_id {
+                return Err(WalletError::InvalidResponse(format!(
+                    "poll_mint_quote returned quote_id {:?}, expected {quote_id:?}",
+                    q.quote_id
+                )));
+            }
+            verify_mint_quote_sigs(&rec_info, &q)?;
+            q
+        } else {
+            let mut set = tokio::task::JoinSet::new();
+            for idx in 0..client.urls().len() {
+                let c = client.clone();
+                let qid = quote_id.to_string();
+                set.spawn(async move { c.get_mint_quote_at(&qid, idx).await });
+            }
+
+            let mut best_quote: Option<MintQuote> = None;
+            let mut last_err: Option<WalletError> = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(q)) => {
+                        if q.quote_id != quote_id {
+                            last_err = Some(WalletError::InvalidResponse(format!(
+                                "poll_mint_quote returned quote_id {:?}, expected {quote_id:?}",
+                                q.quote_id
+                            )));
+                            continue;
+                        }
+                        if let Err(e) = verify_mint_quote_sigs(&rec_info, &q) {
+                            last_err = Some(e);
+                            continue;
+                        }
+                        let is_better = match &best_quote {
+                            None => true,
+                            Some(cur) => {
+                                (
+                                    mint_quote_state_rank(q.state),
+                                    q.confirmations,
+                                    q.credited_grains,
+                                ) > (
+                                    mint_quote_state_rank(cur.state),
+                                    cur.confirmations,
+                                    cur.credited_grains,
+                                )
+                            }
+                        };
+                        if is_better {
+                            best_quote = Some(q);
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => {
+                        last_err = Some(WalletError::Transport(format!(
+                            "poll_mint_quote task join error: {e}"
+                        )));
+                    }
+                }
+            }
+
+            best_quote.ok_or_else(|| {
+                last_err.unwrap_or_else(|| {
+                    WalletError::Transport(format!(
+                        "no guardian returned a valid attested mint quote for {quote_id}"
+                    ))
+                })
+            })?
+        };
         let existing_counter = self
             .data
             .pending_mint_quotes
@@ -3985,6 +4049,17 @@ fn derive_receive_request_id(
     h.update(nf0);
     h.update(&note_id);
     format!("rx_{}", hex::encode(&h.finalize().as_bytes()[..12]))
+}
+
+fn mint_quote_state_rank(state: MintQuoteState) -> u8 {
+    match state {
+        MintQuoteState::Issued => 5,
+        MintQuoteState::Paid => 4,
+        MintQuoteState::SeenMempool => 3,
+        MintQuoteState::Unpaid => 2,
+        MintQuoteState::Expired => 1,
+        MintQuoteState::DoubleSpendDetected => 0,
+    }
 }
 
 fn is_tree_rotation_rejection(err: &WalletError) -> bool {

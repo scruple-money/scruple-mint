@@ -131,6 +131,14 @@ pub fn verify_quorum_epoch_attestation(
     )
     .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
 
+    let max_sigs = info.custody.guardians_total as usize;
+    if sigs.len() > max_sigs {
+        return Err(WalletError::InvalidAttestation(format!(
+            "guardian signature vector length {} exceeds guardians_total {max_sigs}",
+            sigs.len()
+        )));
+    }
+
     let digest = epoch_attestation_digest(
         &info.federation_id,
         epoch_id,
@@ -187,6 +195,15 @@ pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> Walle
         info.custody.guardians_total,
     )
     .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
+
+    let max_sigs = info.custody.guardians_total as usize;
+    if quote.guardian_sigs.len() > max_sigs {
+        return Err(WalletError::InvalidAttestation(format!(
+            "mint quote {} guardian signature vector length {} exceeds guardians_total {max_sigs}",
+            quote.quote_id,
+            quote.guardian_sigs.len()
+        )));
+    }
 
     let digest = compute_mint_quote_attestation_digest(
         &info.federation_id,

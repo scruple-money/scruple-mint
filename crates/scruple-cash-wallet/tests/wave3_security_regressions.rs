@@ -21,11 +21,12 @@ use tokio::sync::watch;
 use scruple_cash_core::{
     compute_htlc_digest, compute_mint_quote_attestation_digest, derive_multisig_pubkey,
     format_address_bech32m, parse_bech32m_for_network, CheckStateResponse, CompactNote,
-    FederationInfo, GuardianDescriptor, Hash32, MeltQuote, MeltSpeed, MeltState, MintQuote,
-    Network, NullifierState, RestoreResponse, SwapResponse, TokenV1,
+    FederationInfo, GuardianDescriptor, GuardianSignature, Hash32, MeltQuote, MeltSpeed, MeltState,
+    MintQuote, MintQuoteState, Network, NullifierState, RestoreResponse, SwapResponse, TokenV1,
     ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
 };
 use scruple_cash_wallet::{
+    epoch_attestation_digest, verify_mint_quote_sigs, verify_quorum_epoch_attestation,
     verify_swap_response, PendingMeltRecord, Wallet, WalletError, WalletNoteState,
 };
 use scruple_mint_api::{build_router, serve_listener, ApiConfig, ApiState, RateLimitConfig};
@@ -1353,6 +1354,438 @@ async fn h9_single_lying_guardian_cannot_wipe_notes_or_hide_restore_hints() {
     assert_eq!(summaries[0].unspent_notes_restored, 1);
     assert_eq!(summaries[0].restored_balance_grains, 100_000);
     assert_eq!(restored.balance_for_federation(&fed_id), 100_000);
+
+    let _ = tx0.send(true);
+    let _ = tx1.send(true);
+    let _ = tx2.send(true);
+    let _ = tx3.send(true);
+    let _ = fed_tx.send(true);
+}
+
+// ---------------------------------------------------------------------------
+// PR #1 Review #4: `poll_mint_quote` survives lagging, 404, or Byzantine
+//                  guardians and prefers the most progressed valid state.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pr1_review_4_poll_mint_quote_survives_lagging_and_byzantine_guardians() {
+    #[derive(Clone, Copy)]
+    enum PollFault {
+        Honest,
+        NotFound404,
+        StripSigs,
+        LaggingUnpaid,
+        WrongQuoteId,
+    }
+
+    let g0_fault = Arc::new(Mutex::new(PollFault::Honest));
+    let g1_fault = Arc::new(Mutex::new(PollFault::Honest));
+    let g2_fault = Arc::new(Mutex::new(PollFault::Honest));
+    let g3_fault = Arc::new(Mutex::new(PollFault::Honest));
+
+    let make_ic = |fault: Arc<Mutex<PollFault>>| -> InterceptFn {
+        Arc::new(move |method, path, _req, resp| {
+            if method == "GET" && path.starts_with("/v1/mint/quote/xsl/") {
+                match *fault.lock().unwrap() {
+                    PollFault::Honest => return None,
+                    PollFault::NotFound404 => {
+                        return Some(http_json(
+                            404,
+                            r#"{"code":404,"detail":"quote not yet replicated"}"#,
+                        ));
+                    }
+                    PollFault::StripSigs => {
+                        if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp) {
+                            q.guardian_sigs.clear();
+                            return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        }
+                    }
+                    PollFault::LaggingUnpaid => {
+                        if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp) {
+                            q.state = MintQuoteState::Unpaid;
+                            q.confirmations = 0;
+                            q.credited_grains = 0;
+                            q.l1_txid = None;
+                            return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        }
+                    }
+                    PollFault::WrongQuoteId => {
+                        if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp) {
+                            q.quote_id = "mq_wrong_id".to_string();
+                            return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                        }
+                    }
+                }
+            }
+            None
+        })
+    };
+
+    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let upstream_addr = up_listener.local_addr().unwrap();
+
+    let (u0, tx0) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g0_fault))).await;
+    let (u1, tx1) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g1_fault))).await;
+    let (u2, tx2) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g2_fault))).await;
+    let (u3, tx3) = spawn_http_proxy(upstream_addr, make_ic(Arc::clone(&g3_fault))).await;
+    let urls = vec![u0, u1, u2, u3];
+
+    let mut cold_seeds = Vec::new();
+    let mut hot_seeds = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut signers = Vec::new();
+    for i in 0u8..4 {
+        let bft = GuardianBftKeypair::from_seed(i, &[81u8.wrapping_add(i + 1); 32]);
+        let cold_seed = [81u8.wrapping_add(i + 30); 64];
+        let hot_seed = [81u8.wrapping_add(i + 60); 64];
+        descriptors.push(GuardianDescriptor {
+            guardian_id: i,
+            name: format!("g{i}"),
+            url: urls[i as usize].clone(),
+            mldsa65_pk: bft.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
+        });
+        signers.push(bft);
+        cold_seeds.push(cold_seed);
+        hot_seeds.push(hot_seed);
+    }
+    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
+    let vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
+            .unwrap();
+    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::in_memory().unwrap(),
+            rpc.clone(),
+            ScrupleCashZkVerifier,
+        )
+        .unwrap(),
+    );
+    let fed_id = engine.federation_id();
+    let state = ApiState::new(
+        Arc::clone(&engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    );
+    let (fed_tx, fed_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_listener(up_listener, build_router(state), fed_rx).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+    wallet.join_federation(&urls, None).await.unwrap();
+
+    // Create quote and fund L1 deposit so backing engine transitions quote to `Paid`.
+    let q = wallet.mint_quote(&fed_id, 75_000).await.unwrap();
+    let (_v, h) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(h, 75_000)]);
+    rpc.mine_empty_blocks(3);
+    engine.tick_l1_sync().unwrap();
+
+    // Case 1: g0 returns 404, g1 strips guardian_sigs, g2 returns wrong quote_id, g3 is honest Paid.
+    *g0_fault.lock().unwrap() = PollFault::NotFound404;
+    *g1_fault.lock().unwrap() = PollFault::StripSigs;
+    *g2_fault.lock().unwrap() = PollFault::WrongQuoteId;
+    *g3_fault.lock().unwrap() = PollFault::Honest;
+    let polled = wallet.poll_mint_quote(&fed_id, &q.quote_id).await.unwrap();
+    assert_eq!(polled.state, MintQuoteState::Paid);
+    assert_eq!(polled.credited_grains, 75_000);
+
+    // Case 2: g0 returns lagging valid-signed Unpaid, g1 returns 404, g2 strips sigs, g3 is Paid.
+    // `poll_mint_quote` MUST prefer Paid over lagging Unpaid!
+    *g0_fault.lock().unwrap() = PollFault::LaggingUnpaid;
+    *g1_fault.lock().unwrap() = PollFault::NotFound404;
+    *g2_fault.lock().unwrap() = PollFault::StripSigs;
+    *g3_fault.lock().unwrap() = PollFault::Honest;
+    let polled_lag = wallet.poll_mint_quote(&fed_id, &q.quote_id).await.unwrap();
+    assert_eq!(polled_lag.state, MintQuoteState::Paid);
+
+    // Case 3: When ALL guardians fail attestation, `poll_mint_quote` MUST still fail cleanly.
+    *g0_fault.lock().unwrap() = PollFault::StripSigs;
+    *g1_fault.lock().unwrap() = PollFault::StripSigs;
+    *g2_fault.lock().unwrap() = PollFault::StripSigs;
+    *g3_fault.lock().unwrap() = PollFault::StripSigs;
+    let err_all = wallet
+        .poll_mint_quote(&fed_id, &q.quote_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_all, WalletError::InvalidAttestation(_)),
+        "expected InvalidAttestation when all guardians strip sigs, got {err_all:?}"
+    );
+
+    // Case 4: `Wallet::mint` succeeds even while g0 is lagging Unpaid, g1 returns 404, and g2 strips sigs.
+    *g0_fault.lock().unwrap() = PollFault::LaggingUnpaid;
+    *g1_fault.lock().unwrap() = PollFault::NotFound404;
+    *g2_fault.lock().unwrap() = PollFault::StripSigs;
+    *g3_fault.lock().unwrap() = PollFault::Honest;
+    let (note, _resp) = wallet.mint(&fed_id, &q.quote_id).await.unwrap();
+    assert_eq!(note.amount, 75_000);
+    assert_eq!(wallet.balance_for_federation(&fed_id), 75_000);
+
+    let _ = tx0.send(true);
+    let _ = tx1.send(true);
+    let _ = tx2.send(true);
+    let _ = tx3.send(true);
+    let _ = fed_tx.send(true);
+}
+
+// ---------------------------------------------------------------------------
+// PR #1 Review #5: Cap client-side signature vectors against CPU DoS.
+// ---------------------------------------------------------------------------
+
+#[test]
+fn pr1_review_5_rejects_oversized_signature_vectors() {
+    let mut cold_seeds = Vec::new();
+    let mut hot_seeds = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut signers = Vec::new();
+    for i in 0u8..4 {
+        let bft = GuardianBftKeypair::from_seed(i, &[91u8.wrapping_add(i + 1); 32]);
+        let cold_seed = [91u8.wrapping_add(i + 30); 64];
+        let hot_seed = [91u8.wrapping_add(i + 60); 64];
+        descriptors.push(GuardianDescriptor {
+            guardian_id: i,
+            name: format!("g{i}"),
+            url: format!("http://127.0.0.1:{}", 18000 + i as u16),
+            mldsa65_pk: bft.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
+        });
+        signers.push(bft);
+        cold_seeds.push(cold_seed);
+        hot_seeds.push(hot_seed);
+    }
+    let quorum = GuardianQuorum::new(3, &descriptors, signers.clone()).unwrap();
+    let vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
+            .unwrap();
+    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let engine = FederationEngine::new(
+        cfg,
+        quorum,
+        vault_keys,
+        FedStorage::in_memory().unwrap(),
+        rpc,
+        ScrupleCashZkVerifier,
+    )
+    .unwrap();
+    let info = engine.info().unwrap();
+    assert_eq!(info.custody.guardians_total, 4);
+
+    // 1. `verify_quorum_epoch_attestation`: 4 valid sigs pass; 5 sigs (> guardians_total) fail immediately.
+    let anchor_root = [0x42u8; 32];
+    let epoch_digest =
+        epoch_attestation_digest(&info.federation_id, 1, 1_800_000_100, 0, 1, &anchor_root);
+    let mut epoch_sigs: Vec<GuardianSignature> = signers
+        .iter()
+        .map(|s| s.sign(&epoch_digest).unwrap())
+        .collect();
+    verify_quorum_epoch_attestation(
+        &info,
+        1,
+        1_800_000_100,
+        0,
+        1,
+        &anchor_root,
+        &epoch_sigs,
+    )
+    .expect("exact guardians_total (4) valid sigs must succeed");
+
+    // Adding even 1 extra entry (len == 5 > guardians_total == 4) must be rejected.
+    epoch_sigs.push(GuardianSignature {
+        guardian_id: 99,
+        signature: vec![0xAA; 64],
+    });
+    let err_epoch = verify_quorum_epoch_attestation(
+        &info,
+        1,
+        1_800_000_100,
+        0,
+        1,
+        &anchor_root,
+        &epoch_sigs,
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err_epoch, WalletError::InvalidAttestation(_)),
+        "expected InvalidAttestation for oversized epoch sigs (5 > 4), got {err_epoch:?}"
+    );
+
+    // Large bogus vector (DoS payload) must also be rejected immediately.
+    let dos_sigs: Vec<GuardianSignature> = (0..512)
+        .map(|i| GuardianSignature {
+            guardian_id: (i % 4) as u8,
+            signature: vec![0u8; 3309],
+        })
+        .collect();
+    let err_epoch_dos = verify_quorum_epoch_attestation(
+        &info,
+        1,
+        1_800_000_100,
+        0,
+        1,
+        &anchor_root,
+        &dos_sigs,
+    )
+    .unwrap_err();
+    assert!(matches!(err_epoch_dos, WalletError::InvalidAttestation(_)));
+
+    // 2. `verify_mint_quote_sigs`: 4 valid sigs pass; 5 sigs (> guardians_total) fail immediately.
+    let addr = format_address_bech32m(
+        Network::Devnet,
+        ADDR_VERSION_MULTISIG_SQISIGN_L1,
+        &[0x55; 32],
+    );
+    let mq_digest = compute_mint_quote_attestation_digest(
+        &info.federation_id,
+        "mq_test_oversized",
+        &addr,
+        100_000,
+        1_800_003_600,
+    );
+    let valid_mq_sigs: Vec<GuardianSignature> = signers
+        .iter()
+        .map(|s| s.sign(&mq_digest).unwrap())
+        .collect();
+    let mut quote = MintQuote {
+        quote_id: "mq_test_oversized".to_string(),
+        address: addr,
+        amount_grains: 100_000,
+        credited_grains: 0,
+        confirmations: 0,
+        required_confirmations: 3,
+        state: MintQuoteState::Unpaid,
+        expiry_unix: 1_800_003_600,
+        monitor_until_unix: 1_800_010_000,
+        l1_txid: None,
+        guardian_sigs: valid_mq_sigs,
+    };
+    verify_mint_quote_sigs(&info, &quote)
+        .expect("exact guardians_total (4) valid mint quote sigs must succeed");
+
+    quote.guardian_sigs.push(GuardianSignature {
+        guardian_id: 99,
+        signature: vec![0xBB; 64],
+    });
+    let err_mq = verify_mint_quote_sigs(&info, &quote).unwrap_err();
+    assert!(
+        matches!(err_mq, WalletError::InvalidAttestation(_)),
+        "expected InvalidAttestation for oversized mint quote sigs (5 > 4), got {err_mq:?}"
+    );
+
+    quote.guardian_sigs = dos_sigs;
+    let err_mq_dos = verify_mint_quote_sigs(&info, &quote).unwrap_err();
+    assert!(matches!(err_mq_dos, WalletError::InvalidAttestation(_)));
+}
+
+// ---------------------------------------------------------------------------
+// PR #1 Review #13: WAN-friendly retry backoff in `mint_quote` cross-check.
+// ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn pr1_review_13_mint_quote_crosscheck_recovers_after_delayed_peer_replication() {
+    let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
+        .await
+        .unwrap();
+    let upstream_addr = up_listener.local_addr().unwrap();
+
+    // Simulate WAN replication lag: peers 1, 2, 3 return 404 on their first 2 GET attempts
+    // (exceeding the old single 50ms retry) and succeed on the 3rd attempt.
+    let make_lagging_peer = || -> InterceptFn {
+        let gets = Arc::new(AtomicUsize::new(0));
+        Arc::new(move |method, path, _req, _resp| {
+            if method == "PRE:GET" && path.starts_with("/v1/mint/quote/xsl/") {
+                let n = gets.fetch_add(1, Ordering::SeqCst);
+                if n < 2 {
+                    return Some(http_json(
+                        404,
+                        r#"{"code":404,"detail":"CommitQc not yet persisted on peer"}"#,
+                    ));
+                }
+            }
+            None
+        })
+    };
+
+    let honest_ic: InterceptFn = Arc::new(|_, _, _, _| None);
+    let (u0, tx0) = spawn_http_proxy(upstream_addr, honest_ic).await;
+    let (u1, tx1) = spawn_http_proxy(upstream_addr, make_lagging_peer()).await;
+    let (u2, tx2) = spawn_http_proxy(upstream_addr, make_lagging_peer()).await;
+    let (u3, tx3) = spawn_http_proxy(upstream_addr, make_lagging_peer()).await;
+    let urls = vec![u0, u1, u2, u3];
+
+    let mut cold_seeds = Vec::new();
+    let mut hot_seeds = Vec::new();
+    let mut descriptors = Vec::new();
+    let mut signers = Vec::new();
+    for i in 0u8..4 {
+        let bft = GuardianBftKeypair::from_seed(i, &[101u8.wrapping_add(i + 1); 32]);
+        let cold_seed = [101u8.wrapping_add(i + 30); 64];
+        let hot_seed = [101u8.wrapping_add(i + 60); 64];
+        descriptors.push(GuardianDescriptor {
+            guardian_id: i,
+            name: format!("g{i}"),
+            url: urls[i as usize].clone(),
+            mldsa65_pk: bft.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, HOT_POOL_ACCOUNT, 0),
+        });
+        signers.push(bft);
+        cold_seeds.push(cold_seed);
+        hot_seeds.push(hot_seed);
+    }
+    let quorum = GuardianQuorum::new(3, &descriptors, signers).unwrap();
+    let vault_keys =
+        VaultKeyManager::from_seeds_for_setup(Network::Devnet, 3, &cold_seeds, hot_seeds, 16)
+            .unwrap();
+    let cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, 1_800_000_000);
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let engine = Arc::new(
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::in_memory().unwrap(),
+            rpc,
+            ScrupleCashZkVerifier,
+        )
+        .unwrap(),
+    );
+    let fed_id = engine.federation_id();
+    let state = ApiState::new(
+        Arc::clone(&engine),
+        ApiConfig {
+            rate_limit: RateLimitConfig::permissive(),
+            ..ApiConfig::default()
+        },
+    );
+    let (fed_tx, fed_rx) = watch::channel(false);
+    tokio::spawn(async move {
+        let _ = serve_listener(up_listener, build_router(state), fed_rx).await;
+    });
+
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+    wallet.join_federation(&urls, None).await.unwrap();
+
+    let q = wallet
+        .mint_quote(&fed_id, 50_000)
+        .await
+        .expect("mint_quote cross-check must succeed on 3rd attempt with WAN retry backoff");
+    assert_eq!(q.amount_grains, 50_000);
 
     let _ = tx0.send(true);
     let _ = tx1.send(true);
