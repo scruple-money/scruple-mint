@@ -621,3 +621,314 @@ fn air_constraints_reject_malicious_prover_forgeries() {
         "AIR must reject tampered bind_digest fold"
     );
 }
+
+#[test]
+fn rejects_m2_malformed_proof_headers_without_panic() {
+    use scruple_cash_zk::air::NUM_COLS;
+    use winterfell::{ByteWriter, Proof};
+
+    let bind_digest = compute_swap_bind_digest("req_m2_regression", &[]);
+    let tx = build_valid_tx(
+        0,
+        0,
+        &[(81, 25_000, BEARER_LOCK_HASH)],
+        &[(82, 24_999, BEARER_LOCK_HASH)],
+        0,
+        1,
+        bind_digest,
+    );
+    let valid_proof_bytes = prove_swap_melt(&tx.pub_inputs, &tx.witness).expect("valid proof");
+    verify_swap_melt(&tx.pub_inputs, &valid_proof_bytes).expect("valid proof must verify");
+
+    let valid_proof = Proof::from_bytes(valid_proof_bytes.as_bytes()).expect("valid proof parses");
+    let valid_modulus = valid_proof.context.field_modulus_bytes().to_vec();
+    assert_eq!(valid_modulus.len(), 8);
+
+    // Helper: serialize a Proof from raw component byte slices so we can mutate any private
+    // Winterfell field (`Context`, `OodFrame`, `FriProof`) while keeping everything else valid.
+    let mut valid_ood_bytes = Vec::new();
+    valid_ood_bytes.write(&valid_proof.ood_frame);
+    let mut valid_fri_bytes = Vec::new();
+    valid_fri_bytes.write(&valid_proof.fri_proof);
+
+    let assemble_proof = |modulus: &[u8],
+                          num_constraints: usize,
+                          num_unique_queries: u8,
+                          ood_bytes: &[u8],
+                          fri_bytes: &[u8]|
+     -> Vec<u8> {
+        let mut out = Vec::new();
+        out.write(valid_proof.trace_info());
+        out.write_u8(modulus.len() as u8);
+        out.write_bytes(modulus);
+        out.write(valid_proof.options());
+        out.write_usize(num_constraints);
+        out.write_u8(num_unique_queries);
+        out.write(&valid_proof.commitments);
+        out.write_many(&valid_proof.trace_queries);
+        out.write(&valid_proof.constraint_queries);
+        out.write_bytes(ood_bytes);
+        out.write_bytes(fri_bytes);
+        out.write_u64(valid_proof.pow_nonce);
+        out
+    };
+
+    // Sanity check: reassembled unmodified proof still verifies!
+    let roundtrip = assemble_proof(
+        &valid_modulus,
+        valid_proof.context.num_constraints(),
+        valid_proof.num_unique_queries,
+        &valid_ood_bytes,
+        &valid_fri_bytes,
+    );
+    assert_eq!(roundtrip, valid_proof_bytes.as_bytes());
+    verify_swap_melt(&tx.pub_inputs, &StarkProofBytes::new(roundtrip).unwrap())
+        .expect("roundtripped proof must verify");
+
+    // -------------------------------------------------------------------------
+    // Variant 1A: 16-byte `field_modulus_bytes` (including minimal 77-byte M2 PoC
+    // that previously panicked at winter-math-0.13.1/src/field/traits.rs:273)
+    // -------------------------------------------------------------------------
+    let mut minimal_16b_modulus = Vec::new();
+    // TraceInfo: width=NUM_COLS, aux=0, aux_rands=0, log2(16384)=14, meta_len=0
+    minimal_16b_modulus.extend_from_slice(&[NUM_COLS as u8, 0, 0, 14, 0, 0]);
+    // field_modulus_bytes: len=16, 16 non-zero bytes
+    minimal_16b_modulus.push(16);
+    minimal_16b_modulus.extend_from_slice(&[0xFF; 16]);
+    // ProofOptions: queries=16, blowup=32, grinding=21, Quad=2, fold=8, rem=255, Linear=0, Linear=0, part=(1,1)
+    minimal_16b_modulus.extend_from_slice(&[16, 32, 21, 2, 8, 255, 0, 0, 1, 1]);
+    minimal_16b_modulus.write_usize(valid_proof.context.num_constraints());
+    minimal_16b_modulus.push(16); // num_unique_queries
+    minimal_16b_modulus.extend_from_slice(&0u16.to_le_bytes()); // commitments
+    minimal_16b_modulus.write_usize(0); // trace_queries[0].values
+    minimal_16b_modulus.write_usize(0); // trace_queries[0].opening_proof
+    minimal_16b_modulus.write_usize(0); // constraint_queries.values
+    minimal_16b_modulus.write_usize(0); // constraint_queries.opening_proof
+    minimal_16b_modulus.extend_from_slice(&0u16.to_le_bytes()); // ood.trace_states
+    minimal_16b_modulus.extend_from_slice(&0u16.to_le_bytes()); // ood.quotient_states
+    minimal_16b_modulus.push(0); // fri.num_layers
+    minimal_16b_modulus.extend_from_slice(&0u16.to_le_bytes()); // fri.remainder
+    minimal_16b_modulus.push(0); // fri.num_partitions
+    minimal_16b_modulus.extend_from_slice(&0u64.to_le_bytes()); // pow_nonce
+    assert!(
+        Proof::from_bytes(&minimal_16b_modulus).is_ok(),
+        "crafted 16-byte modulus proof must deserialize cleanly"
+    );
+    let err = verify_swap_melt(
+        &tx.pub_inputs,
+        &StarkProofBytes::new(minimal_16b_modulus).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ZkError::VerificationFailed(ref m) if m.contains("field modulus") && !m.contains("panicked")),
+        "expected clean field modulus rejection for 16-byte modulus, got {err:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Variant 1B: `[0]` 1-byte zero `field_modulus_bytes`
+    // (previously panicked on 0-1 underflow in ConjecturedSecurity::compute)
+    // -------------------------------------------------------------------------
+    let zero_mod_bytes = assemble_proof(
+        &[0u8],
+        valid_proof.context.num_constraints(),
+        valid_proof.num_unique_queries,
+        &valid_ood_bytes,
+        &valid_fri_bytes,
+    );
+    assert!(Proof::from_bytes(&zero_mod_bytes).is_ok());
+    let err = verify_swap_melt(
+        &tx.pub_inputs,
+        &StarkProofBytes::new(zero_mod_bytes).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ZkError::VerificationFailed(ref m) if m.contains("field modulus") && !m.contains("panicked")),
+        "expected clean field modulus rejection for [0] modulus, got {err:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Variant 1C: Mismatched `context.num_constraints`
+    // -------------------------------------------------------------------------
+    for bad_constraints in [0usize, 1, valid_proof.context.num_constraints() + 1] {
+        let bad_c_bytes = assemble_proof(
+            &valid_modulus,
+            bad_constraints,
+            valid_proof.num_unique_queries,
+            &valid_ood_bytes,
+            &valid_fri_bytes,
+        );
+        assert!(Proof::from_bytes(&bad_c_bytes).is_ok());
+        let err = verify_swap_melt(
+            &tx.pub_inputs,
+            &StarkProofBytes::new(bad_c_bytes).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZkError::VerificationFailed(ref m) if m.contains("num_constraints") && !m.contains("panicked")),
+            "expected clean num_constraints rejection for {bad_constraints}, got {err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Variant 2: `num_unique_queries == 0` and `num_unique_queries > opts.num_queries()`
+    // (0 previously panicked in Queries::parse at `assert!(num_queries > 0)`)
+    // -------------------------------------------------------------------------
+    for bad_unique in [0u8, (valid_proof.options().num_queries() + 1) as u8] {
+        let bad_q_bytes = assemble_proof(
+            &valid_modulus,
+            valid_proof.context.num_constraints(),
+            bad_unique,
+            &valid_ood_bytes,
+            &valid_fri_bytes,
+        );
+        assert!(Proof::from_bytes(&bad_q_bytes).is_ok());
+        let err = verify_swap_melt(
+            &tx.pub_inputs,
+            &StarkProofBytes::new(bad_q_bytes).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZkError::VerificationFailed(ref m) if m.contains("num_unique_queries") && !m.contains("panicked")),
+            "expected clean num_unique_queries rejection for {bad_unique}, got {err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Variant 3: `ood_frame` `frame_size != 2` (both trace_states and quotient_states)
+    // (previously panicked in OodFrame::parse at `assert_eq!(frame_size, 2)`)
+    // -------------------------------------------------------------------------
+    let trace_states_len = u16::from_le_bytes([valid_ood_bytes[0], valid_ood_bytes[1]]) as usize;
+    assert_eq!(valid_ood_bytes[2], 2); // trace_states frame_size
+    let quotient_frame_size_idx = 2 + trace_states_len + 2;
+    assert_eq!(valid_ood_bytes[quotient_frame_size_idx], 2); // quotient_states frame_size
+
+    for (idx, bad_fs, label) in [
+        (2usize, 1u8, "trace_states frame_size=1"),
+        (2usize, 3u8, "trace_states frame_size=3"),
+        (quotient_frame_size_idx, 0u8, "quotient_states frame_size=0"),
+        (quotient_frame_size_idx, 4u8, "quotient_states frame_size=4"),
+    ] {
+        let mut bad_ood = valid_ood_bytes.clone();
+        bad_ood[idx] = bad_fs;
+        let bad_ood_proof = assemble_proof(
+            &valid_modulus,
+            valid_proof.context.num_constraints(),
+            valid_proof.num_unique_queries,
+            &bad_ood,
+            &valid_fri_bytes,
+        );
+        assert!(Proof::from_bytes(&bad_ood_proof).is_ok());
+        let err = verify_swap_melt(
+            &tx.pub_inputs,
+            &StarkProofBytes::new(bad_ood_proof).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZkError::VerificationFailed(ref m) if m.contains("OOD") && !m.contains("panicked")),
+            "expected clean OOD rejection for {label}, got {err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Variant 4: `fri_proof` `num_partitions >= 64` (and non-zero `1`)
+    // (previously panicked on `2usize.pow(num_partitions)` overflow or div-by-zero)
+    // -------------------------------------------------------------------------
+    assert_eq!(valid_fri_bytes.last(), Some(&0));
+    for bad_part in [1u8, 64u8, 128u8, 255u8] {
+        let mut bad_fri = valid_fri_bytes.clone();
+        *bad_fri.last_mut().unwrap() = bad_part;
+        let bad_part_proof = assemble_proof(
+            &valid_modulus,
+            valid_proof.context.num_constraints(),
+            valid_proof.num_unique_queries,
+            &valid_ood_bytes,
+            &bad_fri,
+        );
+        assert!(Proof::from_bytes(&bad_part_proof).is_ok());
+        let err = verify_swap_melt(
+            &tx.pub_inputs,
+            &StarkProofBytes::new(bad_part_proof).unwrap(),
+        )
+        .unwrap_err();
+        assert!(
+            matches!(err, ZkError::VerificationFailed(ref m) if m.contains("num_partitions") && !m.contains("panicked")),
+            "expected clean FRI num_partitions rejection for exp={bad_part}, got {err:?}"
+        );
+    }
+
+    // -------------------------------------------------------------------------
+    // Variant 5: `fri_proof` truncated layers (`0` layers and `expected - 1` layers)
+    // (previously panicked in VerifierChannel::take_next_fri_layer_proof via Vec::remove(0))
+    // -------------------------------------------------------------------------
+    // 5a: 0 FRI layers
+    let mut zero_layer_fri = Vec::new();
+    zero_layer_fri.push(0u8); // num_layers = 0
+    zero_layer_fri.extend_from_slice(&0u16.to_le_bytes()); // remainder_len = 0
+    zero_layer_fri.push(0u8); // num_partitions = 0
+    let zero_layer_proof = assemble_proof(
+        &valid_modulus,
+        valid_proof.context.num_constraints(),
+        valid_proof.num_unique_queries,
+        &valid_ood_bytes,
+        &zero_layer_fri,
+    );
+    assert!(Proof::from_bytes(&zero_layer_proof).is_ok());
+    let err = verify_swap_melt(
+        &tx.pub_inputs,
+        &StarkProofBytes::new(zero_layer_proof).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ZkError::VerificationFailed(ref m) if m.contains("FRI layer count") && !m.contains("panicked")),
+        "expected clean FRI layer count rejection for 0 layers, got {err:?}"
+    );
+
+    // 5b: `expected - 1` FRI layers (keep first layer from valid_fri_bytes, drop remaining layers)
+    let orig_layers = valid_fri_bytes[0] as usize;
+    assert!(orig_layers >= 2, "expected >= 2 FRI layers for 16384-row trace");
+    let mut cursor = 1usize;
+    let vals_len = u32::from_le_bytes(valid_fri_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4 + vals_len;
+    let paths_len = u32::from_le_bytes(valid_fri_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+    cursor += 4 + paths_len;
+    let mut one_layer_fri = Vec::new();
+    one_layer_fri.push(1u8); // truncated to 1 layer
+    one_layer_fri.extend_from_slice(&valid_fri_bytes[1..cursor]);
+    one_layer_fri.extend_from_slice(&0u16.to_le_bytes()); // remainder_len = 0
+    one_layer_fri.push(0u8); // num_partitions = 0
+    let one_layer_proof = assemble_proof(
+        &valid_modulus,
+        valid_proof.context.num_constraints(),
+        valid_proof.num_unique_queries,
+        &valid_ood_bytes,
+        &one_layer_fri,
+    );
+    assert!(Proof::from_bytes(&one_layer_proof).is_ok());
+    let err = verify_swap_melt(
+        &tx.pub_inputs,
+        &StarkProofBytes::new(one_layer_proof).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ZkError::VerificationFailed(ref m) if m.contains("FRI layer count") && !m.contains("panicked")),
+        "expected clean FRI layer count rejection for truncated layers, got {err:?}"
+    );
+
+    // -------------------------------------------------------------------------
+    // Defense-in-depth: invalid ProofOptions bytes that panic inside ProofOptions::read_from
+    // must return Err(ZkError::InvalidProofEncoding) instead of panicking!
+    // -------------------------------------------------------------------------
+    let mut bad_opts_proof = valid_proof_bytes.as_bytes().to_vec();
+    // TraceInfo (6) + modulus_len (1) + modulus (8) = offset 15 -> ProofOptions starts at 15.
+    // offset 16 is blowup_factor: set to 3 (not a power of two -> ProofOptions::new asserts!).
+    bad_opts_proof[16] = 3;
+    let err = verify_swap_melt(
+        &tx.pub_inputs,
+        &StarkProofBytes::new(bad_opts_proof).unwrap(),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(err, ZkError::InvalidProofEncoding(_)),
+        "expected InvalidProofEncoding for bad ProofOptions bytes, got {err:?}"
+    );
+}
