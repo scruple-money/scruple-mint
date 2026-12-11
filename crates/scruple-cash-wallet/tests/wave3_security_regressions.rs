@@ -1,5 +1,5 @@
 //! Wave 3 pre-mainnet wallet security regression tests covering:
-//! - C7: MintQuote v2 multisig address check & `>= M` guardian cross-check
+//! - C7: MintQuote v2 multisig address check, ML-DSA-65 quorum `guardian_sigs`, & `>= M` guardian cross-check
 //! - C8: Disabled silent auto-join, rejected HTLC in plain `receive()`, and all 5 preimage-reveal gates
 //! - C9: Attested quorum `epoch_timestamp` (ignoring spoofed `/v1/info`), anti-stale-root replay,
 //!   and rejection of `locktime_offset_secs == 0`
@@ -19,11 +19,11 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::watch;
 
 use scruple_cash_core::{
-    compute_htlc_digest, derive_multisig_pubkey, format_address_bech32m,
-    parse_bech32m_for_network, CheckStateResponse, CompactNote, FederationInfo,
-    GuardianDescriptor, Hash32, MeltQuote, MeltSpeed, MeltState, MintQuote, Network,
-    NullifierState, RestoreResponse, SwapResponse, TokenV1, ADDR_VERSION_MULTISIG_SQISIGN_L1,
-    ADDR_VERSION_SQISIGN_L1,
+    compute_htlc_digest, compute_mint_quote_attestation_digest, derive_multisig_pubkey,
+    format_address_bech32m, parse_bech32m_for_network, CheckStateResponse, CompactNote,
+    FederationInfo, GuardianDescriptor, Hash32, MeltQuote, MeltSpeed, MeltState, MintQuote,
+    Network, NullifierState, RestoreResponse, SwapResponse, TokenV1,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, ADDR_VERSION_SQISIGN_L1,
 };
 use scruple_cash_wallet::{
     verify_swap_response, PendingMeltRecord, Wallet, WalletError, WalletNoteState,
@@ -290,7 +290,8 @@ async fn fund_wallet(fed: &TestFed, wallet: &mut Wallet, amount_grains: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// C7: MintQuote v2 multisig address validation & >= M guardian cross-check
+// C7: MintQuote v2 multisig address validation, ML-DSA-65 guardian_sigs,
+//     & >= M guardian cross-check
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
@@ -299,24 +300,32 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
     enum C7Mode {
         Passthrough,
         SpoofV1Address,
-        SpoofV2DisagreeOnQuorum,
+        SpoofV2TamperedUnsigned,
+        SpoofV2SignedDisagreeOnQuorum,
+        StripPeerGetSigs,
     }
     let mode = Arc::new(Mutex::new(C7Mode::Passthrough));
 
     // Spin up 4 distinct proxy ports pointing at 1 backing engine.
-    // Proxy 0 is Byzantine (controlled by `mode`), Proxies 1..3 are honest passthroughs.
+    // Proxy 0 is Byzantine (controlled by `mode`), Proxies 1..3 are honest (except StripPeerGetSigs).
     let up_listener = TcpListener::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
         .await
         .unwrap();
     let upstream_addr = up_listener.local_addr().unwrap();
 
+    // Shared test signers/fed_id populated once engine boots, so SpoofV2SignedDisagreeOnQuorum
+    // can produce a validly-signed alternative quote to specifically exercise the >= M GET cross-check.
+    type SpoofCtx = Arc<Mutex<Option<(Hash32, Vec<GuardianBftKeypair>)>>>;
+    let spoof_ctx: SpoofCtx = Arc::new(Mutex::new(None));
+
     let mode_g0 = Arc::clone(&mode);
+    let spoof_ctx_g0 = Arc::clone(&spoof_ctx);
     let g0_ic: InterceptFn = Arc::new(move |method, path, _req_body, resp_body| {
         if method == "POST" && path == "/v1/mint/quote/xsl" {
             let m = *mode_g0.lock().unwrap();
             if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
                 match m {
-                    C7Mode::Passthrough => return None,
+                    C7Mode::Passthrough | C7Mode::StripPeerGetSigs => return None,
                     C7Mode::SpoofV1Address => {
                         q.address = format_address_bech32m(
                             Network::Devnet,
@@ -325,7 +334,7 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                         );
                         return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
                     }
-                    C7Mode::SpoofV2DisagreeOnQuorum => {
+                    C7Mode::SpoofV2TamperedUnsigned => {
                         q.address = format_address_bech32m(
                             Network::Devnet,
                             ADDR_VERSION_MULTISIG_SQISIGN_L1,
@@ -333,17 +342,50 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                         );
                         return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
                     }
+                    C7Mode::SpoofV2SignedDisagreeOnQuorum => {
+                        q.address = format_address_bech32m(
+                            Network::Devnet,
+                            ADDR_VERSION_MULTISIG_SQISIGN_L1,
+                            &[0xCC; 32],
+                        );
+                        let guard = spoof_ctx_g0.lock().unwrap();
+                        if let Some((fid, ref keys)) = *guard {
+                            let digest = compute_mint_quote_attestation_digest(
+                                &fid,
+                                &q.quote_id,
+                                &q.address,
+                                q.amount_grains,
+                                q.expiry_unix,
+                            );
+                            q.guardian_sigs =
+                                keys.iter().take(3).map(|k| k.sign(&digest).unwrap()).collect();
+                        }
+                        return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+                    }
                 }
             }
         }
         None
     });
-    let passthrough: InterceptFn = Arc::new(|_, _, _, _| None);
+
+    let mode_peers = Arc::clone(&mode);
+    let peer_ic: InterceptFn = Arc::new(move |method, path, _req_body, resp_body| {
+        if method == "GET"
+            && path.starts_with("/v1/mint/quote/xsl/")
+            && matches!(*mode_peers.lock().unwrap(), C7Mode::StripPeerGetSigs)
+        {
+            if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
+                q.guardian_sigs.clear();
+                return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+            }
+        }
+        None
+    });
 
     let (u0, tx0) = spawn_http_proxy(upstream_addr, g0_ic).await;
-    let (u1, tx1) = spawn_http_proxy(upstream_addr, Arc::clone(&passthrough)).await;
-    let (u2, tx2) = spawn_http_proxy(upstream_addr, Arc::clone(&passthrough)).await;
-    let (u3, tx3) = spawn_http_proxy(upstream_addr, passthrough).await;
+    let (u1, tx1) = spawn_http_proxy(upstream_addr, Arc::clone(&peer_ic)).await;
+    let (u2, tx2) = spawn_http_proxy(upstream_addr, Arc::clone(&peer_ic)).await;
+    let (u3, tx3) = spawn_http_proxy(upstream_addr, peer_ic).await;
     let urls = vec![u0, u1, u2, u3];
 
     // Boot backing engine with those 4 distinct guardian URLs.
@@ -351,8 +393,11 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
     let mut hot_seeds = Vec::new();
     let mut descriptors = Vec::new();
     let mut signers = Vec::new();
+    let mut signers_for_spoof = Vec::new();
     for i in 0u8..4 {
-        let bft = GuardianBftKeypair::from_seed(i, &[11u8.wrapping_add(i + 1); 32]);
+        let seed = [11u8.wrapping_add(i + 1); 32];
+        let bft = GuardianBftKeypair::from_seed(i, &seed);
+        signers_for_spoof.push(GuardianBftKeypair::from_seed(i, &seed));
         let cold_seed = [11u8.wrapping_add(i + 30); 64];
         let hot_seed = [11u8.wrapping_add(i + 60); 64];
         descriptors.push(GuardianDescriptor {
@@ -385,6 +430,8 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
         .unwrap(),
     );
     let fed_id = engine.federation_id();
+    *spoof_ctx.lock().unwrap() = Some((fed_id, signers_for_spoof));
+
     let state = ApiState::new(
         Arc::clone(&engine),
         ApiConfig {
@@ -410,8 +457,17 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
     );
     assert!(wallet.data().pending_mint_quotes.is_empty());
 
-    // 2. Spoofed v2 address from Byzantine guardian 0 disagrees with honest guardians 1..3 -> rejected!
-    *mode.lock().unwrap() = C7Mode::SpoofV2DisagreeOnQuorum;
+    // 2. Tampered v2 address without matching ML-DSA-65 quorum sigs -> rejected with InvalidAttestation!
+    *mode.lock().unwrap() = C7Mode::SpoofV2TamperedUnsigned;
+    let err_tampered = wallet.mint_quote(&fed_id, 50_000).await.unwrap_err();
+    assert!(
+        matches!(err_tampered, WalletError::InvalidAttestation(_)),
+        "expected InvalidAttestation when tampered MintQuote address breaks ML-DSA-65 sigs, got {err_tampered:?}"
+    );
+    assert!(wallet.data().pending_mint_quotes.is_empty());
+
+    // 3. Even with valid sigs on POST, disagreement with honest guardians 1..3 on GET -> rejected!
+    *mode.lock().unwrap() = C7Mode::SpoofV2SignedDisagreeOnQuorum;
     let err_disagree = wallet.mint_quote(&fed_id, 50_000).await.unwrap_err();
     assert!(
         matches!(err_disagree, WalletError::InvalidResponse(_)),
@@ -419,16 +475,135 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
     );
     assert!(wallet.data().pending_mint_quotes.is_empty());
 
-    // 3. Honest quorum agreement succeeds!
+    // 4. Cross-checked GET responses with stripped guardian_sigs do NOT count toward quorum!
+    *mode.lock().unwrap() = C7Mode::StripPeerGetSigs;
+    let err_peer_sigs = wallet.mint_quote(&fed_id, 50_000).await.unwrap_err();
+    assert!(
+        matches!(err_peer_sigs, WalletError::InvalidResponse(_)),
+        "expected InvalidResponse when peer GET responses lack valid guardian_sigs, got {err_peer_sigs:?}"
+    );
+    assert!(wallet.data().pending_mint_quotes.is_empty());
+
+    // 5. Honest quorum agreement with valid ML-DSA-65 signatures succeeds!
     *mode.lock().unwrap() = C7Mode::Passthrough;
     let ok_q = wallet.mint_quote(&fed_id, 50_000).await.unwrap();
     assert_eq!(ok_q.amount_grains, 50_000);
+    assert!(ok_q.guardian_sigs.len() >= 3);
 
     let _ = tx0.send(true);
     let _ = tx1.send(true);
     let _ = tx2.send(true);
     let _ = tx3.send(true);
     let _ = fed_tx.send(true);
+}
+
+#[tokio::test]
+async fn c7_mint_quote_rejects_missing_forged_and_subthreshold_guardian_sigs() {
+    #[derive(Clone, Copy)]
+    enum SigTamper {
+        None,
+        Missing,
+        SubThreshold,
+        DuplicatePadding,
+        ForgedSigByte,
+        TamperedExpiry,
+        StripOnPollGet,
+    }
+    let tamper = Arc::new(Mutex::new(SigTamper::None));
+    let tamper_ic = Arc::clone(&tamper);
+
+    let ic: InterceptFn = Arc::new(move |method, path, _req_body, resp_body| {
+        let mode = *tamper_ic.lock().unwrap();
+        if method == "POST" && path == "/v1/mint/quote/xsl" {
+            if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
+                match mode {
+                    SigTamper::None | SigTamper::StripOnPollGet => return None,
+                    SigTamper::Missing => {
+                        q.guardian_sigs.clear();
+                    }
+                    SigTamper::SubThreshold => {
+                        q.guardian_sigs.truncate(2);
+                    }
+                    SigTamper::DuplicatePadding => {
+                        // 3 entries total, but only 2 distinct guardians (duplicate guardian_id)
+                        let dup = q.guardian_sigs[0].clone();
+                        q.guardian_sigs.truncate(2);
+                        q.guardian_sigs.push(dup);
+                    }
+                    SigTamper::ForgedSigByte => {
+                        // Corrupt a byte in all but 2 sigs so valid_signers == 2 < 3
+                        for gs in q.guardian_sigs.iter_mut().skip(2) {
+                            if let Some(b) = gs.signature.first_mut() {
+                                *b ^= 0xFF;
+                            }
+                        }
+                    }
+                    SigTamper::TamperedExpiry => {
+                        q.expiry_unix = q.expiry_unix.saturating_add(1);
+                    }
+                }
+                return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+            }
+        }
+        if method == "GET"
+            && path.starts_with("/v1/mint/quote/xsl/")
+            && matches!(mode, SigTamper::StripOnPollGet)
+        {
+            if let Ok(mut q) = serde_json::from_slice::<MintQuote>(resp_body) {
+                q.guardian_sigs.clear();
+                return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
+            }
+        }
+        None
+    });
+
+    // Single hijacked/eclipsed proxy URL in front of a 3-of-4 federation:
+    // even with 0 peer cross-checks possible, ML-DSA-65 verification MUST reject every tamper!
+    let (fed, proxy_url, proxy_tx) = spawn_single_proxy_fed(Network::Devnet, 71, ic).await;
+    let dir = tempfile::tempdir().unwrap();
+    let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+    wallet
+        .join_federation(std::slice::from_ref(&proxy_url), None)
+        .await
+        .unwrap();
+
+    for (label, mode) in [
+        ("missing guardian_sigs", SigTamper::Missing),
+        ("sub-threshold (< M) guardian_sigs", SigTamper::SubThreshold),
+        ("duplicate guardian_id padding", SigTamper::DuplicatePadding),
+        ("forged ML-DSA-65 signature byte", SigTamper::ForgedSigByte),
+        ("tampered expiry_unix", SigTamper::TamperedExpiry),
+    ] {
+        *tamper.lock().unwrap() = mode;
+        let err = wallet.mint_quote(&fed.fed_id, 50_000).await.unwrap_err();
+        assert!(
+            matches!(err, WalletError::InvalidAttestation(_)),
+            "expected InvalidAttestation for {label}, got {err:?}"
+        );
+        assert!(
+            wallet.data().pending_mint_quotes.is_empty(),
+            "rejected quote ({label}) must NOT be persisted"
+        );
+    }
+
+    // Valid quorum signatures succeed on POST.
+    *tamper.lock().unwrap() = SigTamper::None;
+    let ok_q = wallet.mint_quote(&fed.fed_id, 50_000).await.unwrap();
+    assert!(ok_q.guardian_sigs.len() >= 3);
+
+    // Stripped guardian_sigs on GET /v1/mint/quote/xsl/{id} via poll_mint_quote MUST be rejected!
+    *tamper.lock().unwrap() = SigTamper::StripOnPollGet;
+    let err_poll = wallet
+        .poll_mint_quote(&fed.fed_id, &ok_q.quote_id)
+        .await
+        .unwrap_err();
+    assert!(
+        matches!(err_poll, WalletError::InvalidAttestation(_)),
+        "expected InvalidAttestation on poll_mint_quote with missing sigs, got {err_poll:?}"
+    );
+
+    let _ = proxy_tx.send(true);
+    let _ = fed.shutdown_tx.send(true);
 }
 
 // ---------------------------------------------------------------------------

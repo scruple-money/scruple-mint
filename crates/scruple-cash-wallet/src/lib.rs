@@ -10,7 +10,7 @@ pub mod wallet;
 
 pub use attest::{
     epoch_attestation_digest, verify_and_extract_subtree_path, verify_federation_info,
-    verify_merkle_root_response, verify_mint_response, verify_mldsa65_sig,
+    verify_merkle_root_response, verify_mint_quote_sigs, verify_mint_response, verify_mldsa65_sig,
     verify_quorum_epoch_attestation, verify_swap_response, DOMAIN_EPOCH_ATTEST,
     MLDSA65_BFT_CONTEXT,
 };

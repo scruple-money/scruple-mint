@@ -2251,7 +2251,8 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
                 loaded.peer_urls,
                 Some(Duration::from_secs(5)),
             )
-            .unwrap(),
+            .unwrap()
+            .with_leader_inactivity_timeout(Duration::from_millis(50)),
         );
         let state = ApiState::new(
             Arc::clone(&engine),
@@ -2310,13 +2311,39 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
     let bob_joined = bob.join_federation(&public_urls, None).await.unwrap();
     assert_eq!(bob_joined.federation_id, fed_id);
 
+    async fn live_leader_idx(nodes: &[LiveDistributedGuardian]) -> usize {
+        for _ in 0..4 {
+            for n in nodes {
+                let _ = n.driver.sync_from_peers().await;
+            }
+            for (idx, n) in nodes.iter().enumerate() {
+                if n.driver.is_current_leader().await {
+                    return idx;
+                }
+            }
+            // Expected leader is offline (killed Guardian #1): trigger watchdog view-change.
+            tokio::time::sleep(Duration::from_millis(75)).await;
+            for n in nodes {
+                if n.driver.check_leader_watchdog().await.unwrap_or(false) {
+                    break;
+                }
+            }
+        }
+        panic!("no live guardian became BFT leader after view-change");
+    }
+
     // 7. Alice mint_quote -> L1 deposit -> 3-of-4 distributed deposit consensus -> real Mint.
     let mint_q = alice.mint_quote(&fed_id, 200_000).await.unwrap();
     let (_dep_ver, dep_hash) = parse_bech32m_for_network(&mint_q.address, network).unwrap();
     rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
     rpc.mine_empty_blocks(6); // Testnet standard_confirmations = 6
 
-    let dep_rep = nodes[0].driver.tick_distributed_deposits().await.unwrap();
+    let dep_leader = live_leader_idx(&nodes).await;
+    let dep_rep = nodes[dep_leader]
+        .driver
+        .tick_distributed_deposits()
+        .await
+        .unwrap();
     assert_eq!(dep_rep.quotes_confirmed, 1);
 
     let (minted_note, mint_resp) = alice.mint(&fed_id, &mint_q.quote_id).await.unwrap();
@@ -2389,15 +2416,30 @@ async fn distributed_four_server_single_key_bft_real_wallet_stark_failover_and_r
     assert_eq!(melt_sub.response.state, MeltState::Pending);
     assert_eq!(melt_sub.change_grains, 24_999);
 
-    let melt_rep = nodes[0].driver.tick_distributed_melts().await.unwrap();
-    assert_eq!(melt_rep.batches_proposed, 1);
-    assert_eq!(melt_rep.batches_broadcast, 1);
+    let mut batches_proposed = 0usize;
+    let mut batches_broadcast = 0usize;
+    for _ in 0..4 {
+        let melt_leader = live_leader_idx(&nodes).await;
+        let rep = nodes[melt_leader]
+            .driver
+            .tick_distributed_melts()
+            .await
+            .unwrap();
+        batches_proposed += rep.batches_proposed;
+        batches_broadcast += rep.batches_broadcast;
+        if rep.batches_proposed == 0 && rep.batches_broadcast == 0 {
+            break;
+        }
+    }
+    assert_eq!(batches_proposed, 1);
+    assert_eq!(batches_broadcast, 1);
 
     // Mine the broadcast 3-of-4 SQIsign multisig payout tx and reach 6 Testnet confirmations!
     rpc.mine_mempool_block();
     rpc.mine_empty_blocks(6);
 
-    let confirmed_batches = nodes[1]
+    let conf_leader = live_leader_idx(&nodes).await;
+    let confirmed_batches = nodes[conf_leader]
         .driver
         .tick_distributed_l1_confirmations()
         .await

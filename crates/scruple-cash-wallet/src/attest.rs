@@ -7,10 +7,11 @@ use fips204::ml_dsa_65;
 use fips204::traits::{SerDes, Verifier};
 
 use scruple_cash_core::{
-    blake3_domain, compute_federation_id, merkle_leaf_hash, merkle_node_hash,
-    validate_bft_quorum_numbers, validate_federation_quorum, validate_guardian_descriptors,
-    FederationInfo, GuardianDescriptor, GuardianSignature, Hash32, MerklePath, MerkleRootResponse,
-    MerkleSubtreeResponse, MintResponse, SwapResponse, TREE_DEPTH,
+    blake3_domain, compute_federation_id, compute_mint_quote_attestation_digest, merkle_leaf_hash,
+    merkle_node_hash, validate_bft_quorum_numbers, validate_federation_quorum,
+    validate_guardian_descriptors, FederationInfo, GuardianDescriptor, GuardianSignature, Hash32,
+    MerklePath, MerkleRootResponse, MerkleSubtreeResponse, MintQuote, MintResponse, SwapResponse,
+    TREE_DEPTH,
 };
 
 use crate::error::{WalletError, WalletResult};
@@ -159,6 +160,63 @@ pub fn verify_quorum_epoch_attestation(
     if valid_signers.len() < info.custody.threshold as usize {
         return Err(WalletError::InvalidAttestation(format!(
             "valid ML-DSA-65 guardian signatures {} < threshold {}",
+            valid_signers.len(),
+            info.custody.threshold
+        )));
+    }
+    Ok(())
+}
+
+/// Verify that a `MintQuote` carries at least `threshold` distinct valid NIST FIPS-204 ML-DSA-65
+/// guardian signatures over [`compute_mint_quote_attestation_digest`] (C7).
+pub fn verify_mint_quote_sigs(info: &FederationInfo, quote: &MintQuote) -> WalletResult<()> {
+    let n_listed = u8::try_from(info.custody.guardians.len()).map_err(|_| {
+        WalletError::InvalidAttestation("guardian descriptor count overflows u8".into())
+    })?;
+    if n_listed != info.custody.guardians_total {
+        return Err(WalletError::InvalidAttestation(format!(
+            "guardian list length {n_listed} != guardians_total {}",
+            info.custody.guardians_total
+        )));
+    }
+    validate_bft_quorum_numbers(info.custody.threshold, info.custody.guardians_total)
+        .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
+    validate_federation_quorum(
+        info.custody.mode,
+        info.custody.threshold,
+        info.custody.guardians_total,
+    )
+    .map_err(|e| WalletError::InvalidAttestation(e.to_string()))?;
+
+    let digest = compute_mint_quote_attestation_digest(
+        &info.federation_id,
+        &quote.quote_id,
+        &quote.address,
+        quote.amount_grains,
+        quote.expiry_unix,
+    );
+    let guardian_map: BTreeMap<u8, &GuardianDescriptor> = info
+        .custody
+        .guardians
+        .iter()
+        .map(|g| (g.guardian_id, g))
+        .collect();
+
+    let mut valid_signers = BTreeSet::new();
+    for s in &quote.guardian_sigs {
+        if valid_signers.contains(&s.guardian_id) {
+            continue;
+        }
+        if let Some(desc) = guardian_map.get(&s.guardian_id) {
+            if verify_mldsa65_sig(&desc.mldsa65_pk, &digest, &s.signature) {
+                valid_signers.insert(s.guardian_id);
+            }
+        }
+    }
+    if valid_signers.len() < info.custody.threshold as usize {
+        return Err(WalletError::InvalidAttestation(format!(
+            "mint quote {} has {} valid ML-DSA-65 guardian signatures < threshold {}",
+            quote.quote_id,
             valid_signers.len(),
             info.custody.threshold
         )));

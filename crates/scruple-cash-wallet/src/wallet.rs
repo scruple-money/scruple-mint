@@ -36,7 +36,7 @@ use scruple_cash_zk::{
 
 use crate::attest::{
     verify_and_extract_subtree_path, verify_federation_info, verify_merkle_root_response,
-    verify_mint_response, verify_swap_response,
+    verify_mint_quote_sigs, verify_mint_response, verify_swap_response,
 };
 use crate::client::FederationClient;
 use crate::error::{WalletError, WalletResult};
@@ -785,7 +785,10 @@ impl Wallet {
             )));
         }
 
-        // TODO(C7-sigs): verify quote.guardian_sigs once MintQuote.guardian_sigs lands from Wave 1
+        // C7: Verify >= M distinct valid ML-DSA-65 guardian signatures over
+        // (fed_id, quote_id, address, amount_grains, expiry_unix) before accepting the deposit address.
+        verify_mint_quote_sigs(&rec_info, &quote)?;
+
         if client.urls().len() > 1 {
             let threshold = rec_info.custody.threshold as usize;
             let mut matched_quorum = false;
@@ -803,6 +806,7 @@ impl Wallet {
                             && q_i.address == quote.address
                             && q_i.amount_grains == quote.amount_grains
                             && q_i.expiry_unix == quote.expiry_unix
+                            && verify_mint_quote_sigs(&rec_info, &q_i).is_ok()
                         {
                             agree_count += 1;
                             if agree_count >= threshold {
@@ -821,7 +825,7 @@ impl Wallet {
             }
             if !matched_quorum {
                 return Err(WalletError::InvalidResponse(format!(
-                    "mint quote {} failed >= M ({threshold}) distinct guardian cross-check on (quote_id, address, amount_grains, expiry_unix)",
+                    "mint quote {} failed >= M ({threshold}) distinct guardian cross-check on (quote_id, address, amount_grains, expiry_unix) with valid ML-DSA-65 signatures",
                     quote.quote_id
                 )));
             }
@@ -839,14 +843,30 @@ impl Wallet {
         Ok(quote)
     }
 
-    /// Poll the status of an existing L1 deposit quote.
+    /// Poll the status of an existing L1 deposit quote, verifying its `$M$-of-$N$` ML-DSA-65
+    /// guardian attestation signatures (C7).
     pub async fn poll_mint_quote(
         &mut self,
         fed_id: &Hash32,
         quote_id: &str,
     ) -> WalletResult<MintQuote> {
+        let fed_key = hex::encode(fed_id);
+        let rec_info = self
+            .data
+            .federations
+            .get(&fed_key)
+            .ok_or_else(|| WalletError::UnknownFederation(fed_key.clone()))?
+            .info
+            .clone();
         let client = self.client_for(fed_id)?;
         let quote = client.get_mint_quote(quote_id).await?;
+        if quote.quote_id != quote_id {
+            return Err(WalletError::InvalidResponse(format!(
+                "poll_mint_quote returned quote_id {:?}, expected {quote_id:?}",
+                quote.quote_id
+            )));
+        }
+        verify_mint_quote_sigs(&rec_info, &quote)?;
         let existing_counter = self
             .data
             .pending_mint_quotes
