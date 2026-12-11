@@ -705,7 +705,9 @@ impl Wallet {
     /// unattested `info.epoch_timestamp` with the monotonically persisted attested timestamp (C9).
     pub async fn sync_federation(&mut self, fed_id: &Hash32) -> WalletResult<FederationInfo> {
         let client = self.client_for(fed_id)?;
-        let mut info = self.fetch_quorum_verified_info(&client, Some(fed_id)).await?;
+        let mut info = self
+            .fetch_quorum_verified_info(&client, Some(fed_id))
+            .await?;
         let root_resp = self.fetch_attested_latest_root(fed_id, &info).await?;
 
         // C9: NEVER trust unattested `info.epoch_timestamp` — overwrite with ML-DSA-65 attested values!
@@ -769,8 +771,7 @@ impl Wallet {
             .create_mint_quote(&MintQuoteRequest { amount_grains })
             .await?;
 
-        let (addr_ver, _addr_hash) =
-            parse_bech32m_for_network(&quote.address, self.data.network)?;
+        let (addr_ver, _addr_hash) = parse_bech32m_for_network(&quote.address, self.data.network)?;
         if rec_info.custody.mode == CustodyMode::FederatedXsl2Tiered
             && addr_ver != ADDR_VERSION_MULTISIG_SQISIGN_L1
         {
@@ -2730,7 +2731,8 @@ impl Wallet {
                             )
                             .await?;
 
-                        let mut verified_changes = Vec::with_capacity(rec.pending_change_notes.len());
+                        let mut verified_changes =
+                            Vec::with_capacity(rec.pending_change_notes.len());
                         for (pending, &leaf_idx) in rec
                             .pending_change_notes
                             .iter()
@@ -3403,9 +3405,7 @@ impl Wallet {
 
             if !candidates.is_empty() {
                 let nfs: Vec<Hash32> = candidates.iter().map(|c| c.5).collect();
-                let states = self
-                    .checkstate_quorum_agreed(fed_id, tree_id, &nfs)
-                    .await?;
+                let states = self.checkstate_quorum_agreed(fed_id, tree_id, &nfs).await?;
 
                 for ((counter, secret, leaf_index, amount, lock_hash, _nf), nf_state) in
                     candidates.into_iter().zip(states)

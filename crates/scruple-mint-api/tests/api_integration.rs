@@ -930,7 +930,11 @@ async fn wave2_m1_xff_rightmost_ip_rate_limit_prevents_leftmost_spoofing() {
             .await
             .unwrap();
         if i <= 2 {
-            assert_eq!(resp.status(), 200, "request {i} should succeed within burst");
+            assert_eq!(
+                resp.status(),
+                200,
+                "request {i} should succeed within burst"
+            );
         } else {
             assert_eq!(
                 resp.status(),

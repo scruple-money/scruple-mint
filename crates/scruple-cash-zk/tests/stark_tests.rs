@@ -758,11 +758,8 @@ fn rejects_m2_malformed_proof_headers_without_panic() {
             &valid_fri_bytes,
         );
         assert!(Proof::from_bytes(&bad_c_bytes).is_ok());
-        let err = verify_swap_melt(
-            &tx.pub_inputs,
-            &StarkProofBytes::new(bad_c_bytes).unwrap(),
-        )
-        .unwrap_err();
+        let err = verify_swap_melt(&tx.pub_inputs, &StarkProofBytes::new(bad_c_bytes).unwrap())
+            .unwrap_err();
         assert!(
             matches!(err, ZkError::VerificationFailed(ref m) if m.contains("num_constraints") && !m.contains("panicked")),
             "expected clean num_constraints rejection for {bad_constraints}, got {err:?}"
@@ -782,11 +779,8 @@ fn rejects_m2_malformed_proof_headers_without_panic() {
             &valid_fri_bytes,
         );
         assert!(Proof::from_bytes(&bad_q_bytes).is_ok());
-        let err = verify_swap_melt(
-            &tx.pub_inputs,
-            &StarkProofBytes::new(bad_q_bytes).unwrap(),
-        )
-        .unwrap_err();
+        let err = verify_swap_melt(&tx.pub_inputs, &StarkProofBytes::new(bad_q_bytes).unwrap())
+            .unwrap_err();
         assert!(
             matches!(err, ZkError::VerificationFailed(ref m) if m.contains("num_unique_queries") && !m.contains("panicked")),
             "expected clean num_unique_queries rejection for {bad_unique}, got {err:?}"
@@ -885,11 +879,16 @@ fn rejects_m2_malformed_proof_headers_without_panic() {
 
     // 5b: `expected - 1` FRI layers (keep first layer from valid_fri_bytes, drop remaining layers)
     let orig_layers = valid_fri_bytes[0] as usize;
-    assert!(orig_layers >= 2, "expected >= 2 FRI layers for 16384-row trace");
+    assert!(
+        orig_layers >= 2,
+        "expected >= 2 FRI layers for 16384-row trace"
+    );
     let mut cursor = 1usize;
-    let vals_len = u32::from_le_bytes(valid_fri_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+    let vals_len =
+        u32::from_le_bytes(valid_fri_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
     cursor += 4 + vals_len;
-    let paths_len = u32::from_le_bytes(valid_fri_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+    let paths_len =
+        u32::from_le_bytes(valid_fri_bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
     cursor += 4 + paths_len;
     let mut one_layer_fri = Vec::new();
     one_layer_fri.push(1u8); // truncated to 1 layer

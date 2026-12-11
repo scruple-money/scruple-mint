@@ -1934,8 +1934,12 @@ async fn malicious_empty_leaf_indices_http_and_anti_zombie_small_first_utxo_topu
     let fault = Arc::new(Mutex::new(None::<ProxyFault>));
     let (proxy_url, proxy_shutdown) = spawn_fault_proxy(upstream_addr, Arc::clone(&fault)).await;
 
-    let fix_http =
-        build_engine_with_url(Network::Devnet, 81, TestDigestStarkVerifier, Some(&proxy_url));
+    let fix_http = build_engine_with_url(
+        Network::Devnet,
+        81,
+        TestDigestStarkVerifier,
+        Some(&proxy_url),
+    );
     let fed_id = fix_http.fed_id;
     let state = ApiState::new(
         Arc::clone(&fix_http.engine),

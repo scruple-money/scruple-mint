@@ -40,12 +40,7 @@ async fn current_leader_idx(nodes: &[LiveGuardianNode]) -> usize {
     }
     let next_seq = nodes
         .iter()
-        .map(|n| {
-            n.engine
-                .bft_replica_state()
-                .unwrap()
-                .current_epoch_seq
-        })
+        .map(|n| n.engine.bft_replica_state().unwrap().current_epoch_seq)
         .max()
         .unwrap_or(0)
         + 1;

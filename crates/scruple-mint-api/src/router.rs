@@ -809,10 +809,10 @@ where
         }
     };
 
-    let (addr_ver, addr_hash) =
-        parse_bech32m_for_network(&quote.address, state.engine.network()).map_err(|e| {
-            ApiError::bad_request(codes::INVALID_REQUEST, format!("quote address: {e}"))
-        })?;
+    let (addr_ver, addr_hash) = parse_bech32m_for_network(&quote.address, state.engine.network())
+        .map_err(|e| {
+        ApiError::bad_request(codes::INVALID_REQUEST, format!("quote address: {e}"))
+    })?;
     let refund_note_id = req.refund_note_id.unwrap_or([0u8; 32]);
     let refund_lock_hash = req.refund_lock_hash.unwrap_or(BEARER_LOCK_HASH);
     let expected_bind = compute_melt_bind_digest_with_refund(

@@ -797,13 +797,21 @@ mod tests {
     #[test]
     fn mint_quote_attestation_digest_is_domain_separated_and_collision_free() {
         let fed = [0x42u8; 32];
-        let d1 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_000, 1_800_000_000);
-        let d2 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabd", 100_000, 1_800_000_000);
-        let d3 = compute_mint_quote_attestation_digest(&fed, "mq_1x", "sl1zabc", 100_000, 1_800_000_000);
-        let d4 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_001, 1_800_000_000);
-        let d5 = compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_000, 1_800_000_001);
+        let d1 =
+            compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_000, 1_800_000_000);
+        let d2 =
+            compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabd", 100_000, 1_800_000_000);
+        let d3 =
+            compute_mint_quote_attestation_digest(&fed, "mq_1x", "sl1zabc", 100_000, 1_800_000_000);
+        let d4 =
+            compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_001, 1_800_000_000);
+        let d5 =
+            compute_mint_quote_attestation_digest(&fed, "mq_1", "xsl1zabc", 100_000, 1_800_000_001);
         assert_ne!(d1, d2);
-        assert_ne!(d1, d3, "length-prefixed strings must prevent boundary ambiguity");
+        assert_ne!(
+            d1, d3,
+            "length-prefixed strings must prevent boundary ambiguity"
+        );
         assert_ne!(d1, d4);
         assert_ne!(d1, d5);
     }

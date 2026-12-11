@@ -358,8 +358,11 @@ async fn c7_mint_quote_rejects_v1_address_and_quorum_disagreement() {
                                 q.amount_grains,
                                 q.expiry_unix,
                             );
-                            q.guardian_sigs =
-                                keys.iter().take(3).map(|k| k.sign(&digest).unwrap()).collect();
+                            q.guardian_sigs = keys
+                                .iter()
+                                .take(3)
+                                .map(|k| k.sign(&digest).unwrap())
+                                .collect();
                         }
                         return Some(http_json(200, &serde_json::to_string(&q).unwrap()));
                     }
@@ -645,7 +648,10 @@ async fn c8_blocks_auto_join_plain_receive_htlc_and_preimage_leak_on_underpaid_h
     fund_wallet(&fed, &mut alice, 300_000).await;
 
     // 1. Unknown federation MUST be rejected without silent auto-join!
-    let bearer_send = alice.send(&fed.fed_id, 10_000, "no-auto-join").await.unwrap();
+    let bearer_send = alice
+        .send(&fed.fed_id, 10_000, "no-auto-join")
+        .await
+        .unwrap();
     let err_unknown = unjoined.receive(&bearer_send.token).await.unwrap_err();
     assert!(
         matches!(err_unknown, WalletError::UnknownFederation(_)),
@@ -748,7 +754,10 @@ async fn c8_blocks_auto_join_plain_receive_htlc_and_preimage_leak_on_underpaid_h
 
     // 2f. Re-claiming an ALREADY SPENT HTLC note is blocked by `/v1/checkstate` BEFORE `/v1/swap`!
     swap_posts.store(0, Ordering::SeqCst);
-    let spent_err = bob.htlc_claim(&full_send.token, preimage).await.unwrap_err();
+    let spent_err = bob
+        .htlc_claim(&full_send.token, preimage)
+        .await
+        .unwrap_err();
     assert!(matches!(spent_err, WalletError::Htlc(_)));
     assert_eq!(
         swap_posts.load(Ordering::SeqCst),
@@ -793,7 +802,10 @@ async fn c9_ignores_spoofed_info_epoch_timestamp_and_rejects_zero_locktime() {
         .unwrap();
     // Spoofed `u64::MAX - 10` in `/v1/info` MUST be ignored in favor of ML-DSA-65 attested root timestamp!
     assert_eq!(joined.epoch_timestamp, genuine_ts);
-    assert_eq!(alice.attested_epoch_timestamp(&fed.fed_id).unwrap(), genuine_ts);
+    assert_eq!(
+        alice.attested_epoch_timestamp(&fed.fed_id).unwrap(),
+        genuine_ts
+    );
 
     // Also test spoofed backward timestamp `1` in `/v1/info`!
     *spoof_ts.lock().unwrap() = Some(1);
@@ -934,7 +946,10 @@ async fn h6_rejects_mismatched_melt_quote_fields_and_fee_spikes() {
 
     // Swap fee spike above safety ceiling MUST be rejected before spending!
     *mode.lock().unwrap() = H6Mode::InflateSwapFee;
-    let fee_err = alice.send(&fed.fed_id, 10_000, "fee-spike").await.unwrap_err();
+    let fee_err = alice
+        .send(&fed.fed_id, 10_000, "fee-spike")
+        .await
+        .unwrap_err();
     assert!(
         matches!(fee_err, WalletError::InvalidResponse(_)),
         "expected InvalidResponse for absurd swap_fee_grains spike, got {fee_err:?}"
@@ -984,7 +999,10 @@ async fn h7_poll_melt_rejects_malformed_path_a_b_refunds_and_rolls_back_404_pend
                     }
                 }
                 H7Mode::Return404MeltQuote => {
-                    return Some(http_json(404, r#"{"code":404,"detail":"melt quote not found"}"#));
+                    return Some(http_json(
+                        404,
+                        r#"{"code":404,"detail":"melt quote not found"}"#,
+                    ));
                 }
             }
         }
@@ -1593,32 +1611,17 @@ fn pr1_review_5_rejects_oversized_signature_vectors() {
         .iter()
         .map(|s| s.sign(&epoch_digest).unwrap())
         .collect();
-    verify_quorum_epoch_attestation(
-        &info,
-        1,
-        1_800_000_100,
-        0,
-        1,
-        &anchor_root,
-        &epoch_sigs,
-    )
-    .expect("exact guardians_total (4) valid sigs must succeed");
+    verify_quorum_epoch_attestation(&info, 1, 1_800_000_100, 0, 1, &anchor_root, &epoch_sigs)
+        .expect("exact guardians_total (4) valid sigs must succeed");
 
     // Adding even 1 extra entry (len == 5 > guardians_total == 4) must be rejected.
     epoch_sigs.push(GuardianSignature {
         guardian_id: 99,
         signature: vec![0xAA; 64],
     });
-    let err_epoch = verify_quorum_epoch_attestation(
-        &info,
-        1,
-        1_800_000_100,
-        0,
-        1,
-        &anchor_root,
-        &epoch_sigs,
-    )
-    .unwrap_err();
+    let err_epoch =
+        verify_quorum_epoch_attestation(&info, 1, 1_800_000_100, 0, 1, &anchor_root, &epoch_sigs)
+            .unwrap_err();
     assert!(
         matches!(err_epoch, WalletError::InvalidAttestation(_)),
         "expected InvalidAttestation for oversized epoch sigs (5 > 4), got {err_epoch:?}"
@@ -1631,16 +1634,9 @@ fn pr1_review_5_rejects_oversized_signature_vectors() {
             signature: vec![0u8; 3309],
         })
         .collect();
-    let err_epoch_dos = verify_quorum_epoch_attestation(
-        &info,
-        1,
-        1_800_000_100,
-        0,
-        1,
-        &anchor_root,
-        &dos_sigs,
-    )
-    .unwrap_err();
+    let err_epoch_dos =
+        verify_quorum_epoch_attestation(&info, 1, 1_800_000_100, 0, 1, &anchor_root, &dos_sigs)
+            .unwrap_err();
     assert!(matches!(err_epoch_dos, WalletError::InvalidAttestation(_)));
 
     // 2. `verify_mint_quote_sigs`: 4 valid sigs pass; 5 sigs (> guardians_total) fail immediately.

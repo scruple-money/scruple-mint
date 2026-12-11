@@ -1329,8 +1329,10 @@ impl FedStorage {
             let (_, val) = item.map_err(|e| FedError::Storage(e.to_string()))?;
             let q: StoredDepositQuote = serde_json::from_slice(val.value())
                 .map_err(|e| FedError::Storage(format!("decode deposit quote: {e}")))?;
-            if matches!(q.state, MintQuoteState::Unpaid | MintQuoteState::SeenMempool)
-                && now_unix <= q.expiry_unix
+            if matches!(
+                q.state,
+                MintQuoteState::Unpaid | MintQuoteState::SeenMempool
+            ) && now_unix <= q.expiry_unix
             {
                 count += 1;
             }

@@ -879,9 +879,9 @@ impl IsolatedHotSigner {
             }
         }
         if change_address.tier != VaultTier::HotPayoutPool || change_address.index != 0 {
-            return Err(self.trip(
-                "melt batch change address must be reserved Hot Payout Pool index 0",
-            ));
+            return Err(
+                self.trip("melt batch change address must be reserved Hot Payout Pool index 0")
+            );
         }
 
         // 5. Assemble deterministic canonical outputs (<= 63 melt payouts + optional 1 Hot change).

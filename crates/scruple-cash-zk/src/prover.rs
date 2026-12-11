@@ -315,7 +315,8 @@ fn validate_proof_header(
     let quotient_states = &ood_bytes[quotient_states_start..quotient_states_end];
     let num_quotients = air.context().num_constraint_composition_columns();
     let expected_quotient_states_len = 1 + num_quotients * 2 * ext_elem_bytes;
-    if quotient_states.first() != Some(&2) || quotient_states.len() != expected_quotient_states_len {
+    if quotient_states.first() != Some(&2) || quotient_states.len() != expected_quotient_states_len
+    {
         return Err(ZkError::VerificationFailed(format!(
             "invalid OOD quotient frame (frame_size={:?}, len={}, expected len={expected_quotient_states_len})",
             quotient_states.first(),

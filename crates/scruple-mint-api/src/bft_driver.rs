@@ -450,7 +450,10 @@ where
             .map(|t| t.min(DEFAULT_SUB_RPC_TIMEOUT))
             .unwrap_or(DEFAULT_SUB_RPC_TIMEOUT);
         let forward_timeout = peer_timeout
-            .map(|t| t.saturating_mul(5).clamp(Duration::from_secs(5), DEFAULT_FORWARD_TIMEOUT))
+            .map(|t| {
+                t.saturating_mul(5)
+                    .clamp(Duration::from_secs(5), DEFAULT_FORWARD_TIMEOUT)
+            })
             .unwrap_or(DEFAULT_FORWARD_TIMEOUT);
         let connect_timeout = sub_rpc_timeout.min(DEFAULT_PEER_CONNECT_TIMEOUT);
         let http = reqwest::Client::builder()
@@ -1753,9 +1756,8 @@ where
         let prop_c = proposal.clone();
         let pqc_c = prepare_qc.clone();
         let pcqc_c = pre_commit_qc.clone();
-        let local_commit_handle = tokio::task::spawn_blocking(move || {
-            eng_commit.handle_commit(&prop_c, &pqc_c, &pcqc_c)
-        });
+        let local_commit_handle =
+            tokio::task::spawn_blocking(move || eng_commit.handle_commit(&prop_c, &pqc_c, &pcqc_c));
 
         let commit_req = CommitRequest {
             proposal: proposal.clone(),
@@ -2751,23 +2753,22 @@ where
             let expected_txid = batch.l1_txid;
 
             let eng_chk = Arc::clone(&self.engine);
-            let already_on_l1 = match tokio::task::spawn_blocking(move || {
-                eng_chk.rpc().get_tx(&expected_txid)
-            })
-            .await
-            {
-                Ok(Ok(opt)) => opt.is_some(),
-                Ok(Err(e)) => {
-                    eprintln!(
+            let already_on_l1 =
+                match tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&expected_txid))
+                    .await
+                {
+                    Ok(Ok(opt)) => opt.is_some(),
+                    Ok(Err(e)) => {
+                        eprintln!(
                         "[scruple-mint] distributed melt Phase B get_tx error for {batch_id}: {e}"
                     );
-                    continue;
-                }
-                Err(e) => {
-                    eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
-                    continue;
-                }
-            };
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
+                        continue;
+                    }
+                };
 
             if !already_on_l1 {
                 let partials = match self

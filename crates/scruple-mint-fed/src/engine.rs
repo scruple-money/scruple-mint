@@ -536,7 +536,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Collect all federation-originated L1 transaction IDs (melt batches, RBF replacements,
     /// anti-zombie sweeps, and optionally vault transfers) so vault change/sweep/refill outputs
     /// can NEVER be mis-credited as external user deposits (C2).
-    fn federation_originated_txids(&self, include_vault_transfers: bool) -> FedResult<BTreeSet<Hash32>> {
+    fn federation_originated_txids(
+        &self,
+        include_vault_transfers: bool,
+    ) -> FedResult<BTreeSet<Hash32>> {
         let mut txids = BTreeSet::new();
         for batch in self.storage.list_melt_batches()? {
             txids.insert(batch.l1_txid);
@@ -931,7 +934,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
         };
         let derived = guard.vault_keys.derive_address(tier, deriv_index)?;
-        if self.storage.has_deposit_with_addr_hash(&derived.addr_hash)? {
+        if self
+            .storage
+            .has_deposit_with_addr_hash(&derived.addr_hash)?
+        {
             return Err(FedError::Conflict(format!(
                 "vault address {} at ({tier:?}, {deriv_index}) already assigned to a deposit quote",
                 derived.address
@@ -2119,14 +2125,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             for (txid, received, confs, has_ds, out_indices) in candidate_entries {
                 if confs >= needed {
                     ready_amount = ready_amount.saturating_add(received);
-                    ready_min_confs = Some(
-                        ready_min_confs
-                            .map(|c| c.min(confs))
-                            .unwrap_or(confs),
-                    );
-                    let replace = ready_primary_txid
-                        .map(|(_, c)| confs > c)
-                        .unwrap_or(true);
+                    ready_min_confs = Some(ready_min_confs.map(|c| c.min(confs)).unwrap_or(confs));
+                    let replace = ready_primary_txid.map(|(_, c)| confs > c).unwrap_or(true);
                     if replace {
                         ready_primary_txid = Some((txid, confs));
                     }
@@ -2945,9 +2945,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let hot_target = guard
             .vault_keys
             .derive_address(VaultTier::HotPayoutPool, 0)?;
-        let cold_change = guard
-            .vault_keys
-            .derive_address(VaultTier::ColdReserve, 0)?;
+        let cold_change = guard.vault_keys.derive_address(VaultTier::ColdReserve, 0)?;
 
         let export = export_cold_to_hot_refill(
             self.config.network,
@@ -3435,7 +3433,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             VaultTier::HotPayoutPool => state.next_hot_index.max(1),
         };
         let derived = guard.vault_keys.derive_address(tier, deposit_index)?;
-        if self.storage.has_deposit_with_addr_hash(&derived.addr_hash)? {
+        if self
+            .storage
+            .has_deposit_with_addr_hash(&derived.addr_hash)?
+        {
             return Err(FedError::Conflict(format!(
                 "vault address {} at ({tier:?}, {deposit_index}) already assigned to a deposit quote",
                 derived.address
@@ -4298,8 +4299,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let initial_sigs = vec![att_sig];
         // Attach local MintQuote attestation signature on CreateMintQuote commit (full M-of-N
         // quorum sigs are persisted on `handle_finalize_commit_qc` / `replay_committed_entry`, C7).
-        if let (Some(ms), BftAction::CreateMintQuote { quote_id, .. }) =
-            (&mq_sig, &proposal.action)
+        if let (Some(ms), BftAction::CreateMintQuote { quote_id, .. }) = (&mq_sig, &proposal.action)
         {
             if let Some(mut q) = FedStorage::load_deposit_in_wtx(&wtx, quote_id)? {
                 q.guardian_sigs = vec![ms.clone()];
@@ -4868,14 +4868,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             for (txid, received, confs) in candidate_entries {
                 if confs >= needed {
                     ready_amount = ready_amount.saturating_add(received);
-                    ready_min_confs = Some(
-                        ready_min_confs
-                            .map(|c| c.min(confs))
-                            .unwrap_or(confs),
-                    );
-                    let replace = ready_primary_txid
-                        .map(|(_, c)| confs > c)
-                        .unwrap_or(true);
+                    ready_min_confs = Some(ready_min_confs.map(|c| c.min(confs)).unwrap_or(confs));
+                    let replace = ready_primary_txid.map(|(_, c)| confs > c).unwrap_or(true);
                     if replace {
                         ready_primary_txid = Some((txid, confs));
                     }
@@ -4973,7 +4967,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// fast-confirmed deposit quote whose credited L1 transaction has been reorged/orphaned
     /// (`get_tx` returns error, `None`, `status != "confirmed"`, `double_spend_detected`, or
     /// appears in `dsproofs`), returning ML-DSA-65 signed [`FastConfReorgObservation`]s (H3, #1).
-    pub fn collect_local_fast_reorg_observations(&self) -> FedResult<Vec<FastConfReorgObservation>> {
+    pub fn collect_local_fast_reorg_observations(
+        &self,
+    ) -> FedResult<Vec<FastConfReorgObservation>> {
         let local_id = self
             .quorum
             .local_guardian_id()
@@ -6175,7 +6171,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         derived.address
                     )));
                 }
-                if self.storage.has_deposit_with_addr_hash(&derived.addr_hash)? {
+                if self
+                    .storage
+                    .has_deposit_with_addr_hash(&derived.addr_hash)?
+                {
                     return Err(FedError::Conflict(format!(
                         "mint quote address {address} already assigned to an existing deposit quote"
                     )));
@@ -6728,7 +6727,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                                         && u.mature
                                         && u.utxo.output.amount == inp.utxo.output.amount
                                         && u.utxo.output.addr_hash == inp.utxo.output.addr_hash
-                                        && u.utxo.output.addr_version == inp.utxo.output.addr_version
+                                        && u.utxo.output.addr_version
+                                            == inp.utxo.output.addr_version
                                 });
                             if !live_ok {
                                 return Err(FedError::PolicyViolation(
@@ -8705,10 +8705,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok(None);
         }
         // C2 + H1: Always sweep surplus to reserved Cold index 0 and change to reserved Hot index 0.
-        let Ok(cold_dest) = guard
-            .vault_keys
-            .derive_address(VaultTier::ColdReserve, 0)
-        else {
+        let Ok(cold_dest) = guard.vault_keys.derive_address(VaultTier::ColdReserve, 0) else {
             return Ok(None);
         };
         let hot_change = guard
@@ -11508,7 +11505,11 @@ mod tests {
         // Phase 2: PreCommit (C1 mandatory follower lock)
         let mut pre_commit_votes = Vec::new();
         for &idx in online_indices {
-            pre_commit_votes.push(nodes[idx].handle_pre_commit(&proposal, &prepare_qc).unwrap());
+            pre_commit_votes.push(
+                nodes[idx]
+                    .handle_pre_commit(&proposal, &prepare_qc)
+                    .unwrap(),
+            );
         }
         let pre_commit_qc = PreCommitQc {
             federation_id: proposal.federation_id,
@@ -13703,12 +13704,10 @@ mod tests {
             other => panic!("{other:?}"),
         };
 
-        for (idx, (note, mq, rx, seed)) in [
-            (n1, melt_q1, rx_hi, 0xD1u8),
-            (n2, melt_q2, rx_lo, 0xD2u8),
-        ]
-        .into_iter()
-        .enumerate()
+        for (idx, (note, mq, rx, seed)) in
+            [(n1, melt_q1, rx_hi, 0xD1u8), (n2, melt_q2, rx_lo, 0xD2u8)]
+                .into_iter()
+                .enumerate()
         {
             let chg_amt = 100_000 - (mq.amount_grains + mq.fee_reserve_grains);
             let cm_chg = Note::new_bearer(fed_id, 0, chg_amt, [seed; 32])
@@ -14198,14 +14197,20 @@ mod tests {
             .tick_melt_batch()
             .expect("H2: 2nd melt while 1st batch is at 1/6 confs must NOT trip circuit breaker");
         assert!(rep2.batch_id.is_some());
-        assert!(!fx.engine.solvency_snapshot().unwrap().circuit_breaker_tripped);
+        assert!(
+            !fx.engine
+                .solvency_snapshot()
+                .unwrap()
+                .circuit_breaker_tripped
+        );
     }
 
     #[test]
     fn wave1_c6_single_host_swap_and_melt_reject_sunset_pruned_tree_under_lock() {
         use std::sync::{Arc, OnceLock};
 
-        type EngineRef = Arc<OnceLock<Arc<FederationEngine<MockScrupleL1Rpc, PruneRacingVerifier>>>>;
+        type EngineRef =
+            Arc<OnceLock<Arc<FederationEngine<MockScrupleL1Rpc, PruneRacingVerifier>>>>;
 
         #[derive(Clone)]
         struct PruneRacingVerifier {
@@ -14460,8 +14465,7 @@ mod tests {
             in_lock_hashes: vec![BEARER_LOCK_HASH],
             fee: 0,
             bind_digest: bd_m,
-            stark_proof_b64: BASE64_STD
-                .encode(TestDigestStarkVerifier::make_test_proof(&stmt_m)),
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt_m)),
             lock_witnesses: vec![],
             refund_note_id: None,
             refund_lock_hash: None,
@@ -14953,7 +14957,12 @@ mod tests {
         };
         let unconf_obs: Vec<TxConfirmObservation> = [0, 1, 2]
             .iter()
-            .map(|&i| nodes[i].collect_local_tx_observations(&[batch_txid]).unwrap()[0].clone())
+            .map(|&i| {
+                nodes[i]
+                    .collect_local_tx_observations(&[batch_txid])
+                    .unwrap()[0]
+                    .clone()
+            })
             .collect();
 
         // C3C CHECK 1: ProposeAntiZombieSweep BEFORE `melt_timeout_secs` (at `ts`) MUST be rejected!
@@ -15249,7 +15258,10 @@ mod tests {
                 100_000 - fast_amt,
                 "#1: fee_reserve_grains must be deducted by reorg loss"
             );
-            assert!(n.collect_local_fast_reorg_observations().unwrap().is_empty());
+            assert!(n
+                .collect_local_fast_reorg_observations()
+                .unwrap()
+                .is_empty());
         }
 
         // 6. Second RecordFastConfReorg on the same already-absorbed quote MUST be rejected.
@@ -15297,8 +15309,10 @@ mod tests {
                 .derive_address(VaultTier::HotPayoutPool, 0)
                 .unwrap()
         };
-        let (tx_res, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 500_000)]);
-        let (tx_tiny, _) = rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 1_500)]);
+        let (tx_res, _) =
+            rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 500_000)]);
+        let (tx_tiny, _) =
+            rpc.credit_confirmed_outputs(vec![Output::new_v2(hot0.addr_hash, 1_500)]);
         rpc.mine_empty_blocks(6);
         for n in &nodes {
             n.sync_vault_utxos_from_l1().unwrap();
@@ -15450,7 +15464,12 @@ mod tests {
         }
         let unconf_obs: Vec<TxConfirmObservation> = [0, 1, 2]
             .iter()
-            .map(|&i| nodes[i].collect_local_tx_observations(&[[0xA2; 32]]).unwrap()[0].clone())
+            .map(|&i| {
+                nodes[i]
+                    .collect_local_tx_observations(&[[0xA2; 32]])
+                    .unwrap()[0]
+                    .clone()
+            })
             .collect();
         assert!(
             nodes[0]
@@ -15540,14 +15559,8 @@ mod tests {
     #[test]
     fn pr1_review_gov_cert_replay_tier_guard_ttl_and_quote_sig_cap() {
         let rpc = MockScrupleL1Rpc::new(Network::Testnet);
-        let nodes = build_distributed_cluster(
-            Network::Testnet,
-            3,
-            4,
-            rpc,
-            TestDigestStarkVerifier,
-            None,
-        );
+        let nodes =
+            build_distributed_cluster(Network::Testnet, 3, 4, rpc, TestDigestStarkVerifier, None);
         let all = [0usize, 1, 2, 3];
         let fed_id = nodes[0].federation_id();
         let ts = nodes[0].info().unwrap().epoch_timestamp;
@@ -15623,11 +15636,7 @@ mod tests {
         );
         let (lidx2, fidx2) = leader_and_follower(&nodes);
         let replay_rfc = nodes[lidx2]
-            .build_proposal(
-                0,
-                ts,
-                BftAction::ResetFastConfs { gov_cert: rfc_cert },
-            )
+            .build_proposal(0, ts, BftAction::ResetFastConfs { gov_cert: rfc_cert })
             .unwrap();
         assert!(
             matches!(
@@ -15766,7 +15775,8 @@ mod tests {
             "#11: CreateMintQuote with created_unix != state.epoch_timestamp MUST be rejected"
         );
 
-        let rx_addr = format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &[0x21; 32]);
+        let rx_addr =
+            format_address_bech32m(Network::Testnet, ADDR_VERSION_SQISIGN_L1, &[0x21; 32]);
         let melt_bad_expiry = nodes[lidx3]
             .build_proposal(
                 0,

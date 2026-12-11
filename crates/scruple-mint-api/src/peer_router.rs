@@ -194,10 +194,11 @@ where
         let _ = driver.sync_from_peers().await;
     }
 
-    let vote =
-        tokio::task::spawn_blocking(move || engine.handle_pre_commit(&req.proposal, &req.prepare_qc))
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let vote = tokio::task::spawn_blocking(move || {
+        engine.handle_pre_commit(&req.proposal, &req.prepare_qc)
+    })
+    .await
+    .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
     Ok(Json(vote))
 }
 
@@ -372,10 +373,9 @@ where
         .map_err(map_auth_err)?;
 
     let engine = Arc::clone(driver.engine());
-    let obs =
-        tokio::task::spawn_blocking(move || engine.collect_local_fast_reorg_observations())
-            .await
-            .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
+    let obs = tokio::task::spawn_blocking(move || engine.collect_local_fast_reorg_observations())
+        .await
+        .map_err(|e| ApiError::internal(format!("worker join error: {e}")))??;
     Ok(Json(obs))
 }
 
