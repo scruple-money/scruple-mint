@@ -2,7 +2,7 @@
 
 use std::fs;
 use std::net::SocketAddr;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Duration;
@@ -23,7 +23,8 @@ use scruple_mint_api::{
     FEDERATION_CONFIG_FILE,
 };
 use scruple_mint_fed::{
-    HttpScrupleL1Rpc, ScrupleCashZkVerifier, DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT,
+    HttpScrupleL1Rpc, RpcCookieSource, ScrupleCashZkVerifier, DEFAULT_COLD_HD_COUNT,
+    DEFAULT_HOT_HD_COUNT,
 };
 
 const DEFAULT_HOT_CAP_GRAINS: u64 = 50_000_000_000;
@@ -246,17 +247,8 @@ fn resolve_rpc_url(cli: &Cli, network: Network) -> String {
         .unwrap_or_else(|| format!("http://127.0.0.1:{}", network.params().default_rpc_port))
 }
 
-fn resolve_rpc_cookie(raw: Option<&str>) -> Option<String> {
-    let val = raw?.trim();
-    if val.is_empty() {
-        return None;
-    }
-    let path = Path::new(val);
-    if path.is_file() {
-        fs::read_to_string(path).ok().map(|s| s.trim().to_string())
-    } else {
-        Some(val.to_string())
-    }
+fn resolve_rpc_cookie_source(raw: Option<&str>) -> RpcCookieSource {
+    RpcCookieSource::parse(raw)
 }
 
 fn resolve_quorum(
@@ -300,7 +292,7 @@ async fn main() -> ExitCode {
 async fn run(cli: Cli) -> Result<(), String> {
     let network: Network = cli.network.into();
     let rpc_url = resolve_rpc_url(&cli, network);
-    let rpc_cookie = resolve_rpc_cookie(cli.rpc_cookie.as_deref());
+    let rpc_cookie = resolve_rpc_cookie_source(cli.rpc_cookie.as_deref());
 
     match &cli.command {
         Commands::InitFederation {
@@ -424,7 +416,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             out,
             skip_sync,
         } => {
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             if !*skip_sync {
@@ -446,7 +438,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::Status => {
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             let info = engine.info().map_err(|e| e.to_string())?;
@@ -462,7 +454,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::ResetCircuitBreaker => {
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             if loaded.distributed {
@@ -479,7 +471,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::ResetFastConfs => {
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             if loaded.distributed {
@@ -496,7 +488,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::PruneTrees { tree_id } => {
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             if loaded.distributed {
@@ -527,7 +519,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             Ok(())
         }
         Commands::RotateTree { force } => {
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             if loaded.distributed {
@@ -556,7 +548,7 @@ async fn run(cli: Cli) -> Result<(), String> {
             let target: Hash32 = raw
                 .try_into()
                 .map_err(|_| "target_fed_id must be 32 bytes (64 hex chars)".to_string())?;
-            let rpc = HttpScrupleL1Rpc::new(rpc_url, rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let loaded = load_federation_auto(&cli.data_dir, rpc, Some(network), None)
                 .map_err(|e| e.to_string())?;
             if loaded.distributed {
@@ -615,7 +607,7 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
             }
 
-            let rpc = HttpScrupleL1Rpc::new(rpc_url.clone(), rpc_cookie);
+            let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url.clone(), rpc_cookie);
             // H6: Pass `Option<u64>` directly so `serve` NEVER overwrites custom limits saved in `federation.json`!
             let overrides = PolicyOverrides {
                 hot_pool_cap_grains: cli.hot_cap,

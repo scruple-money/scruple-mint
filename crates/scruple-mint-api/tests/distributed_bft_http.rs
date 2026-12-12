@@ -24,7 +24,7 @@ use scruple_mint_api::{
     load_federation_auto, serve_listener, ApiConfig, ApiState, AssembleFederationParams,
     DistributedBftDriver, DistributedDepositReport, DistributedMeltReport, ForwardActionRequest,
     InitGuardianParams, MeltSigRequest, PolicyOverrides, RateLimitConfig, TxObsRequest,
-    ViewChangeResponse, LOCAL_GUARDIAN_KEY_FILE,
+    ViewChangeResponse, DEFAULT_CLOCK_MAX_LAG_SECS, LOCAL_GUARDIAN_KEY_FILE,
 };
 use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys_from_seeds, BftAction, BftLogEntry,
@@ -106,6 +106,19 @@ async fn spawn_four_server_cluster(
     Vec<LocalGuardianSecretFile>,
     BTreeMap<u8, String>,
 ) {
+    spawn_four_server_cluster_with_initial_ts(rpc, db_paths, 1_800_000_000).await
+}
+
+async fn spawn_four_server_cluster_with_initial_ts(
+    rpc: MockScrupleL1Rpc,
+    db_paths: &[PathBuf],
+    initial_epoch_ts: u64,
+) -> (
+    Vec<LiveGuardianNode>,
+    Vec<GuardianPublicBundle>,
+    Vec<LocalGuardianSecretFile>,
+    BTreeMap<u8, String>,
+) {
     let network = Network::Devnet;
     let mut public_listeners = Vec::new();
     let mut peer_listeners = Vec::new();
@@ -168,7 +181,8 @@ async fn spawn_four_server_cluster(
         assert_eq!(quorum.local_guardian_id(), Some(gid));
         assert!(vault_keys.is_single_guardian_mode());
 
-        let mut cfg = FederationConfig::default_for_network(network, 3, descriptors, 1_800_000_000);
+        let mut cfg =
+            FederationConfig::default_for_network(network, 3, descriptors, initial_epoch_ts);
         cfg.fees.swap_fee_grains = 1;
         cfg.fees.min_melt_fee_reserve_grains = 5_000;
 
@@ -1968,6 +1982,276 @@ async fn distributed_fast_conf_reorg_http_end_to_end() {
             n.guardian_id
         );
     }
+
+    for node in &nodes {
+        let _ = node.shutdown_tx.send(true);
+    }
+}
+
+#[tokio::test]
+async fn distributed_l1_sync_leader_does_not_starve_confirmations_or_deposits_behind_clock() {
+    // 1. Spawn a 4-guardian cluster starting at deterministic genesis (`epoch_timestamp == 0`).
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths: Vec<PathBuf> = (1..=4)
+        .map(|i| dir.path().join(format!("g{i}.redb")))
+        .collect();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let (nodes, _bundles, _secrets, _peer_url_map) =
+        spawn_four_server_cluster_with_initial_ts(rpc.clone(), &db_paths, 0).await;
+    let client = reqwest::Client::new();
+    let fed_id = nodes[0].engine.federation_id();
+
+    // Genesis bootstrap: when `epoch_timestamp == 0`, leader sync pass MUST bootstrap the clock.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let boot_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+        .await;
+    let bootstrapped_ts = boot_tick
+        .clock_advanced_to
+        .expect("genesis epoch_timestamp == 0 must bootstrap AdvanceClock first");
+    assert!(bootstrapped_ts > 0);
+
+    // Wait 2s so wall clock is strictly ahead of `epoch_timestamp` (`0 < lag < 30s`), reproducing
+    // the exact production condition where unconditional `AdvanceClock`-first ordering would
+    // commit a clock epoch and rotate BFT leadership on every single tick, starving deposits and
+    // melt confirmations indefinitely.
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    // Create & pay a mint quote on L1 with standard confirmations.
+    let mq: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[0].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 200_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, dep_hash) = parse_bech32m_for_network(&mq.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash, 200_000)]);
+    rpc.mine_empty_blocks(2);
+
+    // Single leader sync pass MUST confirm the deposit immediately instead of spending its turn
+    // on AdvanceClock!
+    let leader_idx = current_leader_idx(&nodes).await;
+    let dep_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+        .await;
+    assert_eq!(dep_tick.deposits_confirmed, 1);
+    assert!(
+        dep_tick.clock_advanced_to.is_none(),
+        "AdvanceClock must not starve ready deposits"
+    );
+
+    // Mint eCash note and submit a melt quote + melt request.
+    let secret0: Hash32 = [0xD1; 32];
+    let note_id0 = compute_note_id(&secret0);
+    let mint_resp: MintResponse = client
+        .post(format!("{}/v1/mint/xsl", nodes[1].public_url))
+        .json(&MintRequest {
+            quote_id: mq.quote_id.clone(),
+            tree_id: 0,
+            outputs: vec![MintOutputSpec {
+                amount: 200_000,
+                lock_hash: BEARER_LOCK_HASH,
+                note_id: note_id0,
+                recovery_hint: None,
+            }],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let rx_hash: Hash32 = [0x55; 32];
+    let rx_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+    let melt_quote: MeltQuote = client
+        .post(format!("{}/v1/melt/quote/xsl", nodes[2].public_url))
+        .json(&MeltQuoteRequest {
+            address: rx_addr,
+            amount_grains: 100_000,
+            speed: MeltSpeed::Batched,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+
+    let cm0 = compute_commitment(&fed_id, 0, 200_000, &BEARER_LOCK_HASH, &note_id0).unwrap();
+    let nf0 = compute_nullifier(&fed_id, 0, &cm0, &secret0);
+    let secret_chg: Hash32 = [0xE2; 32];
+    let cm_chg = compute_commitment(
+        &fed_id,
+        0,
+        95_000,
+        &BEARER_LOCK_HASH,
+        &compute_note_id(&secret_chg),
+    )
+    .unwrap();
+    let melt_bind = compute_melt_bind_digest_with_refund(
+        "req_starve_melt_1",
+        &melt_quote.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &rx_hash,
+        100_000,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+        None,
+    );
+    let melt_proof = TestDigestStarkVerifier::make_test_proof(&SwapMeltStatement {
+        federation_id: fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint_resp.new_root,
+        nullifiers: vec![nf0],
+        out_commitments: vec![cm_chg],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: 105_000,
+        fee: 0,
+        bind_digest: melt_bind,
+    });
+    let melt_resp: MeltResponse = client
+        .post(format!("{}/v1/melt/xsl", nodes[3].public_url))
+        .json(&MeltRequest {
+            request_id: "req_starve_melt_1".into(),
+            quote_id: melt_quote.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: mint_resp.new_root,
+            nullifiers: vec![nf0],
+            out_commitments: vec![cm_chg],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: melt_bind,
+            stark_proof_b64: BASE64_STD.encode(melt_proof),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    assert_eq!(melt_resp.state, MeltState::Pending);
+
+    // Propose the melt batch once (enters `Broadcasting` and rotates BFT leadership).
+    let leader_idx = current_leader_idx(&nodes).await;
+    let prop_rep = nodes[leader_idx]
+        .driver
+        .tick_distributed_melts()
+        .await
+        .unwrap();
+    assert_eq!(prop_rep.batches_proposed, 1);
+    assert_eq!(prop_rep.batches_broadcast, 0);
+
+    // Next leader's L1 sync pass MUST sign, submit to L1, and MarkMeltBroadcast immediately.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let bcast_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+        .await;
+    assert_eq!(bcast_tick.melts_broadcast, 1);
+    assert!(
+        bcast_tick.clock_advanced_to.is_none(),
+        "AdvanceClock must not starve Broadcasting melt submission"
+    );
+
+    // Mine L1 confirmations for the broadcast melt tx.
+    rpc.mine_mempool_block();
+    rpc.mine_empty_blocks(2);
+
+    // Next leader's L1 sync pass MUST confirm the melt on that single tick!
+    let leader_idx = current_leader_idx(&nodes).await;
+    let conf_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+        .await;
+    assert_eq!(conf_tick.melts_confirmed, 1);
+    assert!(
+        conf_tick.clock_advanced_to.is_none(),
+        "AdvanceClock must not starve L1 melt confirmations"
+    );
+
+    // All 4 guardians must now report the melt as CONFIRMED with >= standard confirmations.
+    for n in &nodes {
+        let _ = n.driver.sync_from_peers().await;
+        let q: MeltQuote = client
+            .get(format!(
+                "{}/v1/melt/quote/xsl/{}",
+                n.public_url, melt_quote.quote_id
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(q.state, MeltState::Confirmed);
+        assert!(q.confirmations >= 2);
+    }
+
+    // Idle tick (no pending deposits or melts) MUST fall back to AdvanceClock as heartbeat.
+    let leader_idx = current_leader_idx(&nodes).await;
+    let idle_tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+        .await;
+    assert!(
+        idle_tick
+            .clock_advanced_to
+            .is_some_and(|ts| ts > bootstrapped_ts),
+        "idle leader sync tick must advance consensus clock, got {idle_tick:?}"
+    );
+
+    // 2. Stale-clock interleaving: when clock lag exceeds `clock_max_lag_secs`, two consecutive
+    //    leader sync passes MUST interleave BOTH a clock advance AND a pending L1 deposit
+    //    confirmation so neither starves the other.
+    let mq2: MintQuote = client
+        .post(format!("{}/v1/mint/quote/xsl", nodes[0].public_url))
+        .json(&MintQuoteRequest {
+            amount_grains: 150_000,
+        })
+        .send()
+        .await
+        .unwrap()
+        .json()
+        .await
+        .unwrap();
+    let (_, dep_hash2) = parse_bech32m_for_network(&mq2.address, Network::Devnet).unwrap();
+    rpc.credit_confirmed_outputs(vec![Output::new_v2(dep_hash2, 150_000)]);
+    rpc.mine_empty_blocks(2);
+
+    tokio::time::sleep(Duration::from_secs(2)).await;
+
+    let mut saw_clock = false;
+    let mut saw_deposit = false;
+    for _ in 0..2 {
+        let idx = current_leader_idx(&nodes).await;
+        let rep = nodes[idx].driver.tick_distributed_l1_sync_leader(1).await;
+        if rep.clock_advanced_to.is_some() {
+            saw_clock = true;
+        }
+        if rep.deposits_confirmed > 0 {
+            saw_deposit = true;
+        }
+    }
+    assert!(
+        saw_clock && saw_deposit,
+        "stale clock must interleave with L1 work (saw_clock={saw_clock}, saw_deposit={saw_deposit})"
+    );
 
     for node in &nodes {
         let _ = node.shutdown_tx.send(true);
