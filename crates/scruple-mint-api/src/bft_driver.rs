@@ -78,6 +78,10 @@ pub const DEFAULT_SUB_RPC_TIMEOUT: Duration = Duration::from_secs(2);
 /// epoch progress is observed from the current leader (H5).
 pub const DEFAULT_LEADER_INACTIVITY_TIMEOUT: Duration = Duration::from_secs(15);
 
+/// Default maximum lag (seconds) between wall-clock time and BFT consensus `epoch_timestamp`
+/// before the distributed L1 sync loop interleaves `AdvanceClock` ahead of L1 state work.
+pub const DEFAULT_CLOCK_MAX_LAG_SECS: u64 = 30;
+
 /// Default log page entry limit during catch-up synchronization.
 pub const DEFAULT_LOG_SYNC_BATCH: usize = 100;
 
@@ -367,6 +371,15 @@ pub struct DistributedMeltReport {
     pub batches_confirmed: usize,
     pub batches_invalidating: usize,
     pub batches_refunded: usize,
+}
+
+/// Summary of a single leader pass in the distributed L1 sync background loop.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DistributedSyncTickReport {
+    pub clock_advanced_to: Option<u64>,
+    pub deposits_confirmed: usize,
+    pub melts_broadcast: usize,
+    pub melts_confirmed: usize,
 }
 
 /// Tracked in-memory view state for the next uncommitted `epoch_seq` (advanced ONLY on `>= M`
@@ -2135,6 +2148,9 @@ where
     /// verification, and proposes `BftAction::RecordFastConfReorg` whenever `>= M` distinct
     /// guardians independently confirm an already-issued fast-confirmed deposit tx was reorged!
     pub async fn tick_distributed_fast_reorgs(&self) -> FedResult<usize> {
+        if !self.is_current_leader().await {
+            return Ok(0);
+        }
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
         let threshold = self.engine.quorum().threshold as usize;
@@ -2270,9 +2286,15 @@ where
     /// fast_mint_max_grains / expiry / paused enforcement + H5 short sub-RPC timeout):
     pub async fn tick_distributed_deposits(&self) -> FedResult<DistributedDepositReport> {
         let _ = self.sync_from_peers().await;
+        if !self.is_current_leader().await {
+            return Ok(DistributedDepositReport::default());
+        }
         // #1 (H3): Run distributed fast-confirmation reorg consensus BEFORE confirming any new
         // fast-confirmed deposits so a detected reorg immediately sets `fast_confirmations_paused`.
         let _ = self.tick_distributed_fast_reorgs().await;
+        if !self.is_current_leader().await {
+            return Ok(DistributedDepositReport::default());
+        }
 
         let local_id = self.local_guardian_id()?;
         let fed_id = self.engine.federation_id();
@@ -2422,6 +2444,9 @@ where
 
         let mut confirmed_count = 0usize;
         for ((quote_id, l1_txid, confirmed_grains), by_guardian) in grouped {
+            if !self.is_current_leader().await {
+                break;
+            }
             if by_guardian.len() < threshold {
                 continue;
             }
@@ -2742,93 +2767,7 @@ where
 
         // Phase B: Reconcile `Broadcasting` batches (C3 + C4: check `rpc.get_tx` BEFORE `submit_tx`,
         // and isolate `submit_tx` / assembly errors per-batch so Phase C/D are NEVER aborted!).
-        for batch in active
-            .iter()
-            .filter(|b| b.state == MeltBatchState::Broadcasting)
-        {
-            if !self.is_current_leader().await {
-                break;
-            }
-            let batch_id = batch.batch_id.clone();
-            let expected_txid = batch.l1_txid;
-
-            let eng_chk = Arc::clone(&self.engine);
-            let already_on_l1 =
-                match tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&expected_txid))
-                    .await
-                {
-                    Ok(Ok(opt)) => opt.is_some(),
-                    Ok(Err(e)) => {
-                        eprintln!(
-                        "[scruple-mint] distributed melt Phase B get_tx error for {batch_id}: {e}"
-                    );
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
-                        continue;
-                    }
-                };
-
-            if !already_on_l1 {
-                let partials = match self
-                    .collect_partial_sigs(&batch_id, expected_txid, false)
-                    .await
-                {
-                    Ok(p) => p,
-                    Err(e) => {
-                        eprintln!(
-                            "[scruple-mint] distributed melt Phase B collect_partial_sigs error for {batch_id}: {e}"
-                        );
-                        continue;
-                    }
-                };
-                if partials.len() < threshold {
-                    continue;
-                }
-                let eng_asm = Arc::clone(&self.engine);
-                let bid_asm = batch_id.clone();
-                let submit_res = tokio::task::spawn_blocking(move || {
-                    let (txid, raw_tx) =
-                        eng_asm.verify_and_assemble_melt_batch(&bid_asm, &partials)?;
-                    // Re-check `get_tx` right before `submit_tx` to handle concurrent submission.
-                    if eng_asm.rpc().get_tx(&txid)?.is_none() {
-                        let signed_tx = Transaction::from_bytes(&raw_tx)?;
-                        let _ = eng_asm.rpc().submit_tx(&signed_tx, false)?;
-                    }
-                    Ok::<_, FedError>(txid)
-                })
-                .await;
-                match submit_res {
-                    Ok(Ok(_txid)) => {}
-                    Ok(Err(e)) => {
-                        // C4: Log per-batch submit/assembly error and continue so Phase C/D still run!
-                        eprintln!(
-                            "[scruple-mint] distributed melt Phase B submit_tx error for {batch_id}: {e}"
-                        );
-                        continue;
-                    }
-                    Err(e) => {
-                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
-                        continue;
-                    }
-                }
-            }
-
-            match self
-                .execute_leader_only_action(BftAction::MarkMeltBroadcast {
-                    batch_id,
-                    l1_txid: expected_txid,
-                })
-                .await
-            {
-                Ok(Some(_)) => report.batches_broadcast += 1,
-                Ok(None) | Err(FedError::Conflict(_)) => {}
-                Err(e) => {
-                    eprintln!("[scruple-mint] distributed melt MarkMeltBroadcast error: {e}");
-                }
-            }
-        }
+        report.batches_broadcast = self.reconcile_broadcasting_melt_batches(&active).await?;
 
         // Phase C: Distributed Anti-Zombie Timeout Recovery (C3C + C4):
         // Check timed-out `Broadcasting | Broadcast` batches (unconfirmed past `melt_timeout_secs`)
@@ -2979,6 +2918,116 @@ where
         Ok(report)
     }
 
+    /// Collect partial SQIsign signatures, submit to L1 if not already present, and commit
+    /// `MarkMeltBroadcast` for any active `Broadcasting` melt batch when this guardian is leader.
+    pub async fn tick_distributed_broadcast_melts(&self) -> FedResult<usize> {
+        let _ = self.sync_from_peers().await;
+        if !self.is_current_leader().await {
+            return Ok(0);
+        }
+        let eng_list = Arc::clone(&self.engine);
+        let active = tokio::task::spawn_blocking(move || eng_list.list_active_melt_batches())
+            .await
+            .map_err(|e| FedError::Storage(format!("join error: {e}")))??;
+        self.reconcile_broadcasting_melt_batches(&active).await
+    }
+
+    async fn reconcile_broadcasting_melt_batches(
+        &self,
+        active: &[StoredMeltBatch],
+    ) -> FedResult<usize> {
+        let threshold = self.engine.quorum().threshold as usize;
+        let mut broadcast_count = 0usize;
+        for batch in active
+            .iter()
+            .filter(|b| b.state == MeltBatchState::Broadcasting)
+        {
+            if !self.is_current_leader().await {
+                break;
+            }
+            let batch_id = batch.batch_id.clone();
+            let expected_txid = batch.l1_txid;
+
+            let eng_chk = Arc::clone(&self.engine);
+            let already_on_l1 =
+                match tokio::task::spawn_blocking(move || eng_chk.rpc().get_tx(&expected_txid))
+                    .await
+                {
+                    Ok(Ok(opt)) => opt.is_some(),
+                    Ok(Err(e)) => {
+                        eprintln!(
+                        "[scruple-mint] distributed melt Phase B get_tx error for {batch_id}: {e}"
+                    );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
+                        continue;
+                    }
+                };
+
+            if !already_on_l1 {
+                let partials = match self
+                    .collect_partial_sigs(&batch_id, expected_txid, false)
+                    .await
+                {
+                    Ok(p) => p,
+                    Err(e) => {
+                        eprintln!(
+                            "[scruple-mint] distributed melt Phase B collect_partial_sigs error for {batch_id}: {e}"
+                        );
+                        continue;
+                    }
+                };
+                if partials.len() < threshold {
+                    continue;
+                }
+                let eng_asm = Arc::clone(&self.engine);
+                let bid_asm = batch_id.clone();
+                let submit_res = tokio::task::spawn_blocking(move || {
+                    let (txid, raw_tx) =
+                        eng_asm.verify_and_assemble_melt_batch(&bid_asm, &partials)?;
+                    // Re-check `get_tx` right before `submit_tx` to handle concurrent submission.
+                    if eng_asm.rpc().get_tx(&txid)?.is_none() {
+                        let signed_tx = Transaction::from_bytes(&raw_tx)?;
+                        let _ = eng_asm.rpc().submit_tx(&signed_tx, false)?;
+                    }
+                    Ok::<_, FedError>(txid)
+                })
+                .await;
+                match submit_res {
+                    Ok(Ok(_txid)) => {}
+                    Ok(Err(e)) => {
+                        // C4: Log per-batch submit/assembly error and continue so Phase C/D still run!
+                        eprintln!(
+                            "[scruple-mint] distributed melt Phase B submit_tx error for {batch_id}: {e}"
+                        );
+                        continue;
+                    }
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed melt Phase B join error: {e}");
+                        continue;
+                    }
+                }
+            }
+
+            match self
+                .execute_leader_only_action(BftAction::MarkMeltBroadcast {
+                    batch_id,
+                    l1_txid: expected_txid,
+                })
+                .await
+            {
+                Ok(Some(_)) => broadcast_count += 1,
+                Ok(None) | Err(FedError::Conflict(_)) => {}
+                Err(e) => {
+                    eprintln!("[scruple-mint] distributed melt MarkMeltBroadcast error: {e}");
+                }
+            }
+        }
+        Ok(broadcast_count)
+    }
+
     /// Collect `TxConfirmObservation`s across guardians (`POST /internal/v1/bft/tx-obs`) for every
     /// `Broadcasting | Broadcast | Invalidating` melt batch and commit `ConfirmMeltBatch` (or
     /// `RefundMeltBatch`) once `>= M` distinct guardians confirm `>= standard_confirmations`.
@@ -2989,6 +3038,9 @@ where
 
     async fn reconcile_l1_melt_confirmations_and_refunds(&self) -> FedResult<(usize, usize)> {
         let _ = self.sync_from_peers().await;
+        if !self.is_current_leader().await {
+            return Ok((0, 0));
+        }
         let threshold = self.engine.quorum().threshold as usize;
         let std_confs = self.engine.config().l1_policy.standard_confirmations;
 
@@ -3210,6 +3262,104 @@ where
             Ok(None) | Err(FedError::InvalidRequest(_)) => Ok(None),
             Err(e) => Err(e),
         }
+    }
+
+    /// Drive one starvation-free leader pass for the distributed L1 sync loop.
+    ///
+    /// Because BFT leadership rotates round-robin on every committed epoch (`(epoch_seq + view) % N`),
+    /// committing `AdvanceClock` unconditionally at the start of every `>= 1s` sync tick would always
+    /// hand off leadership before deposit/confirmation steps can commit. Instead:
+    /// 1. Run `AdvanceClock` first ONLY for genesis bootstrap (`epoch_timestamp == 0`), OR when the
+    ///    consensus clock lags wall clock by `>= clock_max_lag_secs` on even epochs (`next_seq % 2 == 0`),
+    ///    ensuring bounded clock staleness without blocking L1 work during catch-up or heavy load.
+    /// 2. Run the three L1 state-advancing phases (melt confirmations/refunds, deposit confirmations,
+    ///    and `Broadcasting` melt reconciliation) in round-robin priority keyed by global `next_seq % 3`,
+    ///    short-circuiting immediately once any committed epoch rotates leadership away.
+    /// 3. If still leader after L1 work (idle tick), run `AdvanceClock` as the fallback heartbeat so
+    ///    `epoch_timestamp` stays fresh and satisfies the leader-inactivity watchdog.
+    pub async fn tick_distributed_l1_sync_leader(
+        &self,
+        clock_max_lag_secs: u64,
+    ) -> DistributedSyncTickReport {
+        let mut report = DistributedSyncTickReport::default();
+        if !self.is_current_leader().await {
+            return report;
+        }
+
+        let eng = Arc::clone(&self.engine);
+        let (next_seq, current_ts) = match tokio::task::spawn_blocking(move || {
+            let replica = eng.bft_replica_state()?;
+            let ts = eng.info()?.epoch_timestamp;
+            Ok::<_, FedError>((replica.current_epoch_seq + 1, ts))
+        })
+        .await
+        {
+            Ok(Ok(v)) => v,
+            Ok(Err(e)) => {
+                eprintln!("[scruple-mint] distributed sync state error: {e}");
+                return report;
+            }
+            Err(e) => {
+                eprintln!("[scruple-mint] distributed sync join error: {e}");
+                return report;
+            }
+        };
+
+        let now_unix = unix_now_secs();
+        let max_lag = clock_max_lag_secs.max(1);
+        let clock_needs_bootstrap = current_ts == 0;
+        let clock_is_stale =
+            now_unix > current_ts && now_unix.saturating_sub(current_ts) >= max_lag;
+
+        let mut clock_attempted = false;
+        if clock_needs_bootstrap || (clock_is_stale && next_seq % 2 == 0) {
+            clock_attempted = true;
+            match self.tick_distributed_clock().await {
+                Ok(ts) => report.clock_advanced_to = ts,
+                Err(e) => eprintln!("[scruple-mint] distributed clock sync error: {e}"),
+            }
+        }
+
+        // Rotate L1 work priority across epochs using global `next_seq % 3`.
+        const L1_PHASES: [u8; 3] = [0, 1, 2];
+        let start = (next_seq % L1_PHASES.len() as u64) as usize;
+        for offset in 0..L1_PHASES.len() {
+            if !self.is_current_leader().await {
+                break;
+            }
+            match L1_PHASES[(start + offset) % L1_PHASES.len()] {
+                0 => match self.tick_distributed_l1_confirmations().await {
+                    Ok(n) => report.melts_confirmed = n,
+                    Err(e) => {
+                        eprintln!(
+                            "[scruple-mint] distributed L1 confirmation consensus error: {e}"
+                        );
+                    }
+                },
+                1 => match self.tick_distributed_deposits().await {
+                    Ok(dep) => report.deposits_confirmed = dep.quotes_confirmed,
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed deposit consensus error: {e}");
+                    }
+                },
+                2 => match self.tick_distributed_broadcast_melts().await {
+                    Ok(n) => report.melts_broadcast = n,
+                    Err(e) => {
+                        eprintln!("[scruple-mint] distributed melt broadcast error: {e}");
+                    }
+                },
+                _ => unreachable!(),
+            }
+        }
+
+        if !clock_attempted && self.is_current_leader().await {
+            match self.tick_distributed_clock().await {
+                Ok(ts) => report.clock_advanced_to = ts,
+                Err(e) => eprintln!("[scruple-mint] distributed clock sync error: {e}"),
+            }
+        }
+
+        report
     }
 
     /// Return `true` when this guardian is currently the expected round-robin leader for the next

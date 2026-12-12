@@ -43,8 +43,8 @@ pub use l1_tx::{
 };
 pub use rpc_client::{
     AddressHistoryEntry, BumpTxResult, ChainInfo, DsProofEntry, HistoryInput, HistoryOutput,
-    HttpScrupleL1Rpc, MempoolInfo, MempoolTxEntry, MockScrupleL1Rpc, ScrupleL1Rpc, SpendableUtxo,
-    SubmitTxResult, TxInfo,
+    HttpScrupleL1Rpc, MempoolInfo, MempoolTxEntry, MockScrupleL1Rpc, RpcCookieSource, ScrupleL1Rpc,
+    SpendableUtxo, SubmitTxResult, TxInfo,
 };
 pub use storage::{
     FedStorage, MeltBatchState, PrunedTreeSnapshot, StoredDepositQuote, StoredEpochHeader,

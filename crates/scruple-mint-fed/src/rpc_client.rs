@@ -3,9 +3,11 @@
 //! mempool eviction, L1 reorgs, FSS-RBF `bump_tx`, and `dsproofs` double-spend injection.
 
 use std::collections::{BTreeMap, BTreeSet};
+use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
-use std::sync::{Arc, Mutex};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, RwLock};
 use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
@@ -189,21 +191,92 @@ pub trait ScrupleL1Rpc: Send + Sync {
     fn bump_tx(&self, bump: &TxBump) -> FedResult<BumpTxResult>;
 }
 
+/// Source of the `X-Scruple-Cookie` header sent to Scruple L1 JSON-RPC.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RpcCookieSource {
+    /// No cookie authentication header.
+    None,
+    /// Static inline cookie token.
+    Inline(String),
+    /// Path to an L1 `.cookie` file that is automatically reloaded on HTTP 401.
+    File(PathBuf),
+}
+
+impl RpcCookieSource {
+    /// Interpret a CLI/env cookie argument as either a cookie file path or an inline raw token.
+    ///
+    /// Treated as a file path when the path already exists on disk OR looks like a filesystem
+    /// path (contains a path separator, starts with `.`, or ends with `.cookie`), so starting
+    /// `scruple-mint` before the L1 node writes `.cookie` still hot-loads it once created instead
+    /// of permanently sending the path string as an auth token.
+    pub fn parse(raw: Option<&str>) -> Self {
+        let Some(val) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Self::None;
+        };
+        let path = Path::new(val);
+        let looks_like_path = path.is_file()
+            || val.contains('/')
+            || val.contains('\\')
+            || val.starts_with('.')
+            || val.ends_with(".cookie");
+        if looks_like_path {
+            Self::File(path.to_path_buf())
+        } else {
+            Self::Inline(val.to_string())
+        }
+    }
+
+    fn read_file(path: &Path) -> Option<String> {
+        fs::read_to_string(path)
+            .ok()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+    }
+}
+
 /// Pure-Rust std-only HTTP/1.1 JSON-RPC client matching `scruple/src/rpc.rs`.
 #[derive(Debug, Clone)]
 pub struct HttpScrupleL1Rpc {
     rpc_addr: String,
-    cookie: Option<String>,
+    cookie_source: RpcCookieSource,
+    cached_cookie: Arc<RwLock<Option<String>>>,
     timeout: Duration,
 }
 
 impl HttpScrupleL1Rpc {
     pub fn new(rpc_addr: impl Into<String>, cookie: Option<String>) -> Self {
+        let source = match cookie.and_then(|c| {
+            let trimmed = c.trim().to_string();
+            (!trimmed.is_empty()).then_some(trimmed)
+        }) {
+            Some(c) => RpcCookieSource::Inline(c),
+            None => RpcCookieSource::None,
+        };
+        Self::with_cookie_source(rpc_addr, source)
+    }
+
+    /// Create an L1 RPC client with an explicit [`RpcCookieSource`] (supporting live `.cookie`
+    /// file hot-reloading after L1 node restarts).
+    pub fn with_cookie_source(rpc_addr: impl Into<String>, cookie_source: RpcCookieSource) -> Self {
+        let initial = match &cookie_source {
+            RpcCookieSource::None => None,
+            RpcCookieSource::Inline(c) => {
+                let trimmed = c.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_string())
+            }
+            RpcCookieSource::File(path) => RpcCookieSource::read_file(path),
+        };
         Self {
             rpc_addr: rpc_addr.into(),
-            cookie,
+            cookie_source,
+            cached_cookie: Arc::new(RwLock::new(initial)),
             timeout: Duration::from_secs(30),
         }
+    }
+
+    /// Create an L1 RPC client backed by a `.cookie` file path that reloads automatically on 401.
+    pub fn from_cookie_file(rpc_addr: impl Into<String>, path: impl Into<PathBuf>) -> Self {
+        Self::with_cookie_source(rpc_addr, RpcCookieSource::File(path.into()))
     }
 
     pub fn with_timeout(mut self, timeout: Duration) -> Self {
@@ -211,7 +284,69 @@ impl HttpScrupleL1Rpc {
         self
     }
 
+    fn resolve_cookie(&self) -> Option<String> {
+        if let Some(c) = self
+            .cached_cookie
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+        {
+            return Some(c);
+        }
+        if let RpcCookieSource::File(path) = &self.cookie_source {
+            if let Some(fresh) = RpcCookieSource::read_file(path) {
+                *self
+                    .cached_cookie
+                    .write()
+                    .unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+                return Some(fresh);
+            }
+        }
+        None
+    }
+
+    /// Re-read the cookie file from disk after an HTTP 401 response.
+    ///
+    /// Returns `Some(new_cookie)` only when backed by a cookie file and the on-disk token differs
+    /// from `sent_cookie`, preventing redundant retry loops when credentials are genuinely invalid.
+    fn reload_cookie_file(&self, sent_cookie: Option<&str>) -> Option<String> {
+        let RpcCookieSource::File(path) = &self.cookie_source else {
+            return None;
+        };
+        let fresh = RpcCookieSource::read_file(path)?;
+        *self
+            .cached_cookie
+            .write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(fresh.clone());
+        if sent_cookie == Some(fresh.as_str()) {
+            None
+        } else {
+            Some(fresh)
+        }
+    }
+
     fn call(&self, method: &str, params: serde_json::Value) -> FedResult<serde_json::Value> {
+        let cookie = self.resolve_cookie();
+        match self.call_once(method, &params, cookie.as_deref()) {
+            Ok(val) => Ok(val),
+            Err((Some(401), first_err)) => {
+                if let Some(reloaded) = self.reload_cookie_file(cookie.as_deref()) {
+                    self.call_once(method, &params, Some(reloaded.as_str()))
+                        .map_err(|(_, err)| err)
+                } else {
+                    Err(first_err)
+                }
+            }
+            Err((_, err)) => Err(err),
+        }
+    }
+
+    fn call_once(
+        &self,
+        method: &str,
+        params: &serde_json::Value,
+        cookie: Option<&str>,
+    ) -> Result<serde_json::Value, (Option<u16>, FedError)> {
         let addr = self
             .rpc_addr
             .strip_prefix("http://")
@@ -219,29 +354,40 @@ impl HttpScrupleL1Rpc {
             .trim_end_matches('/');
 
         let mut stream = if let Ok(mut addrs) = addr.to_socket_addrs() {
-            let sock = addrs
-                .next()
-                .ok_or_else(|| FedError::Rpc(format!("failed to resolve RPC address {addr}")))?;
-            TcpStream::connect_timeout(&sock, Duration::from_secs(5))
-                .map_err(|e| FedError::Rpc(format!("connect to {addr} failed: {e}")))?
+            let sock = addrs.next().ok_or_else(|| {
+                (
+                    None,
+                    FedError::Rpc(format!("failed to resolve RPC address {addr}")),
+                )
+            })?;
+            TcpStream::connect_timeout(&sock, Duration::from_secs(5)).map_err(|e| {
+                (
+                    None,
+                    FedError::Rpc(format!("connect to {addr} failed: {e}")),
+                )
+            })?
         } else {
-            TcpStream::connect(addr)
-                .map_err(|e| FedError::Rpc(format!("connect to {addr} failed: {e}")))?
+            TcpStream::connect(addr).map_err(|e| {
+                (
+                    None,
+                    FedError::Rpc(format!("connect to {addr} failed: {e}")),
+                )
+            })?
         };
 
         stream
             .set_read_timeout(Some(self.timeout))
-            .map_err(|e| FedError::Rpc(e.to_string()))?;
+            .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
         stream
             .set_write_timeout(Some(Duration::from_secs(10)))
-            .map_err(|e| FedError::Rpc(e.to_string()))?;
+            .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
 
         let req = RpcRequest {
             method: method.to_string(),
-            params,
+            params: params.clone(),
         };
-        let body = serde_json::to_string(&req).map_err(|e| FedError::Rpc(e.to_string()))?;
-        let auth_line = match &self.cookie {
+        let body = serde_json::to_string(&req).map_err(|e| (None, FedError::Rpc(e.to_string())))?;
+        let auth_line = match cookie {
             Some(c) => format!("X-Scruple-Cookie: {}\r\n", c.trim()),
             None => String::new(),
         };
@@ -252,19 +398,21 @@ impl HttpScrupleL1Rpc {
         );
         stream
             .write_all(http.as_bytes())
-            .map_err(|e| FedError::Rpc(e.to_string()))?;
-        stream.flush().map_err(|e| FedError::Rpc(e.to_string()))?;
+            .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
+        stream
+            .flush()
+            .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
 
         let mut raw_bytes = Vec::new();
         stream
             .read_to_end(&mut raw_bytes)
-            .map_err(|e| FedError::Rpc(e.to_string()))?;
+            .map_err(|e| (None, FedError::Rpc(e.to_string())))?;
         let header_end = raw_bytes
             .windows(4)
             .position(|w| w == b"\r\n\r\n")
-            .ok_or_else(|| FedError::Rpc("malformed HTTP response".into()))?;
+            .ok_or_else(|| (None, FedError::Rpc("malformed HTTP response".into())))?;
         let headers = std::str::from_utf8(&raw_bytes[..header_end])
-            .map_err(|e| FedError::Rpc(format!("non-UTF8 HTTP headers: {e}")))?;
+            .map_err(|e| (None, FedError::Rpc(format!("non-UTF8 HTTP headers: {e}"))))?;
         let raw_body = &raw_bytes[header_end + 4..];
 
         let status_line = headers.lines().next().unwrap_or("");
@@ -272,7 +420,12 @@ impl HttpScrupleL1Rpc {
             .split_whitespace()
             .nth(1)
             .and_then(|s| s.parse().ok())
-            .ok_or_else(|| FedError::Rpc(format!("malformed HTTP status line: {status_line:?}")))?;
+            .ok_or_else(|| {
+                (
+                    None,
+                    FedError::Rpc(format!("malformed HTTP status line: {status_line:?}")),
+                )
+            })?;
 
         let is_chunked = headers.lines().skip(1).any(|line| {
             line.split_once(':')
@@ -284,7 +437,7 @@ impl HttpScrupleL1Rpc {
         });
 
         let decoded_body = if is_chunked {
-            decode_chunked_body(raw_body)?
+            decode_chunked_body(raw_body).map_err(|e| (Some(status_code), e))?
         } else {
             raw_body.to_vec()
         };
@@ -297,19 +450,27 @@ impl HttpScrupleL1Rpc {
             } else {
                 trimmed
             };
-            return Err(FedError::Rpc(format!(
-                "HTTP {status_code} ({status_line}): {snippet}"
-            )));
+            return Err((
+                Some(status_code),
+                FedError::Rpc(format!("HTTP {status_code} ({status_line}): {snippet}")),
+            ));
         }
 
-        let resp: RpcResponse = serde_json::from_slice(&decoded_body)
-            .map_err(|e| FedError::Rpc(format!("bad RPC JSON ({status_line}): {e}")))?;
+        let resp: RpcResponse = serde_json::from_slice(&decoded_body).map_err(|e| {
+            (
+                Some(status_code),
+                FedError::Rpc(format!("bad RPC JSON ({status_line}): {e}")),
+            )
+        })?;
         if resp.ok {
             Ok(resp.result.unwrap_or(serde_json::Value::Null))
         } else {
-            Err(FedError::Rpc(
-                resp.error
-                    .unwrap_or_else(|| format!("RPC error ({status_line})")),
+            Err((
+                Some(status_code),
+                FedError::Rpc(
+                    resp.error
+                        .unwrap_or_else(|| format!("RPC error ({status_line})")),
+                ),
             ))
         }
     }
@@ -1235,5 +1396,178 @@ mod tests {
             other => panic!("expected FedError::Rpc, got {other:?}"),
         }
         server2.join().unwrap();
+    }
+
+    #[test]
+    fn rpc_cookie_source_parse_distinguishes_paths_and_tokens() {
+        assert_eq!(RpcCookieSource::parse(None), RpcCookieSource::None);
+        assert_eq!(RpcCookieSource::parse(Some("")), RpcCookieSource::None);
+        assert_eq!(RpcCookieSource::parse(Some("   ")), RpcCookieSource::None);
+
+        // Paths that do not yet exist must still resolve as File so startup order never caches
+        // the literal filesystem path as an auth header.
+        assert_eq!(
+            RpcCookieSource::parse(Some("/var/lib/scruple/testnet/.cookie")),
+            RpcCookieSource::File(PathBuf::from("/var/lib/scruple/testnet/.cookie"))
+        );
+        assert_eq!(
+            RpcCookieSource::parse(Some(".cookie")),
+            RpcCookieSource::File(PathBuf::from(".cookie"))
+        );
+        assert_eq!(
+            RpcCookieSource::parse(Some("node.cookie")),
+            RpcCookieSource::File(PathBuf::from("node.cookie"))
+        );
+
+        // Raw tokens without path markers stay inline.
+        assert_eq!(
+            RpcCookieSource::parse(Some("deadbeef0123456789")),
+            RpcCookieSource::Inline("deadbeef0123456789".to_string())
+        );
+        assert_eq!(
+            RpcCookieSource::parse(Some("__cookie__:secret123")),
+            RpcCookieSource::Inline("__cookie__:secret123".to_string())
+        );
+    }
+
+    fn read_http_cookie_header(stream: &mut TcpStream) -> Option<String> {
+        let mut buf = [0u8; 4096];
+        let n = stream.read(&mut buf).unwrap_or(0);
+        let req = String::from_utf8_lossy(&buf[..n]);
+        for line in req.lines() {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("x-scruple-cookie") {
+                    return Some(v.trim().to_string());
+                }
+            }
+        }
+        None
+    }
+
+    #[test]
+    fn http_rpc_reloads_cookie_file_on_401_and_recovers() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple-rpc-cookie-reload-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cookie_path = tmp_dir.join(".cookie");
+        fs::write(&cookie_path, "cookie-v1\n").unwrap();
+
+        let expected_cookie = Arc::new(Mutex::new("cookie-v1".to_string()));
+        let expected_srv = Arc::clone(&expected_cookie);
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+
+        // Expect 4 requests:
+        // 1. Initial call with cookie-v1 -> 200 OK
+        // 2. After L1 restart rotates cookie to cookie-v2: stale cookie-v1 -> 401
+        // 3. Automatic retry after reloading cookie-v2 from disk -> 200 OK
+        // 4. Subsequent call via cloned client uses cached cookie-v2 directly -> 200 OK
+        let server = thread::spawn(move || {
+            let mut seen = Vec::new();
+            for _ in 0..4 {
+                let (mut stream, _) = listener.accept().unwrap();
+                let got = read_http_cookie_header(&mut stream);
+                seen.push(got.clone());
+                let want = expected_srv.lock().unwrap().clone();
+                if got.as_deref() == Some(want.as_str()) {
+                    let body = "{\"ok\":true,\"result\":{\"count\":0,\"bytes\":0,\"txs\":[]}}";
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                } else {
+                    let body = "missing or invalid RPC cookie";
+                    let resp = format!(
+                        "HTTP/1.1 401 Unauthorized\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        body.len(),
+                        body
+                    );
+                    stream.write_all(resp.as_bytes()).unwrap();
+                }
+            }
+            seen
+        });
+
+        let client = HttpScrupleL1Rpc::from_cookie_file(addr.to_string(), &cookie_path);
+        let cloned = client.clone();
+
+        // 1. Succeeds with initial cookie-v1.
+        assert_eq!(client.mempool().unwrap().count, 0);
+
+        // Simulate L1 node restart regenerating `.cookie`.
+        *expected_cookie.lock().unwrap() = "cookie-v2".to_string();
+        fs::write(&cookie_path, "cookie-v2\n").unwrap();
+
+        // 2+3. First attempt gets 401 with cookie-v1, reloads cookie-v2, retries once and succeeds.
+        assert_eq!(client.mempool().unwrap().count, 0);
+
+        // 4. Cloned client shares the refreshed cached cookie and succeeds on the first try.
+        assert_eq!(cloned.mempool().unwrap().count, 0);
+
+        let seen = server.join().unwrap();
+        assert_eq!(
+            seen,
+            vec![
+                Some("cookie-v1".to_string()),
+                Some("cookie-v1".to_string()),
+                Some("cookie-v2".to_string()),
+                Some("cookie-v2".to_string()),
+            ]
+        );
+        let _ = fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn http_rpc_loads_cookie_file_created_after_startup_and_avoids_401_loop() {
+        let tmp_dir =
+            std::env::temp_dir().join(format!("scruple-rpc-cookie-late-{}", std::process::id()));
+        let _ = fs::create_dir_all(&tmp_dir);
+        let cookie_path = tmp_dir.join(".cookie");
+        let _ = fs::remove_file(&cookie_path);
+
+        // Construct client BEFORE `.cookie` exists on disk.
+        let source = RpcCookieSource::parse(Some(cookie_path.to_str().unwrap()));
+        assert_eq!(source, RpcCookieSource::File(cookie_path.clone()));
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = HttpScrupleL1Rpc::with_cookie_source(addr.to_string(), source);
+
+        // L1 node now writes `.cookie` after mint startup.
+        fs::write(&cookie_path, "boot-cookie\n").unwrap();
+
+        let server = thread::spawn(move || {
+            // Request 1: expects boot-cookie -> 200 OK
+            {
+                let (mut s1, _) = listener.accept().unwrap();
+                let got1 = read_http_cookie_header(&mut s1);
+                assert_eq!(got1.as_deref(), Some("boot-cookie"));
+                let body = "{\"ok\":true,\"result\":{\"count\":0,\"bytes\":0,\"txs\":[]}}";
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    body.len(),
+                    body
+                );
+                s1.write_all(resp.as_bytes()).unwrap();
+            }
+
+            // Request 2: reject boot-cookie with 401 while file is unchanged -> client must NOT retry
+            {
+                let (mut s2, _) = listener.accept().unwrap();
+                let got2 = read_http_cookie_header(&mut s2);
+                assert_eq!(got2.as_deref(), Some("boot-cookie"));
+                let resp2 =
+                    "HTTP/1.1 401 Unauthorized\r\nContent-Length: 12\r\nConnection: close\r\n\r\nunauthorized";
+                s2.write_all(resp2.as_bytes()).unwrap();
+            }
+        });
+
+        assert_eq!(client.mempool().unwrap().count, 0);
+        let err = client.mempool().unwrap_err();
+        assert!(matches!(err, FedError::Rpc(ref m) if m.contains("401")));
+        server.join().unwrap();
+        let _ = fs::remove_dir_all(&tmp_dir);
     }
 }

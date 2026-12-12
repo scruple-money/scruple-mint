@@ -9,7 +9,7 @@ use tokio::task::JoinHandle;
 
 use scruple_mint_fed::{FederationEngine, ScrupleL1Rpc, StarkVerifier};
 
-use crate::bft_driver::DistributedBftDriver;
+use crate::bft_driver::{DistributedBftDriver, DEFAULT_CLOCK_MAX_LAG_SECS};
 
 /// Intervals governing background L1 deposit/confirmation sync and batched melt broadcast.
 #[derive(Debug, Clone, Copy)]
@@ -146,10 +146,10 @@ where
 }
 
 /// Spawn periodic background tasks for a v0.2 distributed single-key guardian:
-/// - `l1_sync`: runs `sync_from_peers()` on every guardian, and on the current expected leader
-///   drives decentralized median consensus clock advancement (`tick_distributed_clock`),
-///   decentralized L1 deposit observation consensus (`tick_distributed_deposits`), and L1 melt
-///   confirmation consensus (`tick_distributed_l1_confirmations`);
+/// - `l1_sync`: runs `sync_from_peers()` on every guardian, refreshes local vault UTXOs, and on
+///   the current expected leader drives starvation-free L1 sync (`tick_distributed_l1_sync_leader`:
+///   L1 melt confirmations/refunds, deposit observation consensus, `Broadcasting` melt submission,
+///   and bounded-staleness / idle-heartbeat `AdvanceClock`);
 /// - `melt_batch`: runs `sync_from_peers()` and on the current expected leader drives distributed
 ///   melt batch proposal, single-key SQIsign partial signature collection/assembly/broadcast, and
 ///   confirmation (`tick_distributed_melts`).
@@ -180,15 +180,9 @@ where
                     let _ = tokio::task::spawn_blocking(move || eng.sync_vault_utxos_from_l1()).await;
 
                     if sync_driver.is_current_leader().await {
-                        if let Err(e) = sync_driver.tick_distributed_clock().await {
-                            eprintln!("[scruple-mint] distributed clock sync error: {e}");
-                        }
-                        if let Err(e) = sync_driver.tick_distributed_deposits().await {
-                            eprintln!("[scruple-mint] distributed deposit consensus error: {e}");
-                        }
-                        if let Err(e) = sync_driver.tick_distributed_l1_confirmations().await {
-                            eprintln!("[scruple-mint] distributed L1 confirmation consensus error: {e}");
-                        }
+                        let _ = sync_driver
+                            .tick_distributed_l1_sync_leader(DEFAULT_CLOCK_MAX_LAG_SECS)
+                            .await;
                     } else if let Err(e) = sync_driver.check_leader_watchdog().await {
                         eprintln!("[scruple-mint] distributed leader watchdog error: {e}");
                     }
