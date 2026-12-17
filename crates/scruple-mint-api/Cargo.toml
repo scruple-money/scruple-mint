@@ -10,7 +10,7 @@ description = "HTTP/JSON guardian gateway API and daemon for SIP-0002 Scruple eC
 scruple-cash-core.workspace = true
 scruple-cash-zk.workspace = true
 scruple-mint-fed.workspace = true
-axum = "0.8"
+axum = { version = "0.8", features = ["ws"] }
 base64.workspace = true
 bip39.workspace = true
 blake3.workspace = true
@@ -22,6 +22,7 @@ serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "sync", "time", "signal"] }
+tower-http = { version = "0.6", features = ["cors"] }
 zeroize.workspace = true
 
 [dev-dependencies]

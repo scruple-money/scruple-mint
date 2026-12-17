@@ -18,7 +18,8 @@ use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use tokio::net::TcpListener;
-use tokio::sync::{watch, Mutex as AsyncMutex};
+use tokio::sync::{watch, Mutex as AsyncMutex, Semaphore};
+use tower_http::cors::{Any, CorsLayer};
 
 use scruple_cash_core::{
     compute_melt_bind_digest_with_refund, compute_swap_bind_digest, parse_bech32m_for_network,
@@ -45,6 +46,8 @@ pub const DEFAULT_MAX_BODY_BYTES: usize = 256 * 1024;
 /// Default TTL (seconds) for the revision-aware in-memory cache backing `GET /`, `GET /v1/info`,
 /// and `GET /v1/reserves`. Any local or BFT DB write invalidates cached entries immediately.
 pub const DEFAULT_READ_CACHE_TTL_SECS: u64 = 3;
+const MAX_WEBSOCKET_CONNECTIONS: usize = 128;
+const MAX_WEBSOCKET_SUBSCRIPTIONS: usize = 512;
 
 /// Pure-Rust IPv4/IPv6 CIDR block used to validate trusted reverse proxies before honoring
 /// forwarded client IP headers (#2).
@@ -297,6 +300,8 @@ pub struct ApiState<R: ScrupleL1Rpc, V: StarkVerifier> {
     pub pre_verifier: Arc<V>,
     pub rate_limiter: Arc<IpRateLimiter>,
     read_cache: Arc<ReadCache>,
+    pub(crate) websocket_connections: Arc<Semaphore>,
+    pub(crate) websocket_subscriptions: Arc<Semaphore>,
     pub config: ApiConfig,
     /// Pre-parsed client IP header mode derived once from `config.client_ip_header` to avoid
     /// per-request lowercase `String` allocation on every rate-limited HTTP call.
@@ -311,6 +316,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> Clone for ApiState<R, V> {
             pre_verifier: Arc::clone(&self.pre_verifier),
             rate_limiter: Arc::clone(&self.rate_limiter),
             read_cache: Arc::clone(&self.read_cache),
+            websocket_connections: Arc::clone(&self.websocket_connections),
+            websocket_subscriptions: Arc::clone(&self.websocket_subscriptions),
             config: self.config.clone(),
             client_ip_header_mode: self.client_ip_header_mode.clone(),
         }
@@ -343,6 +350,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> ApiState<R, V> {
             pre_verifier,
             rate_limiter,
             read_cache: Arc::new(ReadCache::new()),
+            websocket_connections: Arc::new(Semaphore::new(MAX_WEBSOCKET_CONNECTIONS)),
+            websocket_subscriptions: Arc::new(Semaphore::new(MAX_WEBSOCKET_SUBSCRIPTIONS)),
             config,
             client_ip_header_mode,
         }
@@ -389,6 +398,7 @@ where
         .route("/", get(handle_home::<R, V>))
         .route("/health", get(handle_health))
         .route("/v1/info", get(handle_info::<R, V>))
+        .route("/v1/ws", get(crate::websocket::ws_endpoint::<R, V>))
         .route("/v1/reserves", get(handle_reserves::<R, V>))
         .route("/v1/merkle/root/{tree_id}", get(handle_merkle_root::<R, V>))
         .route(
@@ -417,6 +427,18 @@ where
         .fallback(handle_not_found)
         .method_not_allowed_fallback(handle_method_not_allowed)
         .layer(DefaultBodyLimit::max(max_body))
+        // The public mint API is used directly by browser wallets on other origins.
+        // Apply CORS here before optionally merging private, authenticated peer routes.
+        .layer(
+            CorsLayer::new()
+                .allow_origin(Any)
+                .allow_methods([
+                    axum::http::Method::GET,
+                    axum::http::Method::POST,
+                    axum::http::Method::OPTIONS,
+                ])
+                .allow_headers(Any),
+        )
         .with_state(state);
 
     match maybe_driver {
@@ -449,7 +471,7 @@ pub async fn serve_listener(
 /// Optional peer socket address extractor that reads `ConnectInfo<SocketAddr>` from request
 /// extensions without failing when invoked via in-memory `Router::oneshot` tests.
 #[derive(Debug, Clone, Copy)]
-struct MaybePeerAddr(Option<SocketAddr>);
+pub(crate) struct MaybePeerAddr(pub(crate) Option<SocketAddr>);
 
 impl<S: Send + Sync> FromRequestParts<S> for MaybePeerAddr {
     type Rejection = std::convert::Infallible;
@@ -516,7 +538,7 @@ fn extract_client_ip(
     direct_ip
 }
 
-fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
+pub(crate) fn enforce_rate_limit<R: ScrupleL1Rpc, V: StarkVerifier>(
     state: &ApiState<R, V>,
     peer_addr: MaybePeerAddr,
     headers: &HeaderMap,

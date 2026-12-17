@@ -39,6 +39,8 @@ Non-Rust wallets, `scruple-pay` HTTP `402` gateways, and web/mobile clients can 
 ### HTTPS / Transport Note
 - **Wallet Client (`scruple-cash-wallet` / `scruple-cash`):** Natively supports **`https://` (TLS 1.3 via `rustls` with Mozilla WebPKI root certificates)** out of the box, while still permitting `http://127.0.0.1:...` for local Devnet and integration tests. **Always use `https://`** (e.g., behind Cloudflare Tunnel, Caddy, or Nginx) for all non-loopback endpoints.
 - **Mint Gateway (`scruple-mint-api` / `scruple-mint`):** Remains 100% pure Rust (zero C/C++ or elliptic-curve crates in protocol/server layers) and binds plain HTTP locally (`127.0.0.1:3338`). For public Testnet or production deployments, terminate PQ-TLS (`TLS 1.3` with `X25519MLKEM768`) at a reverse proxy (Cloudflare Tunnel / Caddy / Nginx / Envoy) or expose via **Tor `.onion` hidden services**. Set `trust_forwarded_for: true` in `ApiConfig` (or `--trust-forwarded-for` on `scruple-mint serve`) only when running behind a trusted reverse proxy so per-IP rate limiting keys off the real client IP.
+- **Browser Wallets:** The public API router allows cross-origin `GET` and `POST` requests and JSON preflight requests (`OPTIONS`) for arbitrary origins. Browser wallets hosted on a separate domain can contact each public guardian directly. CORS does not authenticate requests. Private guardian-to-guardian routes remain outside the public router's CORS layer.
+- **Live quote status:** Each public guardian exposes JSON-RPC 2.0 over WebSockets at `wss://<guardian>/v1/ws` (or `ws://` during local development). The endpoint reports only the mint and melt quote data already exposed by the HTTP GET routes.
 
 ---
 
@@ -296,6 +298,23 @@ println!("Minted {} grains at tree {} leaf {}", note.amount, note.tree_id, note.
 }
 ```
 Poll **`GET /v1/mint/quote/xsl/{quote_id}`** until `"state": "PAID"` (states: `UNPAID`, `SEEN_MEMPOOL`, `PAID`, `ISSUED`, `EXPIRED`, `DOUBLE_SPEND_DETECTED`). Note that expired quotes continue to be monitored on L1 for `late_deposit_monitor_secs` (30 days) and automatically reopen `EXPIRED -> PAID` if a valid in-bounds deposit confirms.
+
+#### Live quote updates (JSON-RPC 2.0 over WebSocket)
+
+To avoid polling, connect directly to a guardian's `wss://<guardian>/v1/ws` endpoint. `GET /v1/info` advertises guardian URLs in `custody.guardians`; clients can try another guardian if the socket disconnects. Subscribe to a mint quote:
+
+```json
+{"jsonrpc":"2.0","id":1,"method":"mint_quote.subscribe","params":{"quote_id":"mq_0000000000000001"}}
+```
+
+The server responds with a connection-local subscription ID, then sends the current quote and subsequent changes as notifications:
+
+```json
+{"jsonrpc":"2.0","id":1,"result":{"subscription_id":1}}
+{"jsonrpc":"2.0","method":"mint_quote.updated","params":{"subscription_id":1,"quote":{"quote_id":"mq_0000000000000001","state":"UNPAID","confirmations":0,"required_confirmations":6}}}
+```
+
+Melt quote subscriptions use `melt_quote.subscribe` and notifications use `melt_quote.updated`. The notification's `quote` value is the same full quote object returned by the corresponding HTTP GET route. Guardians check subscribed records once per second and notify only when the quote changes. Requests may be sent singly or as JSON-RPC batch arrays of up to 64 requests; each socket supports up to 32 active subscriptions. Unsubscribe with `{"jsonrpc":"2.0","id":2,"method":"subscription.unsubscribe","params":{"subscription_id":1}}`. Quote reads are also available as `mint_quote.get` and `melt_quote.get` calls. Reconnect and resubscribe after a disconnect; HTTP GET polling remains available as a fallback.
 
 Once `PAID`, allocate a fresh monotonic HD `secret`, compute `note_id = BLAKE3("scruple-ecash-noteid-v1" || secret)` and encrypted ChaCha20-Poly1305 `recovery_hint`, and submit **`POST /v1/mint/xsl`** (no STARK proof needed; strictly distinct `note_id`s; `sum(outputs.amount) == credited_grains`; `1 <= amount < 2^62`; idempotent on identical retry):
 ```json
@@ -584,6 +603,7 @@ let migrated_count = wallet.migrate_retired_notes(&fed_id).await?;
 
 | Method & Path | Rate-Limit Class | Request Body | Response (`200 OK`) | Notes |
 | --- | --- | --- | --- | --- |
+| `GET /v1/ws` (WebSocket upgrade) | Read | JSON-RPC 2.0 messages | Quote read results and `*.updated` notifications | 32 subscriptions per socket; `mint_quote.*`, `melt_quote.*`, `subscription.unsubscribe` |
 | `GET /health` | None | — | `{"status":"ok"}` | Liveness probe |
 | `GET /v1/info` | None | — | `FederationInfo` | Network, `3M > 2N` custody, trees, fees, limits, L1 policy |
 | `GET /v1/merkle/root/{tree_id}` | None | — | `MerkleRootResponse` | Attested by `>= M` ML-DSA-65 sigs; `410` if pruned |

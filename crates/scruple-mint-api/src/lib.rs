@@ -10,6 +10,7 @@ pub mod ops;
 pub mod peer_router;
 pub mod rate_limit;
 pub mod router;
+mod websocket;
 
 pub use background::{
     spawn_background_tasks, spawn_distributed_background_tasks, BackgroundTaskConfig,

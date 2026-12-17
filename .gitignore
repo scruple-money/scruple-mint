@@ -5,3 +5,4 @@
 *.redb
 *.db
 .env
+devnet-mint/
