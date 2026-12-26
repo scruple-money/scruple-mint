@@ -14,16 +14,16 @@ use scruple_cash_core::serde_hex::{hex83, hex83_vec, hex_bytes};
 use scruple_cash_core::{
     check_signature_hints_fast, derive_multisig_keypair, derive_multisig_pubkey,
     format_address_bech32m, multisig_address_hash, sign_message, validate_bft_quorum_numbers,
-    validate_public_key_curve, verify_signature, GuardianDescriptor, Hash32, Network,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, MAX_MULTISIG_KEYS, MAX_STANDARD_TX_OUTPUTS,
-    PK_LEN, SIG_LEN,
+    validate_public_key_curve, verify_signature, Encoder, GuardianDescriptor, Hash32, Network,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, DUST_FLOOR, MAX_L1_TX_SIZE, MAX_MULTISIG_KEYS,
+    MAX_STANDARD_TX_OUTPUTS, MIN_RELAY_FEE_PER_BYTE, PK_LEN, SIG_LEN,
 };
 
 use crate::bft::{GuardianBftKeypair, GuardianQuorum};
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{
     build_multisig_rbf_bump, MultisigDescriptor, OutPoint, Output, PartialInput, PartialTx,
-    Transaction, TxAuth, TxBump, Utxo,
+    Transaction, TxAuth, TxBump, Utxo, MAX_TX_IO,
 };
 
 /// Account index for Tier 1: Air-gapped Offline Cold Reserve `xsl2:` Vault (`scruple-ms-hd-v1`).
@@ -953,14 +953,24 @@ impl IsolatedHotSigner {
         }
 
         // 5. Assemble deterministic canonical outputs (<= 63 melt payouts + optional 1 Hot change).
-        let estimated_fee = estimate_multisig_tx_fee(
-            hot_inputs.len(),
-            approved_melts.len() + 1,
+        if hot_inputs.is_empty() || hot_inputs.len() > MAX_TX_IO {
+            return Err(FedError::PolicyViolation(format!(
+                "melt batch input count {} out of valid L1 range 1..={MAX_TX_IO}",
+                hot_inputs.len()
+            )));
+        }
+        let est_signed_bytes = estimate_melt_batch_signed_bytes(
+            hot_inputs,
+            approved_melts.iter().map(|m| m.payout_amount_grains),
             vault_keys.threshold,
             vault_keys.guardians_total,
-            &self.policy,
         );
-        let fee_to_pay = estimated_fee.min(total_fee_reserve.max(self.policy.min_tx_fee_grains));
+        if est_signed_bytes > MAX_L1_TX_SIZE {
+            return Err(FedError::PolicyViolation(format!(
+                "melt batch estimated signed tx size {est_signed_bytes} B exceeds MAX_L1_TX_SIZE ({MAX_L1_TX_SIZE} B)"
+            )));
+        }
+        let fee_to_pay = compute_melt_batch_fee(est_signed_bytes, total_fee_reserve, &self.policy);
 
         let total_in: u64 = hot_inputs
             .iter()
@@ -1488,6 +1498,186 @@ pub fn sign_cold_refill_partial_tx(
     Ok((added_total, matched_addrs.len()))
 }
 
+const fn leb128_varint_len(mut v: u64) -> usize {
+    let mut len = 1;
+    while v >= 0x80 {
+        v >>= 7;
+        len += 1;
+    }
+    len
+}
+
+const fn outpoint_encoded_len(op: OutPoint) -> usize {
+    leb128_varint_len(op.height)
+        + leb128_varint_len(op.tx_index as u64)
+        + leb128_varint_len(op.out_index as u64)
+}
+
+const fn output_encoded_len(amount: u64) -> usize {
+    1 + 32 + leb128_varint_len(amount)
+}
+
+/// Exact worst-case encoded byte length of a single Scruple L1 [`Output`] (`1 + 32 + 10 = 43 B`).
+pub const MAX_OUTPUT_ENCODED_LEN: usize = output_encoded_len(u64::MAX);
+
+/// Exact serialized byte length of one canonical `M`-of-`N` `TxAuth::Multisig` entry.
+pub const fn multisig_auth_entry_bytes(threshold: u8, guardians_total: u8) -> usize {
+    4 + (guardians_total as usize) * PK_LEN + (threshold as usize) * (1 + SIG_LEN)
+}
+
+/// Mandatory Scruple L1 minimum relay fee (grains) for a serialized transaction of `tx_bytes` B.
+pub const fn min_relay_fee_for_tx_bytes(tx_bytes: usize) -> u64 {
+    (tx_bytes as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE)
+}
+
+/// Count the unique `(addr_version, addr_hash)` entries across `inputs`, matching Scruple L1's
+/// deduplicated `TxAuth` authorization set.
+pub fn distinct_partial_input_addr_count(inputs: &[PartialInput]) -> usize {
+    let mut unique = BTreeSet::new();
+    for inp in inputs {
+        unique.insert((inp.utxo.output.addr_version, inp.utxo.output.addr_hash));
+    }
+    unique.len()
+}
+
+/// Compute the **exact** serialized byte length of a non-coinbase Scruple L1 transaction once
+/// `distinct_auth_count` canonical `M`-of-`N` `TxAuth::Multisig` entries are attached.
+pub fn exact_signed_multisig_tx_bytes(
+    unsigned_tx: &Transaction,
+    distinct_auth_count: usize,
+    threshold: u8,
+    guardians_total: u8,
+) -> usize {
+    let mut enc = Encoder::with_capacity(256);
+    unsigned_tx.encode_body(&mut enc);
+    let body_len = enc.as_slice().len();
+    let auth_bytes =
+        distinct_auth_count.saturating_mul(multisig_auth_entry_bytes(threshold, guardians_total));
+    body_len
+        .saturating_add(leb128_varint_len(distinct_auth_count as u64))
+        .saturating_add(auth_bytes)
+}
+
+/// Incremental exact/tight-upper-bound signed transaction size estimator for melt batch coin
+/// selection, accounting for Scruple L1's per-address `TxAuth::Multisig` deduplication and
+/// reserving `MAX_OUTPUT_ENCODED_LEN` bytes for the optional Hot Pool change output.
+#[derive(Debug, Clone)]
+pub struct MeltBatchSizeEstimator {
+    outputs_bytes_with_change: usize,
+    num_outputs_with_change: usize,
+    auth_entry_bytes: usize,
+    num_inputs: usize,
+    inputs_bytes: usize,
+    distinct_addrs: BTreeSet<(u8, Hash32)>,
+}
+
+impl MeltBatchSizeEstimator {
+    pub fn new(
+        payout_amounts: impl IntoIterator<Item = u64>,
+        threshold: u8,
+        guardians_total: u8,
+    ) -> Self {
+        let mut payout_count = 0usize;
+        let mut payout_bytes = 0usize;
+        for amt in payout_amounts {
+            payout_count += 1;
+            payout_bytes = payout_bytes.saturating_add(output_encoded_len(amt));
+        }
+        Self {
+            outputs_bytes_with_change: payout_bytes.saturating_add(MAX_OUTPUT_ENCODED_LEN),
+            num_outputs_with_change: payout_count + 1,
+            auth_entry_bytes: multisig_auth_entry_bytes(threshold, guardians_total),
+            num_inputs: 0,
+            inputs_bytes: 0,
+            distinct_addrs: BTreeSet::new(),
+        }
+    }
+
+    pub fn push(&mut self, utxo: &VaultUtxoRecord) {
+        self.num_inputs += 1;
+        self.inputs_bytes = self
+            .inputs_bytes
+            .saturating_add(outpoint_encoded_len(utxo.outpoint));
+        self.distinct_addrs
+            .insert((utxo.utxo.output.addr_version, utxo.utxo.output.addr_hash));
+    }
+
+    pub fn num_inputs(&self) -> usize {
+        self.num_inputs
+    }
+
+    pub fn distinct_auth_count(&self) -> usize {
+        self.distinct_addrs.len()
+    }
+
+    /// Tight upper bound (`>=` actual `signed_tx.to_bytes().len()`, exact within `<= 43 B`) on
+    /// the serialized size of the signed melt batch transaction.
+    pub fn est_signed_bytes(&self) -> usize {
+        let auth_count = self.distinct_addrs.len();
+        1usize
+            .saturating_add(leb128_varint_len(self.num_inputs as u64))
+            .saturating_add(self.inputs_bytes)
+            .saturating_add(leb128_varint_len(self.num_outputs_with_change as u64))
+            .saturating_add(self.outputs_bytes_with_change)
+            .saturating_add(leb128_varint_len(auth_count as u64))
+            .saturating_add(auth_count.saturating_mul(self.auth_entry_bytes))
+    }
+
+    /// Estimate signed size if `extra` were appended without mutating `self`.
+    pub fn est_signed_bytes_with(&self, extra: &VaultUtxoRecord) -> usize {
+        let next_inputs = self.num_inputs + 1;
+        let next_inputs_bytes = self
+            .inputs_bytes
+            .saturating_add(outpoint_encoded_len(extra.outpoint));
+        let key = (extra.utxo.output.addr_version, extra.utxo.output.addr_hash);
+        let next_auth =
+            self.distinct_addrs.len() + usize::from(!self.distinct_addrs.contains(&key));
+        1usize
+            .saturating_add(leb128_varint_len(next_inputs as u64))
+            .saturating_add(next_inputs_bytes)
+            .saturating_add(leb128_varint_len(self.num_outputs_with_change as u64))
+            .saturating_add(self.outputs_bytes_with_change)
+            .saturating_add(leb128_varint_len(next_auth as u64))
+            .saturating_add(next_auth.saturating_mul(self.auth_entry_bytes))
+    }
+}
+
+/// Estimate the signed serialized byte size of a melt batch with `inputs` and `payout_amounts`
+/// (including worst-case change output overhead and exact per-address auth deduplication).
+pub fn estimate_melt_batch_signed_bytes(
+    inputs: &[VaultUtxoRecord],
+    payout_amounts: impl IntoIterator<Item = u64>,
+    threshold: u8,
+    guardians_total: u8,
+) -> usize {
+    let mut est = MeltBatchSizeEstimator::new(payout_amounts, threshold, guardians_total);
+    for u in inputs {
+        est.push(u);
+    }
+    est.est_signed_bytes()
+}
+
+/// Compute the target L1 miner fee for a melt batch given its estimated signed serialized size:
+/// - Targets `est_signed_bytes * max(fee_rate_grains_per_byte, MIN_RELAY_FEE_PER_BYTE)` (floored
+///   at `min_tx_fee_grains`),
+/// - Caps fee-rate premium at `max(total_fee_reserve, min_tx_fee_grains)` so normal batches stay
+///   within the user-funded fee reserve,
+/// - NEVER drops below Scruple L1's mandatory `est_signed_bytes * MIN_RELAY_FEE_PER_BYTE` relay
+///   fee floor, preventing unbroadcastable transactions that stall the melt pipeline.
+pub fn compute_melt_batch_fee(
+    est_signed_bytes: usize,
+    total_fee_reserve: u64,
+    policy: &HotSignerPolicy,
+) -> u64 {
+    let min_relay_fee = min_relay_fee_for_tx_bytes(est_signed_bytes);
+    let eff_rate = policy.fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+    let desired_fee = (est_signed_bytes as u64)
+        .saturating_mul(eff_rate)
+        .max(policy.min_tx_fee_grains);
+    let fee_cap = total_fee_reserve.max(policy.min_tx_fee_grains);
+    desired_fee.min(fee_cap).max(min_relay_fee)
+}
+
 /// Estimate byte size & fee for a canonical `TxAuth::Multisig` Scruple L1 transaction.
 pub fn estimate_multisig_tx_fee(
     num_inputs: usize,
@@ -1496,11 +1686,11 @@ pub fn estimate_multisig_tx_fee(
     guardians_total: u8,
     policy: &HotSignerPolicy,
 ) -> u64 {
-    let auth_entry_bytes =
-        4 + (guardians_total as usize) * PK_LEN + (threshold as usize) * (1 + SIG_LEN);
+    let auth_entry_bytes = multisig_auth_entry_bytes(threshold, guardians_total);
     // Conservative upper bound: 1 distinct auth entry per input.
     let est_bytes = 16 + num_inputs * 8 + num_outputs * 38 + num_inputs.max(1) * auth_entry_bytes;
-    let fee = (est_bytes as u64).saturating_mul(policy.fee_rate_grains_per_byte);
+    let eff_rate = policy.fee_rate_grains_per_byte.max(MIN_RELAY_FEE_PER_BYTE);
+    let fee = (est_bytes as u64).saturating_mul(eff_rate);
     fee.max(policy.min_tx_fee_grains)
 }
 
@@ -1961,5 +2151,173 @@ mod tests {
         let (net, decoded) = PartialTx::from_xslms_qr(&export.xslms_qr).unwrap();
         assert_eq!(net, Network::Mainnet);
         assert_eq!(decoded, export.partial_tx);
+    }
+
+    #[test]
+    fn exact_signed_multisig_tx_bytes_and_melt_batch_fee_match_encoded_tx() {
+        let cold_seeds = [
+            [0x11u8; 64],
+            [0x22u8; 64],
+            [0x33u8; 64],
+            [0x44u8; 64],
+            [0x55u8; 64],
+        ];
+        let hot_seeds = vec![
+            [0x61u8; 64],
+            [0x62u8; 64],
+            [0x63u8; 64],
+            [0x64u8; 64],
+            [0x65u8; 64],
+        ];
+        // 4-of-5 federation matching mainnet custody parameters.
+        let mut vault =
+            VaultKeyManager::from_seeds_for_setup(Network::Mainnet, 4, &cold_seeds, hot_seeds, 8)
+                .unwrap();
+        let hot0 = vault.derive_address(VaultTier::HotPayoutPool, 0).unwrap();
+
+        // 1. Direct `compute_melt_batch_fee` regime checks.
+        let policy = HotSignerPolicy {
+            fee_rate_grains_per_byte: 2,
+            min_tx_fee_grains: 500,
+            ..HotSignerPolicy::default()
+        };
+        // Normal small tx: desired (2,400) <= fee_cap (5,000) -> 2,400.
+        assert_eq!(compute_melt_batch_fee(1_200, 5_000, &policy), 2_400);
+        // Medium tx: min_relay (3,500) <= fee_cap (5,000) < desired (7,000) -> capped at 5,000.
+        assert_eq!(compute_melt_batch_fee(3_500, 5_000, &policy), 5_000);
+        // Fragmented tx: fee_cap (5,000) < min_relay (5,733) -> NEVER clamped below 5,733!
+        assert_eq!(compute_melt_batch_fee(5_733, 5_000, &policy), 5_733);
+        // Zero fee rate still enforces mandatory 1 grain/B relay fee floor.
+        let zero_rate = HotSignerPolicy {
+            fee_rate_grains_per_byte: 0,
+            min_tx_fee_grains: 500,
+            ..policy.clone()
+        };
+        assert_eq!(compute_melt_batch_fee(5_733, 5_000, &zero_rate), 5_733);
+
+        // 2. Real 4-of-5 signing across 5 DISTINCT addresses (> 5,700 B) with 5,000 fee_reserve.
+        let mut distinct_inputs = Vec::new();
+        for idx in 1u32..=5 {
+            let addr = vault.derive_address(VaultTier::HotPayoutPool, idx).unwrap();
+            distinct_inputs.push(VaultUtxoRecord {
+                tier: VaultTier::HotPayoutPool,
+                derivation_index: idx,
+                outpoint: OutPoint {
+                    height: 4_900 + u64::from(idx) * 10,
+                    tx_index: 1,
+                    out_index: 1,
+                },
+                utxo: Utxo {
+                    txid: [idx as u8; 32],
+                    output: Output::new_v2(addr.addr_hash, 100_000),
+                    is_coinbase: false,
+                },
+                mature: true,
+                reserved_by_batch: None,
+            });
+        }
+        let melt = ApprovedMeltPayout {
+            quote_id: "mq_frag".into(),
+            recipient_addr_version: scruple_cash_core::ADDR_VERSION_SQISIGN_L1,
+            recipient_addr_hash: [0x99; 32],
+            payout_amount_grains: 420_000,
+            fee_reserve_grains: 5_000,
+            bind_digest: [0x77; 32],
+            nullifiers_locked: true,
+        };
+        let solvent = ConservationInputs {
+            confirmed_cold_utxos_grains: 0,
+            confirmed_hot_utxos_grains: 500_000,
+            total_minted_grains: 450_000,
+            total_confirmed_melted_grains: 0,
+            total_swap_fees_grains: 0,
+            inflight_mined_melt_liabilities_grains: 0,
+        };
+        let mut signer = IsolatedHotSigner::new(policy.clone());
+        let signed = signer
+            .authorize_and_sign_melt_batch(
+                1_800_000_000,
+                solvent,
+                std::slice::from_ref(&melt),
+                &distinct_inputs,
+                &hot0,
+                &vault,
+            )
+            .unwrap();
+        let actual_bytes = signed.tx.to_bytes().len();
+        let unsigned = Transaction {
+            coinbase_height: None,
+            inputs: signed.tx.inputs.clone(),
+            outputs: signed.tx.outputs.clone(),
+            auth: Vec::new(),
+        };
+        assert_eq!(signed.tx.auth.len(), 5);
+        assert_eq!(
+            exact_signed_multisig_tx_bytes(&unsigned, 5, 4, 5),
+            actual_bytes,
+            "exact_signed_multisig_tx_bytes must match actual signed tx size to the exact byte"
+        );
+        let est_bytes =
+            estimate_melt_batch_signed_bytes(&distinct_inputs, [melt.payout_amount_grains], 4, 5);
+        assert!(est_bytes >= actual_bytes);
+        assert!(actual_bytes > 5_000);
+        assert!(
+            signed.fee_grains >= min_relay_fee_for_tx_bytes(actual_bytes),
+            "5-distinct-input 4-of-5 melt fee ({}) must be >= {} B minimum relay fee",
+            signed.fee_grains,
+            actual_bytes
+        );
+
+        // 3. Real 4-of-5 signing across 5 inputs SHARING hot_idx=0 (deduplicated 1 auth entry!).
+        let same_addr_inputs: Vec<VaultUtxoRecord> = (0u32..5)
+            .map(|i| VaultUtxoRecord {
+                tier: VaultTier::HotPayoutPool,
+                derivation_index: 0,
+                outpoint: OutPoint {
+                    height: 5_000 + u64::from(i),
+                    tx_index: 1,
+                    out_index: 1,
+                },
+                utxo: Utxo {
+                    txid: [0xA0 + i as u8; 32],
+                    output: Output::new_v2(hot0.addr_hash, 100_000),
+                    is_coinbase: false,
+                },
+                mature: true,
+                reserved_by_batch: None,
+            })
+            .collect();
+        let mut signer2 = IsolatedHotSigner::new(policy);
+        let signed_dedup = signer2
+            .authorize_and_sign_melt_batch(
+                1_800_000_000,
+                solvent,
+                std::slice::from_ref(&melt),
+                &same_addr_inputs,
+                &hot0,
+                &vault,
+            )
+            .unwrap();
+        let dedup_bytes = signed_dedup.tx.to_bytes().len();
+        let dedup_unsigned = Transaction {
+            coinbase_height: None,
+            inputs: signed_dedup.tx.inputs.clone(),
+            outputs: signed_dedup.tx.outputs.clone(),
+            auth: Vec::new(),
+        };
+        assert_eq!(signed_dedup.tx.auth.len(), 1);
+        assert_eq!(
+            exact_signed_multisig_tx_bytes(&dedup_unsigned, 1, 4, 5),
+            dedup_bytes
+        );
+        assert!(
+            dedup_bytes < 1_400,
+            "deduplicated same-address 5-input tx should be ~1.2 KB, got {dedup_bytes} B"
+        );
+        assert!(
+            signed_dedup.fee_grains < 3_000 && signed_dedup.fee_grains >= dedup_bytes as u64,
+            "deduplicated fee ({}) should reflect 1 auth entry, not 5",
+            signed_dedup.fee_grains
+        );
     }
 }

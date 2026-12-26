@@ -9425,3 +9425,989 @@ fn pentest_r4_review_replay_l1_conf_depth_and_clock_regressions() {
         "Review #4: replay_committed_entry from epoch_timestamp=0 MUST still enforce wall-clock bound"
     );
 }
+
+#[test]
+fn mainnet_fragmented_hot_pool_coin_selection_relay_fee_and_bft_guards() {
+    use crate::vault::{
+        distinct_partial_input_addr_count, exact_signed_multisig_tx_bytes,
+        min_relay_fee_for_tx_bytes,
+    };
+
+    // Helper: derive Hot Pool address hash at `index` on `node`.
+    let hot_hash =
+        |node: &FederationEngine<MockScrupleL1Rpc, TestDigestStarkVerifier>, idx: u32| -> Hash32 {
+            let mut g = node.inner.lock().unwrap();
+            g.vault_keys
+                .derive_address(VaultTier::HotPayoutPool, idx)
+                .unwrap()
+                .addr_hash
+        };
+
+    // =========================================================================
+    // 1. Exact Mainnet 4-of-5 Regression:
+    //    4 oldest tiny UTXOs [1_530_000, 5_000, 5_000, 5_000] followed by a 100_000_000 UTXO
+    //    on distinct Hot Pool addresses, with `min_melt_fee_reserve_grains = 5_000`.
+    //    Previously FIFO selection grabbed all 5 UTXOs (5,733 B) and clamped the fee to 5,000,
+    //    causing Scruple L1 to reject Phase B forever until the 24h timeout.
+    // =========================================================================
+    let rpc1 = MockScrupleL1Rpc::new(Network::Mainnet);
+    let nodes1 = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        4,
+        5,
+        rpc1.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            cfg.l1_policy.standard_confirmations = 1;
+            cfg.hot_signer_policy.hot_pool_cap_grains = 25_000_000_000;
+            cfg.hot_signer_policy.hot_hourly_rate_limit_grains = 1_000_000_000;
+            cfg.hot_signer_policy.hot_daily_rate_limit_grains = 2_500_000_000;
+            cfg.hot_signer_policy.fee_rate_grains_per_byte = 2;
+            cfg.hot_signer_policy.min_tx_fee_grains = 500;
+        },
+    );
+    let all5 = [0usize, 1, 2, 3, 4];
+    let ts1 = nodes1[0].info().unwrap().epoch_timestamp;
+
+    // Seed the exact 4 oldest tiny UTXOs on distinct Hot Pool addresses (indices 10..=13) plus
+    // a 1 XSL UTXO on index 14 (avoiding index 1 which the deposit quote below will use).
+    let tiny_amounts = [1_530_000u64, 5_000, 5_000, 5_000];
+    for (i, amt) in tiny_amounts.iter().enumerate() {
+        let h = hot_hash(&nodes1[0], 10 + i as u32);
+        rpc1.credit_confirmed_outputs(vec![Output::new_v2(h, *amt)]);
+    }
+    let big_h = hot_hash(&nodes1[0], 14);
+    rpc1.credit_confirmed_outputs(vec![Output::new_v2(big_h, 100_000_000)]);
+
+    // Mint a 100,000,000-grain note on hot_idx=1 so the Hot Pool has 4 older tiny UTXOs
+    // [1_530_000, 5_000, 5_000, 5_000] followed by large 1 XSL UTXOs.
+    let (_q1, _d1, note_big, _, mint_big) =
+        dist_fund_and_mint_bearer(&nodes1, &all5, &rpc1, ts1, 100_000_000, [0x41; 32], false);
+    for n in &nodes1 {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+
+    // Withdraw 2,000,000 grains (exceeds sum of the 4 oldest tiny UTXOs = 1,545,000).
+    let rx_hash = [0x91u8; 32];
+    let melt_q1 = dist_create_and_submit_melt(
+        &nodes1,
+        &all5,
+        ts1,
+        &note_big,
+        mint_big.new_root,
+        "req_mainnet_best_fit",
+        rx_hash,
+        2_000_000,
+        [0x42; 32],
+    );
+    let act1 = nodes1[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("must propose melt batch");
+    let (batch_id1, inputs1, fee1) = match &act1 {
+        BftAction::ProposeMeltBatch {
+            batch_id,
+            inputs,
+            fee_grains,
+            ..
+        } => (batch_id.clone(), inputs.clone(), *fee_grains),
+        other => panic!("expected ProposeMeltBatch, got {other:?}"),
+    };
+    assert_eq!(
+        inputs1.len(),
+        1,
+        "best-fit coin selection must pick 1 large UTXO instead of 4 older tiny UTXOs + 1 large UTXO"
+    );
+    assert_eq!(inputs1[0].utxo.output.amount, 100_000_000);
+    assert!(fee1 < 5_000);
+
+    run_bft_round(&nodes1, &all5, 0, ts1, act1);
+    let partials1: Vec<_> = [0, 1, 2, 3]
+        .iter()
+        .map(|&i| nodes1[i].sign_local_melt_batch(&batch_id1).unwrap())
+        .collect();
+    let (txid1, raw1) = nodes1[0]
+        .verify_and_assemble_melt_batch(&batch_id1, &partials1)
+        .unwrap();
+    let signed_tx1 = Transaction::from_bytes(&raw1).unwrap();
+    assert_eq!(signed_tx1.auth.len(), 1);
+    // MockScrupleL1Rpc enforces real 1 grain/B minimum relay fee.
+    let sub1 = rpc1.submit_tx(&signed_tx1, true).unwrap();
+    assert!(sub1.fee >= sub1.bytes as u64);
+    rpc1.mine_mempool_block();
+    let conf_obs1: Vec<TxConfirmObservation> = [0, 1, 2, 3]
+        .iter()
+        .map(|&i| nodes1[i].collect_local_tx_observations(&[txid1]).unwrap()[0].clone())
+        .collect();
+    run_bft_round(
+        &nodes1,
+        &all5,
+        0,
+        ts1,
+        BftAction::ConfirmMeltBatch {
+            batch_id: batch_id1,
+            confirmations: 1,
+            observations: conf_obs1,
+        },
+    );
+    assert_eq!(
+        nodes1[0].get_melt_quote(&melt_q1.quote_id).unwrap().state,
+        MeltState::Confirmed
+    );
+
+    // =========================================================================
+    // 2. Tier 1b Same-Address Deduplicated Auth Group:
+    //    3 UTXOs on hot_idx=0 (40_000 each = 120_000, 1 auth entry) alongside 5 UTXOs on
+    //    distinct addresses (25_000 each). Melting 90_000 must pick hot_idx=0's 3 UTXOs (1 auth).
+    // =========================================================================
+    let rpc2 = MockScrupleL1Rpc::new(Network::Mainnet);
+    let nodes2 = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        4,
+        5,
+        rpc2.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            cfg.l1_policy.standard_confirmations = 1;
+            cfg.hot_signer_policy.fee_rate_grains_per_byte = 2;
+            cfg.hot_signer_policy.min_tx_fee_grains = 500;
+        },
+    );
+    let ts2 = nodes2[0].info().unwrap().epoch_timestamp;
+    let hot0_h2 = hot_hash(&nodes2[0], 0);
+    // Fund 5 distinct addresses with 25_000 each (older outpoints).
+    for idx in 10u32..15 {
+        let h = hot_hash(&nodes2[0], idx);
+        rpc2.credit_confirmed_outputs(vec![Output::new_v2(h, 25_000)]);
+    }
+    // Fund hot_idx=0 with 3 UTXOs of 40_000 each (newer outpoints, single deduplicated auth).
+    for _ in 0..3 {
+        rpc2.credit_confirmed_outputs(vec![Output::new_v2(hot0_h2, 40_000)]);
+    }
+    // Deposit 55,000 each on hot_idx=1 and hot_idx=2, merge via swap into a 109,999 note, and
+    // melt 90,000 (no single UTXO covers it, so Tier 1b must select hot_idx=0's 3-UTXO group).
+    let (_qa, _da, note_a, _, _ra) =
+        dist_fund_and_mint_bearer(&nodes2, &all5, &rpc2, ts2, 55_000, [0x51; 32], false);
+    let (_qb, _db, note_b, _, rb) =
+        dist_fund_and_mint_bearer(&nodes2, &all5, &rpc2, ts2, 55_000, [0x52; 32], false);
+    let fed_id2 = nodes2[0].federation_id();
+    let merged_note = Note::new_bearer(fed_id2, 0, 109_999, [0x53; 32]).unwrap();
+    let swap_cm = merged_note.commitment().unwrap();
+    let swap_nfs = vec![note_a.nullifier().unwrap(), note_b.nullifier().unwrap()];
+    let swap_bd = compute_swap_bind_digest("req_merge_t1b", &[]);
+    let swap_stmt = SwapMeltStatement {
+        federation_id: fed_id2,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: rb.new_root,
+        nullifiers: swap_nfs.clone(),
+        out_commitments: vec![swap_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH, BEARER_LOCK_HASH],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: swap_bd,
+    };
+    let swap_resp = match run_bft_round(
+        &nodes2,
+        &all5,
+        0,
+        ts2,
+        BftAction::Swap {
+            req: SwapRequest {
+                request_id: "req_merge_t1b".into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: rb.new_root,
+                nullifiers: swap_nfs,
+                out_commitments: vec![swap_cm],
+                in_lock_hashes: vec![BEARER_LOCK_HASH, BEARER_LOCK_HASH],
+                fee: 1,
+                bind_digest: swap_bd,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&swap_stmt)),
+                lock_witnesses: vec![],
+                recovery_hints: vec![],
+            },
+        },
+    )
+    .0
+    {
+        BftActionOutcome::SwapResponse(r) => r,
+        other => panic!("expected SwapResponse, got {other:?}"),
+    };
+    for n in &nodes2 {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+    let _melt_q2 = dist_create_and_submit_melt(
+        &nodes2,
+        &all5,
+        ts2,
+        &merged_note,
+        swap_resp.new_root,
+        "req_melt_t1b",
+        rx_hash,
+        90_000,
+        [0x54; 32],
+    );
+    let act2 = nodes2[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("must build Tier 1b single-address-group melt batch");
+    let (batch_id2, inputs2, fee2) = match &act2 {
+        BftAction::ProposeMeltBatch {
+            batch_id,
+            inputs,
+            fee_grains,
+            ..
+        } => (batch_id.clone(), inputs.clone(), *fee_grains),
+        other => panic!("expected ProposeMeltBatch, got {other:?}"),
+    };
+    assert_eq!(
+        distinct_partial_input_addr_count(&inputs2),
+        1,
+        "Tier 1b must select the single hot_idx=0 address group (1 deduplicated auth entry)"
+    );
+    assert_eq!(inputs2.len(), 3);
+    assert!(inputs2.iter().all(|i| i.utxo.output.addr_hash == hot0_h2));
+    assert!(fee2 < 3_000);
+    run_bft_round(&nodes2, &all5, 0, ts2, act2);
+    let partials2: Vec<_> = [0, 1, 2, 3]
+        .iter()
+        .map(|&i| nodes2[i].sign_local_melt_batch(&batch_id2).unwrap())
+        .collect();
+    let (_, raw2) = nodes2[0]
+        .verify_and_assemble_melt_batch(&batch_id2, &partials2)
+        .unwrap();
+    let signed_tx2 = Transaction::from_bytes(&raw2).unwrap();
+    assert_eq!(signed_tx2.auth.len(), 1);
+    rpc2.submit_tx(&signed_tx2, true).unwrap();
+
+    // =========================================================================
+    // 3. Fragmented-Only Hot Pool (Tier 2, 6 distinct addresses > 6,800 B, fee_reserve = 5,000):
+    //    Verifies BOTH distributed BFT AND single-host pay >= exact signed bytes (1 grain/B),
+    //    pass L1 submit_tx, confirm cleanly, and enforce live BFT rejection + legacy replay!
+    // =========================================================================
+    let rpc3 = MockScrupleL1Rpc::new(Network::Mainnet);
+    let nodes3 = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        4,
+        5,
+        rpc3.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            cfg.l1_policy.standard_confirmations = 1;
+            cfg.hot_signer_policy.fee_rate_grains_per_byte = 2;
+            cfg.hot_signer_policy.min_tx_fee_grains = 500;
+        },
+    );
+    let ts3 = nodes3[0].info().unwrap().epoch_timestamp;
+    let fed_id3 = nodes3[0].federation_id();
+
+    // Create 6 fragmented 30,000-grain deposits on 6 distinct Hot Pool addresses (indices 1..=6)
+    // plus one extra 10,000-grain surplus Hot UTXO on index 10 so post-confirmation vault stays
+    // strictly solvent even after subsidizing ~1,800 grains above the 5,000-grain fee reserve.
+    let mut notes3 = Vec::new();
+    let mut last_root3 = [0u8; 32];
+    for i in 0..6u8 {
+        let (_q, _d, note, _, mresp) =
+            dist_fund_and_mint_bearer(&nodes3, &all5, &rpc3, ts3, 30_000, [0x60 + i; 32], false);
+        notes3.push(note);
+        last_root3 = mresp.new_root;
+    }
+    // Consolidate 6 × 30,000 eCash notes into 1 × 179,998 note via two swaps (4-in -> 1, 3-in -> 1).
+    let mid_note = Note::new_bearer(fed_id3, 0, 119_999, [0x6A; 32]).unwrap();
+    let mid_cm = mid_note.commitment().unwrap();
+    let nfs_a: Vec<Hash32> = notes3[0..4]
+        .iter()
+        .map(|n| n.nullifier().unwrap())
+        .collect();
+    let bd_a = compute_swap_bind_digest("req_frag_s1", &[]);
+    let stmt_a = SwapMeltStatement {
+        federation_id: fed_id3,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: last_root3,
+        nullifiers: nfs_a.clone(),
+        out_commitments: vec![mid_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH; 4],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: bd_a,
+    };
+    let root_a = match run_bft_round(
+        &nodes3,
+        &all5,
+        0,
+        ts3,
+        BftAction::Swap {
+            req: SwapRequest {
+                request_id: "req_frag_s1".into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: last_root3,
+                nullifiers: nfs_a,
+                out_commitments: vec![mid_cm],
+                in_lock_hashes: vec![BEARER_LOCK_HASH; 4],
+                fee: 1,
+                bind_digest: bd_a,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt_a)),
+                lock_witnesses: vec![],
+                recovery_hints: vec![],
+            },
+        },
+    )
+    .0
+    {
+        BftActionOutcome::SwapResponse(r) => r.new_root,
+        other => panic!("expected SwapResponse, got {other:?}"),
+    };
+    let full_note = Note::new_bearer(fed_id3, 0, 179_998, [0x6B; 32]).unwrap();
+    let full_cm = full_note.commitment().unwrap();
+    let nfs_b = vec![
+        mid_note.nullifier().unwrap(),
+        notes3[4].nullifier().unwrap(),
+        notes3[5].nullifier().unwrap(),
+    ];
+    let bd_b = compute_swap_bind_digest("req_frag_s2", &[]);
+    let stmt_b = SwapMeltStatement {
+        federation_id: fed_id3,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: root_a,
+        nullifiers: nfs_b.clone(),
+        out_commitments: vec![full_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH; 3],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: bd_b,
+    };
+    let root_b = match run_bft_round(
+        &nodes3,
+        &all5,
+        0,
+        ts3,
+        BftAction::Swap {
+            req: SwapRequest {
+                request_id: "req_frag_s2".into(),
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root: root_a,
+                nullifiers: nfs_b,
+                out_commitments: vec![full_cm],
+                in_lock_hashes: vec![BEARER_LOCK_HASH; 3],
+                fee: 1,
+                bind_digest: bd_b,
+                stark_proof_b64: BASE64_STD
+                    .encode(TestDigestStarkVerifier::make_test_proof(&stmt_b)),
+                lock_witnesses: vec![],
+                recovery_hints: vec![],
+            },
+        },
+    )
+    .0
+    {
+        BftActionOutcome::SwapResponse(r) => r.new_root,
+        other => panic!("expected SwapResponse, got {other:?}"),
+    };
+
+    // Add a small surplus UTXO (10,000 grains) on hot_idx=10 so vault > liabilities, and sync.
+    // Every spendable UTXO is <= 30,000 grains, so a 150,000-grain melt MUST pull all 6 × 30,000
+    // UTXOs across 6 distinct addresses (~6,870 B > 5,000 B)!
+    rpc3.credit_confirmed_outputs(vec![Output::new_v2(hot_hash(&nodes3[0], 10), 10_000)]);
+    for n in &nodes3 {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+
+    let melt_q3 = dist_create_and_submit_melt(
+        &nodes3,
+        &all5,
+        ts3,
+        &full_note,
+        root_b,
+        "req_frag_melt",
+        rx_hash,
+        150_000,
+        [0x6C; 32],
+    );
+
+    // 3a. Live BFT proposal with legacy clamped `fee_grains = 5_000` (< 6,860 B minimum relay fee)
+    //     MUST be rejected by `handle_prepare`, preventing an unbroadcastable batch from stalling
+    //     the federation!
+    let legit_act3 = nodes3[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("must build 6-input fragmented melt batch");
+    let (legit_bid3, legit_qids3, legit_inputs3, legit_fee3, legit_chg3, legit_unsigned_bytes3) =
+        match &legit_act3 {
+            BftAction::ProposeMeltBatch {
+                batch_id,
+                melt_quote_ids,
+                inputs,
+                fee_grains,
+                change_amount_grains,
+                unsigned_tx_bytes,
+                ..
+            } => (
+                batch_id.clone(),
+                melt_quote_ids.clone(),
+                inputs.clone(),
+                *fee_grains,
+                *change_amount_grains,
+                unsigned_tx_bytes.clone(),
+            ),
+            other => panic!("expected ProposeMeltBatch, got {other:?}"),
+        };
+    let legit_unsigned3 = Transaction::from_bytes(&legit_unsigned_bytes3).unwrap();
+    let legit_exact_bytes3 = exact_signed_multisig_tx_bytes(
+        &legit_unsigned3,
+        distinct_partial_input_addr_count(&legit_inputs3),
+        4,
+        5,
+    );
+    assert_eq!(legit_inputs3.len(), 6);
+    assert!(
+        legit_exact_bytes3 > 6_800,
+        "6-distinct-address 4-of-5 tx must exceed 6,800 B, got {legit_exact_bytes3}"
+    );
+    assert!(
+        legit_fee3 >= min_relay_fee_for_tx_bytes(legit_exact_bytes3),
+        "proposed fee ({legit_fee3}) must satisfy >= {legit_exact_bytes3} B minimum relay fee"
+    );
+    assert!(legit_chg3 >= DUST_FLOOR);
+
+    // Craft the broken pre-fix proposal (`fee_grains = 5_000 < ~6,870 B`) on the same 6 inputs.
+    let hot0_h3 = hot_hash(&nodes3[0], 0);
+    let total_in3: u64 = legit_inputs3.iter().map(|i| i.utxo.output.amount).sum();
+    let bad_fee = 5_000u64;
+    let bad_chg = total_in3 - 150_000 - bad_fee;
+    let mut bad_outs = vec![
+        Output::new_v1(rx_hash, 150_000),
+        Output::new_v2(hot0_h3, bad_chg),
+    ];
+    bad_outs.sort();
+    let bad_chg_idx = bad_outs
+        .iter()
+        .position(|o| o.addr_hash == hot0_h3 && o.amount == bad_chg)
+        .unwrap() as u32;
+    let bad_tx = Transaction {
+        coinbase_height: None,
+        inputs: legit_inputs3.iter().map(|i| i.outpoint).collect(),
+        outputs: bad_outs.clone(),
+        auth: Vec::new(),
+    };
+    let underfee_action = BftAction::ProposeMeltBatch {
+        batch_id: legit_bid3.clone(),
+        melt_quote_ids: legit_qids3.clone(),
+        inputs: legit_inputs3.clone(),
+        outputs: bad_outs,
+        fee_grains: bad_fee,
+        change_amount_grains: bad_chg,
+        change_out_index: Some(bad_chg_idx),
+        unsigned_tx_bytes: bad_tx.to_bytes(),
+        l1_txid: bad_tx.txid(),
+    };
+    let next_seq3 = nodes3[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let leader_gid3 = nodes3[0].expected_leader(next_seq3, 0);
+    let leader_idx3 = all5
+        .iter()
+        .copied()
+        .find(|&i| nodes3[i].quorum().local_guardian_id() == Some(leader_gid3))
+        .unwrap();
+    let follower_idx3 = (leader_idx3 + 1) % 5;
+    let underfee_prop = nodes3[leader_idx3]
+        .build_proposal(0, ts3, underfee_action.clone())
+        .unwrap();
+    assert!(
+        matches!(
+            nodes3[follower_idx3].handle_prepare(&underfee_prop),
+            Err(FedError::PolicyViolation(_))
+        ),
+        "live ProposeMeltBatch with fee_grains (5,000) < L1 minimum relay fee MUST be rejected"
+    );
+
+    // 3b. Run the legitimate 6-input fragmented batch through 4-of-5 BFT, partial signing,
+    //     assembly, L1 submission (1 grain/B), and confirmation!
+    run_bft_round(&nodes3, &all5, 0, ts3, legit_act3);
+    let partials3: Vec<_> = [0, 1, 2, 3]
+        .iter()
+        .map(|&i| nodes3[i].sign_local_melt_batch(&legit_bid3).unwrap())
+        .collect();
+    let (txid3, raw3) = nodes3[0]
+        .verify_and_assemble_melt_batch(&legit_bid3, &partials3)
+        .unwrap();
+    let signed_tx3 = Transaction::from_bytes(&raw3).unwrap();
+    assert_eq!(signed_tx3.auth.len(), 6);
+    assert_eq!(signed_tx3.to_bytes().len(), legit_exact_bytes3);
+    let sub3 = rpc3.submit_tx(&signed_tx3, true).unwrap();
+    assert!(sub3.fee >= sub3.bytes as u64);
+    rpc3.mine_mempool_block();
+    let conf_obs3: Vec<TxConfirmObservation> = [0, 1, 2, 3]
+        .iter()
+        .map(|&i| nodes3[i].collect_local_tx_observations(&[txid3]).unwrap()[0].clone())
+        .collect();
+    run_bft_round(
+        &nodes3,
+        &all5,
+        0,
+        ts3,
+        BftAction::ConfirmMeltBatch {
+            batch_id: legit_bid3,
+            confirmations: 1,
+            observations: conf_obs3,
+        },
+    );
+    assert_eq!(
+        nodes3[0].get_melt_quote(&melt_q3.quote_id).unwrap().state,
+        MeltState::Confirmed
+    );
+
+    // 3c. Verify historical replay (`is_replay == true`) accepts a pre-upgrade committed under-fee
+    //     `ProposeMeltBatch`, AND verify legitimate dust-change drop when `min_relay_fee > fee_reserve`!
+    let rpc4 = MockScrupleL1Rpc::new(Network::Mainnet);
+    let nodes4 = build_distributed_cluster_with_cfg(
+        Network::Mainnet,
+        4,
+        5,
+        rpc4.clone(),
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            cfg.l1_policy.standard_confirmations = 1;
+            cfg.hot_signer_policy.fee_rate_grains_per_byte = 2;
+            cfg.hot_signer_policy.min_tx_fee_grains = 500;
+        },
+    );
+    let ts4 = nodes4[0].info().unwrap().epoch_timestamp;
+    let (_q4, _d4, note4, _, mresp4) =
+        dist_fund_and_mint_bearer(&nodes4, &all5, &rpc4, ts4, 180_000, [0x71; 32], false);
+    // Fund 5 distinct small UTXOs (32_000 each -> total 160_000) on indices 10..=14.
+    let mut frag_ops4 = Vec::new();
+    for idx in 10u32..15 {
+        let h = hot_hash(&nodes4[0], idx);
+        rpc4.credit_confirmed_outputs(vec![Output::new_v2(h, 32_000)]);
+        frag_ops4.push(h);
+    }
+    for n in &nodes4 {
+        n.sync_vault_utxos_from_l1().unwrap();
+    }
+    let melt_q4 = dist_create_and_submit_melt(
+        &nodes4,
+        &all5,
+        ts4,
+        &note4,
+        mresp4.new_root,
+        "req_replay_underfee",
+        rx_hash,
+        150_000,
+        [0x72; 32],
+    );
+    let mut five_inputs4: Vec<PartialInput> = nodes4[0]
+        .storage
+        .list_vault_utxos()
+        .unwrap()
+        .into_iter()
+        .filter(|u| frag_ops4.contains(&u.utxo.output.addr_hash))
+        .map(|u| PartialInput {
+            outpoint: u.outpoint,
+            utxo: u.utxo,
+        })
+        .collect();
+    five_inputs4.sort_by_key(|i| i.outpoint);
+    assert_eq!(five_inputs4.len(), 5);
+
+    // First verify dust-change drop with 5 inputs (`total_in = 160_000`, `payout = 150_000`,
+    // `min_relay_fee ≈ 5_690`, remaining `4_310 < DUST_FLOOR = 5_000` -> `change = 0`, `fee = 10_000`):
+    // MUST be accepted by live `handle_prepare`!
+    let dust_drop_outs = vec![Output::new_v1(rx_hash, 150_000)];
+    let dust_drop_tx = Transaction {
+        coinbase_height: None,
+        inputs: five_inputs4.iter().map(|i| i.outpoint).collect(),
+        outputs: dust_drop_outs.clone(),
+        auth: Vec::new(),
+    };
+    let dust_drop_act = BftAction::ProposeMeltBatch {
+        batch_id: "mb_0000000000000000".into(),
+        melt_quote_ids: vec![melt_q4.quote_id.clone()],
+        inputs: five_inputs4.clone(),
+        outputs: dust_drop_outs,
+        fee_grains: 10_000,
+        change_amount_grains: 0,
+        change_out_index: None,
+        unsigned_tx_bytes: dust_drop_tx.to_bytes(),
+        l1_txid: dust_drop_tx.txid(),
+    };
+    let next_seq4 = nodes4[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let l4_gid = nodes4[0].expected_leader(next_seq4, 0);
+    let l4_idx = all5
+        .iter()
+        .copied()
+        .find(|&i| nodes4[i].quorum().local_guardian_id() == Some(l4_gid))
+        .unwrap();
+    let f4_idx = (l4_idx + 1) % 5;
+    let dust_drop_prop = nodes4[l4_idx]
+        .build_proposal(0, ts4, dust_drop_act)
+        .unwrap();
+    nodes4[f4_idx].handle_prepare(&dust_drop_prop).expect(
+        "legitimate dust-change drop when min_relay_fee > total_fee_reserve must be accepted",
+    );
+
+    // Now test historical replay of a pre-upgrade committed under-fee proposal (`fee = 5_000`,
+    // `change = 5_000`, `signed_bytes = ~5_733 B`) on guardian `nodes4[4]` (which has not locked
+    // anything for `next_seq4`).
+    let hot0_h4 = hot_hash(&nodes4[0], 0);
+    let mut legacy_outs = vec![
+        Output::new_v1(rx_hash, 150_000),
+        Output::new_v2(hot0_h4, 5_000),
+    ];
+    legacy_outs.sort();
+    let legacy_chg_idx = legacy_outs
+        .iter()
+        .position(|o| o.addr_hash == hot0_h4 && o.amount == 5_000)
+        .unwrap() as u32;
+    let legacy_tx = Transaction {
+        coinbase_height: None,
+        inputs: five_inputs4.iter().map(|i| i.outpoint).collect(),
+        outputs: legacy_outs.clone(),
+        auth: Vec::new(),
+    };
+    let legacy_act = BftAction::ProposeMeltBatch {
+        batch_id: "mb_0000000000000000".into(),
+        melt_quote_ids: vec![melt_q4.quote_id],
+        inputs: five_inputs4,
+        outputs: legacy_outs,
+        fee_grains: 5_000,
+        change_amount_grains: 5_000,
+        change_out_index: Some(legacy_chg_idx),
+        unsigned_tx_bytes: legacy_tx.to_bytes(),
+        l1_txid: legacy_tx.txid(),
+    };
+    let legacy_prop = nodes4[l4_idx].build_proposal(0, ts4, legacy_act).unwrap();
+    let (a_digest, p_hash) = legacy_prop.digests();
+    let fed_id4 = nodes4[0].federation_id();
+    let st4 = nodes4[0].load_state().unwrap();
+    let root4 = nodes4[0].merkle_root(st4.active_tree_id).unwrap();
+    let result_epoch_id4 = st4.epoch_id + 1;
+    let mk_prep = |i: usize| {
+        let mut v = PrepareVote {
+            federation_id: fed_id4,
+            epoch_seq: next_seq4,
+            view: 0,
+            proposal_hash: p_hash,
+            action_digest: a_digest,
+            voter_id: nodes4[i].quorum().local_guardian_id().unwrap(),
+            sig: Vec::new(),
+        };
+        v.sig = nodes4[i]
+            .quorum()
+            .sign_local_digest(&v.digest())
+            .unwrap()
+            .signature;
+        v
+    };
+    let mk_pre = |i: usize| {
+        let mut v = PreCommitVote {
+            federation_id: fed_id4,
+            epoch_seq: next_seq4,
+            view: 0,
+            proposal_hash: p_hash,
+            action_digest: a_digest,
+            voter_id: nodes4[i].quorum().local_guardian_id().unwrap(),
+            sig: Vec::new(),
+        };
+        v.sig = nodes4[i]
+            .quorum()
+            .sign_local_digest(&v.digest())
+            .unwrap()
+            .signature;
+        v
+    };
+    let mk_com = |i: usize| {
+        let mut v = CommitVote {
+            federation_id: fed_id4,
+            epoch_seq: next_seq4,
+            view: 0,
+            proposal_hash: p_hash,
+            result_epoch_id: result_epoch_id4,
+            result_tree_id: st4.active_tree_id,
+            result_leaf_count: root4.leaf_count,
+            result_anchor_root: root4.anchor_root,
+            epoch_timestamp: ts4,
+            voter_id: nodes4[i].quorum().local_guardian_id().unwrap(),
+            commit_sig: Vec::new(),
+            attestation_sig: Vec::new(),
+            mint_quote_sig: None,
+            extra_mint_quote_sigs: Vec::new(),
+        };
+        v.commit_sig = nodes4[i]
+            .quorum()
+            .sign_local_digest(&v.commit_digest())
+            .unwrap()
+            .signature;
+        v.attestation_sig = nodes4[i]
+            .quorum()
+            .sign_local_digest(&v.attestation().digest())
+            .unwrap()
+            .signature;
+        v
+    };
+    let replay_entry = BftLogEntry {
+        epoch_seq: next_seq4,
+        proposal: legacy_prop,
+        prepare_qc: PrepareQc {
+            federation_id: fed_id4,
+            epoch_seq: next_seq4,
+            view: 0,
+            proposal_hash: p_hash,
+            action_digest: a_digest,
+            votes: [0, 1, 2, 3].into_iter().map(mk_prep).collect(),
+        },
+        pre_commit_qc: PreCommitQc {
+            federation_id: fed_id4,
+            epoch_seq: next_seq4,
+            view: 0,
+            proposal_hash: p_hash,
+            action_digest: a_digest,
+            votes: [0, 1, 2, 3].into_iter().map(mk_pre).collect(),
+        },
+        commit_qc: CommitQc {
+            federation_id: fed_id4,
+            epoch_seq: next_seq4,
+            view: 0,
+            proposal_hash: p_hash,
+            result_epoch_id: result_epoch_id4,
+            result_tree_id: st4.active_tree_id,
+            result_leaf_count: root4.leaf_count,
+            result_anchor_root: root4.anchor_root,
+            epoch_timestamp: ts4,
+            votes: [0, 1, 2, 3].into_iter().map(mk_com).collect(),
+        },
+        result_epoch_id: result_epoch_id4,
+        result_anchor_root: root4.anchor_root,
+    };
+    let replay_target = (0..5)
+        .find(|&i| i != l4_idx && i != f4_idx)
+        .expect("unused guardian for replay");
+    nodes4[replay_target]
+        .replay_committed_entry(&replay_entry)
+        .expect("historical catch-up replay of pre-upgrade under-fee melt batch must succeed");
+
+    // =========================================================================
+    // 4. Single-Host 4-of-5 Fragmented Hot Pool Regression (`tick_melt_batch`):
+    //    6 distinct 30,000-grain Hot UTXOs + 10,000-grain surplus; melt 150,000 grains
+    //    with fee_reserve = 5,000 -> must broadcast with fee >= exact signed bytes!
+    // =========================================================================
+    let fx_sh = build_fixture(
+        Network::Mainnet,
+        4,
+        5,
+        FedStorage::in_memory().unwrap(),
+        TestDigestStarkVerifier,
+        |cfg| {
+            cfg.fees.min_melt_fee_reserve_grains = 5_000;
+            cfg.l1_policy.standard_confirmations = 1;
+            cfg.hot_signer_policy.hot_pool_cap_grains = 25_000_000_000;
+            cfg.hot_signer_policy.fee_rate_grains_per_byte = 2;
+            cfg.hot_signer_policy.min_tx_fee_grains = 500;
+        },
+    );
+    let fed_sh = fx_sh.engine.federation_id();
+    let mut sh_notes = Vec::new();
+    let mut sh_root = [0u8; 32];
+    for i in 0..6u8 {
+        let q = fx_sh.engine.create_mint_quote(test_mq_req(30_000)).unwrap();
+        let (_, addr_hash) = parse_bech32m_for_network(&q.address, Network::Mainnet).unwrap();
+        fx_sh
+            .rpc
+            .credit_confirmed_outputs(vec![Output::new_v2(addr_hash, 30_000)]);
+        fx_sh.engine.tick_l1_sync().unwrap();
+        let note = Note::new_bearer(fed_sh, 0, 30_000, [0x80 + i; 32]).unwrap();
+        let mresp = fx_sh
+            .engine
+            .mint(signed_mint_req(
+                &fed_sh,
+                q.quote_id,
+                0,
+                30_000,
+                vec![MintOutputSpec {
+                    amount: note.amount,
+                    lock_hash: note.lock_hash,
+                    note_id: note.note_id(),
+                    recovery_hint: None,
+                }],
+            ))
+            .unwrap();
+        sh_notes.push(note);
+        sh_root = mresp.new_root;
+    }
+    // Consolidate 6 eCash notes -> 1 note of 179,998 grains.
+    let sh_mid = Note::new_bearer(fed_sh, 0, 119_999, [0x8A; 32]).unwrap();
+    let sh_mid_cm = sh_mid.commitment().unwrap();
+    let sh_nfs1: Vec<Hash32> = sh_notes[0..4]
+        .iter()
+        .map(|n| n.nullifier().unwrap())
+        .collect();
+    let sh_bd1 = compute_swap_bind_digest("sh_s1", &[]);
+    let sh_stmt1 = SwapMeltStatement {
+        federation_id: fed_sh,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: sh_root,
+        nullifiers: sh_nfs1.clone(),
+        out_commitments: vec![sh_mid_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH; 4],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: sh_bd1,
+    };
+    let sh_root1 = fx_sh
+        .engine
+        .swap(SwapRequest {
+            request_id: "sh_s1".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: sh_root,
+            nullifiers: sh_nfs1,
+            out_commitments: vec![sh_mid_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH; 4],
+            fee: 1,
+            bind_digest: sh_bd1,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&sh_stmt1)),
+            lock_witnesses: vec![],
+            recovery_hints: vec![],
+        })
+        .unwrap()
+        .new_root;
+    let sh_full = Note::new_bearer(fed_sh, 0, 179_998, [0x8B; 32]).unwrap();
+    let sh_full_cm = sh_full.commitment().unwrap();
+    let sh_nfs2 = vec![
+        sh_mid.nullifier().unwrap(),
+        sh_notes[4].nullifier().unwrap(),
+        sh_notes[5].nullifier().unwrap(),
+    ];
+    let sh_bd2 = compute_swap_bind_digest("sh_s2", &[]);
+    let sh_stmt2 = SwapMeltStatement {
+        federation_id: fed_sh,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: sh_root1,
+        nullifiers: sh_nfs2.clone(),
+        out_commitments: vec![sh_full_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH; 3],
+        melt_amount: 0,
+        fee: 1,
+        bind_digest: sh_bd2,
+    };
+    let sh_root2 = fx_sh
+        .engine
+        .swap(SwapRequest {
+            request_id: "sh_s2".into(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: sh_root1,
+            nullifiers: sh_nfs2,
+            out_commitments: vec![sh_full_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH; 3],
+            fee: 1,
+            bind_digest: sh_bd2,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&sh_stmt2)),
+            lock_witnesses: vec![],
+            recovery_hints: vec![],
+        })
+        .unwrap()
+        .new_root;
+
+    let sh_hot0 = {
+        let mut g = fx_sh.engine.inner.lock().unwrap();
+        g.vault_keys
+            .derive_address(VaultTier::HotPayoutPool, 0)
+            .unwrap()
+            .addr_hash
+    };
+    fx_sh
+        .rpc
+        .credit_confirmed_outputs(vec![Output::new_v2(sh_hot0, 10_000)]);
+    fx_sh.engine.tick_l1_sync().unwrap();
+
+    let sh_mq = fx_sh
+        .engine
+        .create_melt_quote(MeltQuoteRequest {
+            address: format_address_bech32m(Network::Mainnet, ADDR_VERSION_SQISIGN_L1, &rx_hash),
+            amount_grains: 150_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    assert_eq!(sh_mq.fee_reserve_grains, 5_000);
+    let sh_melt_amt = 150_000 + sh_mq.fee_reserve_grains;
+    let sh_chg_cm = Note::new_bearer(fed_sh, 0, sh_full.amount - sh_melt_amt, [0x8C; 32])
+        .unwrap()
+        .commitment()
+        .unwrap();
+    let sh_nf = sh_full.nullifier().unwrap();
+    let sh_mbd = compute_melt_bind_digest_with_refund(
+        "sh_melt_frag",
+        &sh_mq.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &rx_hash,
+        150_000,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+        None,
+    );
+    let sh_mstmt = SwapMeltStatement {
+        federation_id: fed_sh,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: sh_root2,
+        nullifiers: vec![sh_nf],
+        out_commitments: vec![sh_chg_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount: sh_melt_amt,
+        fee: 0,
+        bind_digest: sh_mbd,
+    };
+    fx_sh
+        .engine
+        .melt(MeltRequest {
+            request_id: "sh_melt_frag".into(),
+            quote_id: sh_mq.quote_id.clone(),
+            in_tree_id: 0,
+            out_tree_id: 0,
+            anchor_root: sh_root2,
+            nullifiers: vec![sh_nf],
+            out_commitments: vec![sh_chg_cm],
+            in_lock_hashes: vec![BEARER_LOCK_HASH],
+            fee: 0,
+            bind_digest: sh_mbd,
+            stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&sh_mstmt)),
+            lock_witnesses: vec![],
+            refund_note_id: None,
+            refund_lock_hash: None,
+            refund_recovery_hint: None,
+            recovery_hints: vec![],
+        })
+        .unwrap();
+
+    // tick_melt_batch builds, signs, and broadcasts via MockScrupleL1Rpc (which enforces 1 grain/B!).
+    let sh_rep = fx_sh.engine.tick_melt_batch().unwrap();
+    assert_eq!(sh_rep.melts_broadcast, 1);
+    assert!(
+        sh_rep.fee_grains > 6_800,
+        "single-host fragmented 6-input 4-of-5 melt must pay >= 1 grain/B (> 6,800), got {}",
+        sh_rep.fee_grains
+    );
+    fx_sh.rpc.mine_mempool_block();
+    fx_sh.engine.tick_l1_sync().unwrap();
+    assert_eq!(
+        fx_sh.engine.get_melt_quote(&sh_mq.quote_id).unwrap().state,
+        MeltState::Confirmed
+    );
+}

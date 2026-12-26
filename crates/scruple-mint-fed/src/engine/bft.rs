@@ -2677,7 +2677,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             ));
         }
         self.validate_melt_batch_fee_and_change(
-            inputs.len(),
+            &tx,
+            inputs,
             melt_quote_ids.len(),
             validated_inputs.total_in,
             total_out,
@@ -2686,6 +2687,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             *fee_grains,
             *change_amount_grains,
             saw_change,
+            !is_replay,
         )?;
 
         // H-04: Canonical batch ID, sequence-skew bound, and deterministic hot-signer policy

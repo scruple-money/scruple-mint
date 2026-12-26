@@ -14,7 +14,10 @@ use std::time::Duration;
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 
-use scruple_cash_core::{blake3_domain, Hash32, Network, DUST_FLOOR, MAX_STANDARD_TX_OUTPUTS};
+use scruple_cash_core::{
+    blake3_domain, Hash32, Network, DUST_FLOOR, MAX_L1_TX_SIZE, MAX_STANDARD_TX_OUTPUTS,
+    MIN_RELAY_FEE_PER_BYTE,
+};
 
 use crate::error::{FedError, FedResult};
 use crate::l1_tx::{rbf_shrink_sighash, OutPoint, Output, Transaction, TxBump, Utxo};
@@ -1242,6 +1245,17 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
             }
         }
         let bytes = tx.to_bytes().len();
+        if bytes > MAX_L1_TX_SIZE {
+            return Err(FedError::Rpc(format!(
+                "transaction size {bytes} B exceeds maximum {MAX_L1_TX_SIZE} B"
+            )));
+        }
+        let min_fee = (bytes as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
+        if fee < min_fee {
+            return Err(FedError::Rpc(format!(
+                "transaction fee too low: {fee} grains < minimum {min_fee} grains for {bytes} B ({MIN_RELAY_FEE_PER_BYTE} grain/B)"
+            )));
+        }
         st.mempool.insert(
             txid,
             MockMempoolEntry {
@@ -1321,12 +1335,23 @@ impl ScrupleL1Rpc for MockScrupleL1Rpc {
             )));
         }
 
+        let bytes = bump.tx.to_bytes().len();
+        if bytes > MAX_L1_TX_SIZE {
+            return Err(FedError::Rpc(format!(
+                "transaction size {bytes} B exceeds maximum {MAX_L1_TX_SIZE} B"
+            )));
+        }
+        let min_fee = (bytes as u64).saturating_mul(MIN_RELAY_FEE_PER_BYTE);
+        if new_fee < min_fee {
+            return Err(FedError::Rpc(format!(
+                "transaction fee too low: {new_fee} grains < minimum {min_fee} grains for {bytes} B ({MIN_RELAY_FEE_PER_BYTE} grain/B)"
+            )));
+        }
         let mut replaced_txids = Vec::with_capacity(conflicts.len());
         for (old_id, _) in conflicts {
             st.mempool.remove(&old_id);
             replaced_txids.push(hex::encode(old_id));
         }
-        let bytes = bump.tx.to_bytes().len();
         st.mempool.insert(
             new_txid,
             MockMempoolEntry {
