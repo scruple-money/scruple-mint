@@ -29,8 +29,8 @@ use scruple_cash_core::{
     MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState,
     P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1,
     TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT,
-    DUST_FLOOR, MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, PK_LEN,
-    SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
+    DUST_FLOOR, MAX_CHECKSTATE_BATCH, MAX_MEMO_LEN, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS,
+    MAX_URL_LEN, PK_LEN, SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_zk::{
     prove_swap_melt, InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
@@ -612,6 +612,8 @@ impl Wallet {
             }
             combined
         };
+
+        validate_guardian_url_lengths(&urls)?;
 
         let fed_client = FederationClient::with_http_clients(http, privacy_http, urls.clone())?;
         if urls.len() > 1 {
@@ -1862,6 +1864,41 @@ impl Wallet {
         .await
     }
 
+    /// Validate upfront fields that must fit inside the resulting `TokenV1` (`scashA...`)
+    /// before any network sync, monotonic counter allocation, `PendingSendRecord` write,
+    /// STARK proving, or `/v1/swap` commit, returning the resolved `gateway_url` for the token.
+    fn validate_send_token_fields(
+        &self,
+        fed_id: &Hash32,
+        amount_grains: u64,
+        memo: &str,
+    ) -> WalletResult<String> {
+        if amount_grains == 0 {
+            return Err(WalletError::InvalidArgument(
+                "send amount must be >= 1 grain".into(),
+            ));
+        }
+        if memo.len() > MAX_MEMO_LEN {
+            return Err(WalletError::InvalidArgument(format!(
+                "memo length {} exceeds max {MAX_MEMO_LEN} bytes",
+                memo.len()
+            )));
+        }
+        let gateway_url = self
+            .federation_rec(fed_id)
+            .ok()
+            .and_then(|r| r.guardian_urls.first())
+            .cloned()
+            .unwrap_or_default();
+        if gateway_url.len() > MAX_URL_LEN {
+            return Err(WalletError::InvalidArgument(format!(
+                "gateway_url length {} exceeds max {MAX_URL_LEN} bytes",
+                gateway_url.len()
+            )));
+        }
+        Ok(gateway_url)
+    }
+
     async fn send_with_lock_secret_and_sync(
         &mut self,
         fed_id: &Hash32,
@@ -1871,11 +1908,7 @@ impl Wallet {
         secret_override: Option<Hash32>,
         pre_synced: Option<(FederationInfo, VerifiedMerkleRoot)>,
     ) -> WalletResult<SendResult> {
-        if amount_grains == 0 {
-            return Err(WalletError::InvalidArgument(
-                "send amount must be >= 1 grain".into(),
-            ));
-        }
+        let gateway_url = self.validate_send_token_fields(fed_id, amount_grains, memo)?;
         // M13 + C9: reconcile stale local note states & sync federation concurrently in 1 RTT!
         let (info, root_resp) = match pre_synced {
             Some(pair) => pair,
@@ -1956,12 +1989,6 @@ impl Wallet {
 
         let request_id = random_request_id("swap_send");
         let bind_digest = compute_swap_bind_digest(&request_id, &recovery_hints);
-        let gateway_url = self
-            .federation_rec(fed_id)
-            .ok()
-            .and_then(|r| r.guardian_urls.first())
-            .cloned()
-            .unwrap_or_default();
 
         // C1: WAL persist-before-broadcast — durably persist `PendingSendRecord` & mark inputs
         // `PendingSend` BEFORE proving or calling `client.swap(...)`!
@@ -4973,6 +5000,7 @@ impl Wallet {
                 "HTLC locktime_offset_secs must be > 0 to prevent permanent lockup".into(),
             ));
         }
+        let _ = self.validate_send_token_fields(fed_id, amount_grains, memo)?;
         let (info, root_resp) = self.sync_notes_and_federation(fed_id).await?;
         let attested_ts = self.attested_epoch_timestamp(fed_id)?;
         let locktime = attested_ts
@@ -5906,6 +5934,19 @@ async fn fetch_attested_latest_root_with_client(
     Ok(best)
 }
 
+/// Ensure every resolved guardian URL fits within `TokenV1`'s UTF-8 byte cap (`MAX_URL_LEN`).
+fn validate_guardian_url_lengths(urls: &[String]) -> WalletResult<()> {
+    for u in urls {
+        if u.len() > MAX_URL_LEN {
+            return Err(WalletError::InvalidFederation(format!(
+                "guardian URL length {} exceeds max {MAX_URL_LEN} bytes",
+                u.len()
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Normalize a guardian HTTP(S) URL so case, trailing slashes, and default ports (`:80`/`:443`)
 /// deduplicate canonically and cannot be used for URL-alias vote inflation.
 fn normalize_guardian_url(raw: &str) -> Option<String> {
@@ -6525,5 +6566,477 @@ mod tests {
             .resolve_mint_claim_secret(&fed_id, &dummy_quote(pk500), Some(500))
             .expect("explicit claim_key_index hint must resolve index 500 in O(1)");
         assert_eq!(found500, Some(500));
+    }
+
+    struct CountingTcpServer {
+        addr: std::net::SocketAddr,
+        hits: std::sync::Arc<std::sync::atomic::AtomicUsize>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        handle: Option<std::thread::JoinHandle<()>>,
+    }
+
+    impl CountingTcpServer {
+        fn start(static_http_response: Option<String>) -> Self {
+            use std::io::{Read, Write};
+            use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+            use std::sync::Arc;
+
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let hits = Arc::new(AtomicUsize::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let hits_bg = Arc::clone(&hits);
+            let stop_bg = Arc::clone(&stop);
+
+            let handle = std::thread::spawn(move || {
+                while let Ok((mut stream, _)) = listener.accept() {
+                    if stop_bg.load(Ordering::SeqCst) {
+                        break;
+                    }
+                    hits_bg.fetch_add(1, Ordering::SeqCst);
+                    if let Some(ref resp) = static_http_response {
+                        let mut buf = [0u8; 2048];
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                        let _ = stream.read(&mut buf);
+                        let _ = stream.write_all(resp.as_bytes());
+                        let _ = stream.flush();
+                    }
+                }
+            });
+
+            Self {
+                addr,
+                hits,
+                stop,
+                handle: Some(handle),
+            }
+        }
+
+        fn base_url(&self) -> String {
+            format!("http://{}", self.addr)
+        }
+
+        fn hits(&self) -> usize {
+            self.hits.load(std::sync::atomic::Ordering::SeqCst)
+        }
+    }
+
+    impl Drop for CountingTcpServer {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            let _ = std::net::TcpStream::connect(self.addr);
+            if let Some(h) = self.handle.take() {
+                let _ = h.join();
+            }
+        }
+    }
+
+    fn seed_joined_wallet_with_note(dir: &Path, fed_id: Hash32, guardian_url: String) -> Wallet {
+        let (mut wallet, _) = Wallet::init(dir, Network::Devnet, None, None).unwrap();
+        let info = FederationInfo {
+            federation_id: fed_id,
+            network: Network::Devnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: scruple_cash_core::FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: scruple_cash_core::CustodyConfig {
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                guardians: Vec::new(),
+                cold_vault_addrs: Vec::new(),
+                hot_pool_addrs: Vec::new(),
+                hot_pool_cap_grains: 0,
+                hot_hourly_rate_limit_grains: 0,
+                hot_daily_rate_limit_grains: 0,
+                hot_refill_threshold_grains: 0,
+            },
+            trees: scruple_cash_core::TreesInfo {
+                active_tree_id: 0,
+                retired_trees: Vec::new(),
+            },
+            fees: scruple_cash_core::FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 1_000,
+            },
+            limits: scruple_cash_core::MintLimits {
+                min_mint_grains: 1_000,
+                max_mint_grains: 100_000_000,
+                min_melt_grains: 1_000,
+                max_melt_grains: 100_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: scruple_cash_core::L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 60,
+                melt_timeout_secs: 3600,
+                late_deposit_monitor_secs: 3600,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: Some(0),
+        };
+        wallet.data.federations.insert(
+            hex::encode(fed_id),
+            FederationRecord {
+                info,
+                guardian_urls: vec![guardian_url],
+                soft_balance_cap_grains: DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+                cached_subtrees: BTreeMap::new(),
+                last_attested_epoch_id: 1,
+                last_attested_epoch_timestamp: 1_800_000_000,
+            },
+        );
+        wallet.data.notes.push(WalletNote {
+            id: "note_test_0".into(),
+            fed_id,
+            tree_id: 0,
+            leaf_index: 0,
+            amount: 100_000,
+            lock_hash: BEARER_LOCK_HASH,
+            lock_desc: None,
+            secret: [0x55u8; 32],
+            hd_counter: Some(0),
+            state: WalletNoteState::Unspent,
+            cached_path: None,
+            cached_anchor_root: None,
+        });
+        wallet.save().unwrap();
+        wallet
+    }
+
+    fn assert_no_send_side_effects(
+        wallet: &Wallet,
+        dir: &Path,
+        fed_id: &Hash32,
+        server: &CountingTcpServer,
+    ) {
+        assert_eq!(
+            server.hits(),
+            0,
+            "oversized token field must reject before any network call"
+        );
+        assert_eq!(wallet.data().counters.peek(fed_id, 0), 0);
+        assert_eq!(wallet.data().send_counters.peek(fed_id, 0), 0);
+        assert!(wallet.data().pending_sends.is_empty());
+        assert_eq!(wallet.data().notes[0].state, WalletNoteState::Unspent);
+
+        let reopened = Wallet::open(dir, Network::Devnet, None).unwrap();
+        assert_eq!(reopened.data().counters.peek(fed_id, 0), 0);
+        assert_eq!(reopened.data().send_counters.peek(fed_id, 0), 0);
+        assert!(reopened.data().pending_sends.is_empty());
+        assert_eq!(reopened.data().notes[0].state, WalletNoteState::Unspent);
+    }
+
+    #[tokio::test]
+    async fn send_accepts_exact_256_byte_memo_boundary_and_matches_token_v1() {
+        let dir = tempfile::tempdir().unwrap();
+        let fed_id = [0x61u8; 32];
+        let server = CountingTcpServer::start(None);
+        let mut wallet = seed_joined_wallet_with_note(dir.path(), fed_id, server.base_url());
+
+        // Exact 256-byte ASCII memo passes upfront validation (reaches network sync).
+        let exact_ascii = "m".repeat(MAX_MEMO_LEN);
+        assert_eq!(exact_ascii.len(), MAX_MEMO_LEN);
+        assert!(wallet
+            .validate_send_token_fields(&fed_id, 10_000, &exact_ascii)
+            .is_ok());
+        let err = wallet
+            .send(&fed_id, 10_000, &exact_ascii)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, WalletError::Transport(_)),
+            "expected Transport after passing memo validation, got {err}"
+        );
+        assert!(
+            server.hits() > 0,
+            "exact 256-byte memo must pass validation and proceed to sync"
+        );
+
+        // Exact 256-byte multibyte UTF-8 memo (64 x 4-byte emoji = 256 UTF-8 bytes) also passes.
+        let exact_utf8 = "🎉".repeat(64);
+        assert_eq!(exact_utf8.chars().count(), 64);
+        assert_eq!(exact_utf8.len(), MAX_MEMO_LEN);
+        assert!(wallet
+            .validate_send_token_fields(&fed_id, 10_000, &exact_utf8)
+            .is_ok());
+
+        // On an unjoined federation, exact 256-byte memo passes validation and fails with UnknownFederation.
+        let err = wallet
+            .send(&[0x99u8; 32], 10_000, &exact_ascii)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::UnknownFederation(_)), "{err}");
+    }
+
+    #[tokio::test]
+    async fn send_rejects_257_byte_ascii_memo_before_counter_wal_or_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let fed_id = [0x62u8; 32];
+        let server = CountingTcpServer::start(None);
+        let mut wallet = seed_joined_wallet_with_note(dir.path(), fed_id, server.base_url());
+
+        let oversized = "m".repeat(MAX_MEMO_LEN + 1);
+        assert_eq!(oversized.len(), 257);
+
+        let err = wallet.send(&fed_id, 10_000, &oversized).await.unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("257"), "{err}");
+        assert!(err.to_string().contains("256"), "{err}");
+        assert_no_send_side_effects(&wallet, dir.path(), &fed_id, &server);
+
+        let p2pk = LockDescriptor::P2pk(scruple_cash_core::P2pkLock {
+            receiver_pk: wallet.sqisign_pubkey(),
+            locktime: 0,
+            refund_pk: [0u8; PK_LEN],
+        });
+        let err = wallet
+            .send_with_lock(&fed_id, 10_000, &oversized, Some(p2pk))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert_no_send_side_effects(&wallet, dir.path(), &fed_id, &server);
+    }
+
+    #[tokio::test]
+    async fn send_rejects_multibyte_utf8_memo_under_256_chars_but_over_256_bytes() {
+        let dir = tempfile::tempdir().unwrap();
+        let fed_id = [0x63u8; 32];
+        let server = CountingTcpServer::start(None);
+        let mut wallet = seed_joined_wallet_with_note(dir.path(), fed_id, server.base_url());
+
+        // 65 four-byte emoji = 65 chars (< 256) but 260 UTF-8 bytes (> 256).
+        let emoji_memo = "🎉".repeat(65);
+        assert_eq!(emoji_memo.chars().count(), 65);
+        assert_eq!(emoji_memo.len(), 260);
+        let err = wallet.send(&fed_id, 10_000, &emoji_memo).await.unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("260"), "{err}");
+        assert_no_send_side_effects(&wallet, dir.path(), &fed_id, &server);
+
+        // 255 ASCII bytes + one 2-byte char = 256 chars (== 256) but 257 UTF-8 bytes (> 256).
+        let mixed_memo = format!("{}é", "a".repeat(255));
+        assert_eq!(mixed_memo.chars().count(), 256);
+        assert_eq!(mixed_memo.len(), 257);
+        let err = wallet.send(&fed_id, 10_000, &mixed_memo).await.unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("257"), "{err}");
+        assert_no_send_side_effects(&wallet, dir.path(), &fed_id, &server);
+    }
+
+    #[tokio::test]
+    async fn send_and_htlc_reject_oversized_gateway_url_before_counter_wal_or_network() {
+        let dir = tempfile::tempdir().unwrap();
+        let fed_id = [0x64u8; 32];
+        let server = CountingTcpServer::start(None);
+        let base = server.base_url();
+
+        // Exact 256-byte gateway URL passes validation.
+        let exact_url = format!("{base}/{}", "u".repeat(MAX_URL_LEN - base.len() - 1));
+        assert_eq!(exact_url.len(), MAX_URL_LEN);
+        let wallet_ok = seed_joined_wallet_with_note(dir.path(), fed_id, exact_url);
+        assert!(wallet_ok
+            .validate_send_token_fields(&fed_id, 10_000, "")
+            .is_ok());
+
+        // 257-byte gateway URL is rejected upfront across send, send_with_lock, and htlc_create_note.
+        let dir_bad = tempfile::tempdir().unwrap();
+        let bad_url = format!("{base}/{}", "u".repeat(MAX_URL_LEN - base.len()));
+        assert_eq!(bad_url.len(), MAX_URL_LEN + 1);
+        let mut wallet = seed_joined_wallet_with_note(dir_bad.path(), fed_id, bad_url);
+
+        let err = wallet.send(&fed_id, 10_000, "").await.unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("257"), "{err}");
+        assert_no_send_side_effects(&wallet, dir_bad.path(), &fed_id, &server);
+
+        let p2pk = LockDescriptor::P2pk(scruple_cash_core::P2pkLock {
+            receiver_pk: wallet.sqisign_pubkey(),
+            locktime: 0,
+            refund_pk: [0u8; PK_LEN],
+        });
+        let err = wallet
+            .send_with_lock(&fed_id, 10_000, "", Some(p2pk))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert_no_send_side_effects(&wallet, dir_bad.path(), &fed_id, &server);
+
+        let err = wallet
+            .htlc_create_note(
+                &fed_id,
+                10_000,
+                [0x11u8; 32],
+                wallet.sqisign_pubkey(),
+                600,
+                "",
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert_no_send_side_effects(&wallet, dir_bad.path(), &fed_id, &server);
+    }
+
+    #[tokio::test]
+    async fn htlc_create_note_rejects_oversized_memo_upfront_before_sync() {
+        let dir = tempfile::tempdir().unwrap();
+        let fed_id = [0x65u8; 32];
+        let server = CountingTcpServer::start(None);
+        let mut wallet = seed_joined_wallet_with_note(dir.path(), fed_id, server.base_url());
+        let receiver_pk = wallet.sqisign_pubkey();
+
+        // 257-byte ASCII memo rejected before sync_notes_and_federation.
+        let oversized_ascii = "h".repeat(MAX_MEMO_LEN + 1);
+        let err = wallet
+            .htlc_create_note(
+                &fed_id,
+                10_000,
+                [0x22u8; 32],
+                receiver_pk,
+                600,
+                &oversized_ascii,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("257"), "{err}");
+        assert_no_send_side_effects(&wallet, dir.path(), &fed_id, &server);
+
+        // 86 three-byte CJK chars = 86 chars (< 256) but 258 UTF-8 bytes (> 256).
+        let oversized_utf8 = "中".repeat(86);
+        assert_eq!(oversized_utf8.chars().count(), 86);
+        assert_eq!(oversized_utf8.len(), 258);
+        let err = wallet
+            .htlc_create_note(
+                &fed_id,
+                10_000,
+                [0x22u8; 32],
+                receiver_pk,
+                600,
+                &oversized_utf8,
+            )
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidArgument(_)), "{err}");
+        assert!(err.to_string().contains("258"), "{err}");
+        assert_no_send_side_effects(&wallet, dir.path(), &fed_id, &server);
+
+        // Exact 256-byte memo passes upfront validation and reaches network sync.
+        let exact_memo = "h".repeat(MAX_MEMO_LEN);
+        let err = wallet
+            .htlc_create_note(&fed_id, 10_000, [0x22u8; 32], receiver_pk, 600, &exact_memo)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::Transport(_)), "{err}");
+        assert!(server.hits() > 0);
+    }
+
+    #[tokio::test]
+    async fn join_federation_rejects_oversized_guardian_url() {
+        use fips204::traits::SerDes;
+
+        // Direct boundary check on helper: 256 bytes accepted, 257 bytes rejected.
+        let exact = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN - 20));
+        assert_eq!(exact.len(), MAX_URL_LEN);
+        assert!(validate_guardian_url_lengths(&[exact]).is_ok());
+
+        let too_long = format!("https://example.com/{}", "a".repeat(MAX_URL_LEN - 19));
+        assert_eq!(too_long.len(), MAX_URL_LEN + 1);
+        let err = validate_guardian_url_lengths(&[too_long]).unwrap_err();
+        assert!(matches!(err, WalletError::InvalidFederation(_)), "{err}");
+
+        // End-to-end join_federation check against a mock 1-of-1 `/v1/info` with a 257-byte URL.
+        let (mldsa_pk, _mldsa_sk) = fips204::ml_dsa_65::try_keygen().unwrap();
+        let (cold_pk, _) = derive_multisig_keypair(&[0x11u8; 64], 0, 0);
+        let (hot_pk, _) = derive_multisig_keypair(&[0x11u8; 64], 1, 0);
+        let guardian = scruple_cash_core::GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: "http://127.0.0.1:3338".into(),
+            mldsa65_pk: mldsa_pk.into_bytes().to_vec(),
+            cold_master_pk: cold_pk,
+            hot_master_pk: hot_pk,
+        };
+        let fed_id = scruple_cash_core::compute_federation_id(
+            1,
+            1,
+            SUITE_PQ_STARK_BLAKE3,
+            std::slice::from_ref(&guardian),
+        )
+        .unwrap();
+        let info = FederationInfo {
+            federation_id: fed_id,
+            network: Network::Devnet,
+            suite_id: SUITE_PQ_STARK_BLAKE3,
+            status: scruple_cash_core::FederationStatus::Active,
+            migration_target_fed_id: None,
+            migration_deadline_unix: None,
+            custody: scruple_cash_core::CustodyConfig {
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                guardians: vec![guardian],
+                cold_vault_addrs: Vec::new(),
+                hot_pool_addrs: Vec::new(),
+                hot_pool_cap_grains: 0,
+                hot_hourly_rate_limit_grains: 0,
+                hot_daily_rate_limit_grains: 0,
+                hot_refill_threshold_grains: 0,
+            },
+            trees: scruple_cash_core::TreesInfo {
+                active_tree_id: 0,
+                retired_trees: Vec::new(),
+            },
+            fees: scruple_cash_core::FeePolicy {
+                swap_fee_grains: 1,
+                min_melt_fee_reserve_grains: 1_000,
+            },
+            limits: scruple_cash_core::MintLimits {
+                min_mint_grains: 1_000,
+                max_mint_grains: 100_000_000,
+                min_melt_grains: 1_000,
+                max_melt_grains: 100_000_000,
+                max_stark_proof_bytes: 65_536,
+                max_total_deposits_grains: None,
+            },
+            l1_policy: scruple_cash_core::L1Policy {
+                standard_confirmations: 1,
+                fast_confirmations: None,
+                fast_mint_max_grains: 0,
+                melt_batch_interval_secs: 60,
+                melt_timeout_secs: 3600,
+                late_deposit_monitor_secs: 3600,
+            },
+            epoch_id: 1,
+            epoch_timestamp: 1_800_000_000,
+            bft_epoch_seq: Some(0),
+        };
+        let body = serde_json::to_string(&info).unwrap();
+        let http_resp = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+            body.len(),
+            body
+        );
+        let server = CountingTcpServer::start(Some(http_resp));
+        let base = server.base_url();
+        let oversized_url = format!("{base}/{}", "g".repeat(MAX_URL_LEN - base.len()));
+        assert_eq!(oversized_url.len(), MAX_URL_LEN + 1);
+
+        let dir = tempfile::tempdir().unwrap();
+        let (mut wallet, _) = Wallet::init(dir.path(), Network::Devnet, None, None).unwrap();
+        let err = wallet
+            .join_federation(std::slice::from_ref(&oversized_url), None)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, WalletError::InvalidFederation(_)), "{err}");
+        assert!(err.to_string().contains("257"), "{err}");
+        assert!(wallet.data().federations.is_empty());
+        let reopened = Wallet::open(dir.path(), Network::Devnet, None).unwrap();
+        assert!(reopened.data().federations.is_empty());
     }
 }
