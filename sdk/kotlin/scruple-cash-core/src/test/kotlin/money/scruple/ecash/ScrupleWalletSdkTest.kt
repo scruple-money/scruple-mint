@@ -1,7 +1,17 @@
 package money.scruple.ecash
 
+import java.io.File
 import java.nio.file.Files
 import kotlinx.coroutines.test.runTest
+import money.scruple.ecash.ffi.FfiConverterTypeFfiRestoreSummary
+import money.scruple.ecash.ffi.FfiConverterTypeFfiSendResult
+import money.scruple.ecash.ffi.FfiNetwork
+import money.scruple.ecash.ffi.FfiRestoreSummary
+import money.scruple.ecash.ffi.FfiSendResult
+import money.scruple.ecash.ffi.FfiSentTokenState
+import money.scruple.ecash.ffi.FfiSwapReceipt
+import money.scruple.ecash.ffi.FfiWalletException
+import money.scruple.ecash.ffi.openWallet
 import kotlin.test.Test
 import kotlin.test.assertEquals
 import kotlin.test.assertFailsWith
@@ -152,6 +162,343 @@ class ScrupleWalletSdkTest {
             } finally {
                 clonedDir.deleteRecursively()
             }
+        } finally {
+            walletDir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pr30SentTokenFfiWireRoundTrip() = runTest {
+        val walletDir = Files.createTempDirectory("scruple-kotlin-pr30-wire-test").toFile()
+        try {
+            val mnemonic = ScrupleMnemonic.generate()
+            val fedId = "11".repeat(32)
+            val otherFedId = "22".repeat(32)
+            val zeroHash = "00".repeat(32)
+            val lockHash = "33".repeat(32)
+
+            File(walletDir, "wallet.json").writeText(
+                """
+                {
+                  "format": "plain",
+                  "data": {
+                    "version": 1,
+                    "network": "devnet",
+                    "mnemonic": "$mnemonic",
+                    "default_soft_balance_cap_grains": 10000000000,
+                    "counters": { "next_counters": {} },
+                    "send_counters": { "next_counters": {} },
+                    "federations": {
+                      "$fedId": {
+                        "info": {
+                          "federation_id": "$fedId",
+                          "network": "devnet",
+                          "suite_id": 1,
+                          "status": "ACTIVE",
+                          "migration_target_fed_id": null,
+                          "migration_deadline_unix": null,
+                          "custody": {
+                            "mode": "single_node_dev",
+                            "threshold": 1,
+                            "guardians_total": 1,
+                            "guardians": [],
+                            "cold_vault_addrs": [],
+                            "hot_pool_addrs": [],
+                            "hot_pool_cap_grains": 0,
+                            "hot_hourly_rate_limit_grains": 0,
+                            "hot_daily_rate_limit_grains": 0,
+                            "hot_refill_threshold_grains": 0
+                          },
+                          "trees": {
+                            "active_tree_id": 1,
+                            "retired_trees": [
+                              {
+                                "tree_id": 0,
+                                "final_root": "${"aa".repeat(32)}",
+                                "leaf_count": 16,
+                                "retired_at_epoch": 10,
+                                "sunset_unix": 1800000000
+                              }
+                            ]
+                          },
+                          "fees": {
+                            "swap_fee_grains": 100,
+                            "min_melt_fee_reserve_grains": 5000
+                          },
+                          "limits": {
+                            "min_mint_grains": 5000,
+                            "max_mint_grains": 1000000000,
+                            "min_melt_grains": 5000,
+                            "max_melt_grains": 1000000000,
+                            "max_stark_proof_bytes": 524288
+                          },
+                          "l1_policy": {
+                            "standard_confirmations": 6,
+                            "fast_confirmations": null,
+                            "fast_mint_max_grains": 0,
+                            "melt_batch_interval_secs": 300,
+                            "melt_timeout_secs": 3600,
+                            "late_deposit_monitor_secs": 86400
+                          },
+                          "epoch_id": 42,
+                          "epoch_timestamp": 1700000000
+                        },
+                        "guardian_urls": ["https://g1.devnet.example"],
+                        "soft_balance_cap_grains": 500000000,
+                        "cached_subtrees": {},
+                        "last_attested_epoch_id": 42,
+                        "last_attested_epoch_timestamp": 1700000000
+                      }
+                    },
+                    "notes": [
+                      {
+                        "id": "note-active",
+                        "fed_id": "$fedId",
+                        "tree_id": 1,
+                        "leaf_index": 3,
+                        "amount": 100000,
+                        "lock_hash": "$lockHash",
+                        "lock_desc": null,
+                        "secret": "${"41".repeat(32)}",
+                        "hd_counter": 0,
+                        "state": { "status": "UNSPENT" }
+                      },
+                      {
+                        "id": "note-retired",
+                        "fed_id": "$fedId",
+                        "tree_id": 0,
+                        "leaf_index": 2,
+                        "amount": 15000,
+                        "lock_hash": "$lockHash",
+                        "lock_desc": null,
+                        "secret": "${"42".repeat(32)}",
+                        "hd_counter": 1,
+                        "state": { "status": "UNSPENT" }
+                      },
+                      {
+                        "id": "note-pending-send",
+                        "fed_id": "$fedId",
+                        "tree_id": 1,
+                        "leaf_index": 4,
+                        "amount": 7000,
+                        "lock_hash": "$lockHash",
+                        "lock_desc": null,
+                        "secret": "${"43".repeat(32)}",
+                        "hd_counter": 2,
+                        "state": { "status": "PENDING_SEND", "request_id": "req-pending-send-1" }
+                      },
+                      {
+                        "id": "note-pending-melt",
+                        "fed_id": "$fedId",
+                        "tree_id": 1,
+                        "leaf_index": 5,
+                        "amount": 9000,
+                        "lock_hash": "$lockHash",
+                        "lock_desc": null,
+                        "secret": "${"44".repeat(32)}",
+                        "hd_counter": 3,
+                        "state": { "status": "PENDING_MELT", "quote_id": "melt-q-1" }
+                      }
+                    ],
+                    "sent_tokens": {
+                      "sent-unclaimed": {
+                        "id": "sent-unclaimed",
+                        "fed_id": "$fedId",
+                        "tree_id": 1,
+                        "leaf_index": 10,
+                        "amount_grains": 25000,
+                        "fee_grains": 100,
+                        "memo": "coffee",
+                        "token": "scashA_unclaimed_fixture",
+                        "nullifier": "${"51".repeat(32)}",
+                        "created_unix": 1700000300,
+                        "state": "UNCLAIMED",
+                        "send_counter": 0,
+                        "has_lock_descriptor": false
+                      },
+                      "sent-claimed": {
+                        "id": "sent-claimed",
+                        "fed_id": "$fedId",
+                        "tree_id": 1,
+                        "leaf_index": 9,
+                        "amount_grains": 10000,
+                        "fee_grains": 100,
+                        "memo": "lunch",
+                        "token": "scashA_claimed_fixture",
+                        "nullifier": "${"52".repeat(32)}",
+                        "created_unix": 1700000200,
+                        "state": "CLAIMED_BY_RECIPIENT",
+                        "send_counter": 1,
+                        "has_lock_descriptor": true
+                      },
+                      "sent-reclaimed": {
+                        "id": "sent-reclaimed",
+                        "fed_id": "$fedId",
+                        "tree_id": 1,
+                        "leaf_index": 8,
+                        "amount_grains": 8000,
+                        "fee_grains": 100,
+                        "memo": "refund",
+                        "token": "scashA_reclaimed_fixture",
+                        "nullifier": "${"53".repeat(32)}",
+                        "created_unix": 1700000100,
+                        "state": "RECLAIMED_BY_SELF",
+                        "send_counter": 2,
+                        "has_lock_descriptor": false
+                      }
+                    },
+                    "pending_sends": {
+                      "req-pending-send-1": {
+                        "request_id": "req-pending-send-1",
+                        "fed_id": "$fedId",
+                        "suite_id": 1,
+                        "gateway_url": "https://g1.devnet.example",
+                        "in_tree_id": 1,
+                        "out_tree_id": 1,
+                        "input_note_ids": ["note-pending-send"],
+                        "input_nullifiers": ["${"61".repeat(32)}"],
+                        "change_counter": null,
+                        "change_amount": 0,
+                        "recipient_secret": "${"62".repeat(32)}",
+                        "recipient_amount": 6900,
+                        "recipient_lock_desc": null,
+                        "out_commitments": ["${"63".repeat(32)}"],
+                        "bind_digest": "$zeroHash",
+                        "recovery_hints": [],
+                        "fee_grains": 100,
+                        "memo": "in-flight",
+                        "recipient_send_counter": 3
+                      }
+                    }
+                  }
+                }
+                """.trimIndent(),
+            )
+
+            // 1. Raw UniFFI RustBuffer round-trip on populated snapshot, balances, and PR #30 methods
+            val ffi = openWallet(walletDir.absolutePath, FfiNetwork.DEVNET, null)
+            try {
+                val snap = ffi.snapshot()
+                assertEquals(115_000UL, snap.totalUnspentGrains)
+                assertEquals(7_000UL, snap.totalPendingSendGrains)
+                assertEquals(25_000UL, snap.totalUnclaimedSentGrains)
+                assertEquals(9_000UL, snap.totalPendingMeltGrains)
+                assertEquals(15_000UL, snap.totalRetiredTreeGrains)
+                assertEquals(1, snap.federations.size)
+                assertEquals(4, snap.notes.size)
+
+                val snapBal = snap.balances.single()
+                assertEquals(fedId, snapBal.federationId)
+                assertEquals(115_000UL, snapBal.unspentGrains)
+                assertEquals(7_000UL, snapBal.pendingSendGrains)
+                assertEquals(25_000UL, snapBal.unclaimedSentGrains)
+                assertEquals(9_000UL, snapBal.pendingMeltGrains)
+                assertEquals(500_000_000UL, snapBal.softBalanceCapGrains)
+                assertEquals(2UL, snapBal.unspentNoteCount)
+                assertEquals(1UL, snapBal.retiredTreeNoteCount)
+                assertEquals(15_000UL, snapBal.retiredTreeGrains)
+                assertEquals(listOf("https://g1.devnet.example"), snapBal.guardianUrls)
+
+                // Verify fields decoded BOTH inside and AFTER sentTokens in FfiWalletSnapshot
+                assertEquals(3, snap.sentTokens.size)
+                assertEquals("sent-unclaimed", snap.sentTokens[0].id)
+                assertEquals(FfiSentTokenState.UNCLAIMED, snap.sentTokens[0].state)
+                assertEquals(25_000UL, snap.sentTokens[0].amountGrains)
+                assertEquals("coffee", snap.sentTokens[0].memo)
+                assertFalse(snap.sentTokens[0].hasLockDescriptor)
+                assertEquals("sent-claimed", snap.sentTokens[1].id)
+                assertEquals(FfiSentTokenState.CLAIMED_BY_RECIPIENT, snap.sentTokens[1].state)
+                assertTrue(snap.sentTokens[1].hasLockDescriptor)
+                assertEquals("sent-reclaimed", snap.sentTokens[2].id)
+                assertEquals(FfiSentTokenState.RECLAIMED_BY_SELF, snap.sentTokens[2].state)
+
+                val pendingSend = snap.pendingSends.single()
+                assertEquals("req-pending-send-1", pendingSend.requestId)
+                assertEquals(6_900UL, pendingSend.recipientAmountGrains)
+                assertEquals("in-flight", pendingSend.memo)
+
+                // Direct balances() call exercises Vec<FfiFederationBalance> RustBuffer layout
+                val directBal = ffi.balances().single()
+                assertEquals(snapBal, directBal)
+
+                // Direct PR #30 FfiWallet methods across JNA boundary
+                assertEquals(snap.sentTokens, ffi.sentTokens(null))
+                assertEquals(snap.sentTokens, ffi.sentTokens(fedId))
+                assertTrue(ffi.sentTokens(otherFedId).isEmpty())
+
+                assertFailsWith<FfiWalletException.InvalidArgument> {
+                    ffi.dismissSentToken("sent-unclaimed")
+                }
+                assertTrue(ffi.dismissSentToken("sent-claimed"))
+                assertFalse(ffi.dismissSentToken("nonexistent-sent-id"))
+                assertEquals(listOf("sent-unclaimed", "sent-reclaimed"), ffi.sentTokens(null).map { it.id })
+
+                assertFailsWith<FfiWalletException.InvalidArgument> {
+                    ffi.reclaimSentToken("nonexistent-sent-id")
+                }
+                assertFailsWith<FfiWalletException.InvalidArgument> {
+                    ffi.syncSentTokenStates("not-valid-hex")
+                }
+            } finally {
+                ffi.close()
+            }
+
+            // 2. High-level ScrupleWallet API compiles and reads populated wallet without corruption
+            val wallet = ScrupleWallet.open(walletDir = walletDir, network = ScrupleNetwork.DEVNET)
+            try {
+                assertEquals(115_000.grains, wallet.state.value.totalUnspent)
+                assertEquals(7_000.grains, wallet.state.value.totalPendingSend)
+                assertEquals(9_000.grains, wallet.state.value.totalPendingMelt)
+                assertEquals(15_000.grains, wallet.state.value.totalRetiredTree)
+                assertEquals(115_000.grains, wallet.balance(fedId))
+                val bal = wallet.balances().single()
+                assertEquals(115_000.grains, bal.unspent)
+                assertEquals(9_000.grains, bal.pendingMelt)
+                assertEquals(500_000_000.grains, bal.softBalanceCap)
+                assertEquals(2L, bal.unspentNoteCount)
+                assertEquals(1L, bal.retiredTreeNoteCount)
+                assertEquals(15_000.grains, bal.retiredTreeBalance)
+            } finally {
+                wallet.close()
+            }
+
+            // 3. Wire-buffer round-trip checks for FfiSendResult and FfiRestoreSummary PR #30 fields
+            val sendResult = FfiSendResult(
+                sentId = "sent-123",
+                token = "scashA_example_token",
+                amountGrains = 25_000UL,
+                feeGrains = 100UL,
+                changeGrains = 74_900UL,
+                swap = FfiSwapReceipt(
+                    requestId = "req-123",
+                    outTreeId = 1U,
+                    leafIndices = listOf(10U, 11U),
+                    newRootHex = "bb".repeat(32),
+                    epochId = 43UL,
+                    epochTimestamp = 1_700_000_400UL,
+                ),
+            )
+            val sendBuf = FfiConverterTypeFfiSendResult.lower(sendResult)
+            val liftedSend = FfiConverterTypeFfiSendResult.lift(sendBuf)
+            assertEquals(sendResult, liftedSend)
+            assertEquals("scashA_example_token", liftedSend.toDomain().token)
+            assertEquals(25_000.grains, liftedSend.toDomain().amount)
+
+            val restoreSummary = FfiRestoreSummary(
+                federationId = fedId,
+                treesScanned = listOf(0U, 1U),
+                totalHintsFound = 5UL,
+                unspentNotesRestored = 2UL,
+                restoredBalanceGrains = 115_000UL,
+                unclaimedSentTokensRestored = 1UL,
+                unclaimedSentGrains = 25_000UL,
+                nextCounters = mapOf(0U to 18U, 1U to 20U),
+            )
+            val restoreBuf = FfiConverterTypeFfiRestoreSummary.lower(restoreSummary)
+            val liftedRestore = FfiConverterTypeFfiRestoreSummary.lift(restoreBuf)
+            assertEquals(restoreSummary, liftedRestore)
+            assertEquals(115_000.grains, liftedRestore.toDomain().restoredBalance)
+            assertEquals(mapOf(0 to 18L, 1 to 20L), liftedRestore.toDomain().nextCounters)
         } finally {
             walletDir.deleteRecursively()
         }

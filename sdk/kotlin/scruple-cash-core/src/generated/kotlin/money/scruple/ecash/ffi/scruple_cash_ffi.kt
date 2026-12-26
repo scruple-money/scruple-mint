@@ -811,6 +811,14 @@ internal interface UniffiForeignFutureCompleteVoid : com.sun.jna.Callback {
 
 
 
+
+
+
+
+
+
+
+
 // For large crates we prevent `MethodTooLargeException` (see #2340)
 // N.B. the name of the extension is very misleading, since it is 
 // rather `InterfaceTooLargeException`, caused by too many methods 
@@ -862,6 +870,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balance_for_federation(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_htlc_claim(
@@ -894,6 +904,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_poll_mint_quote(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_receive(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_reclaim_sent_token(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_recover_pending(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_restore_federation(
@@ -906,6 +918,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk_with_context(
 ): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sent_tokens(
+): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_snapshot(
@@ -915,6 +929,8 @@ fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sqisign_pubkey_hex(
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_federation(
 ): Short
 fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_note_states(
+): Short
+fun uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_sent_token_states(
 ): Short
 fun ffi_scruple_cash_ffi_uniffi_contract_version(
 ): Int
@@ -975,6 +991,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balance_for_federation(`ptr`: Po
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_balances(`ptr`: Pointer,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_dismiss_sent_token(`ptr`: Pointer,`sentId`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_execute_pending_melt(`ptr`: Pointer,`quoteId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_htlc_claim(`ptr`: Pointer,`token`: RustBuffer.ByValue,`preimageHex`: RustBuffer.ByValue,
@@ -1007,6 +1025,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_poll_mint_quote(`ptr`: Pointer,`
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_receive(`ptr`: Pointer,`token`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_reclaim_sent_token(`ptr`: Pointer,`sentId`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_recover_pending(`ptr`: Pointer,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_restore_federation(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`gapLimit`: RustBuffer.ByValue,
@@ -1019,6 +1039,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_send_p2pk(`ptr`: Pointer,`federa
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_send_p2pk_with_context(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`amountGrains`: Long,`receiverPkHex`: RustBuffer.ByValue,`locktimeOffsetSecs`: RustBuffer.ByValue,`memo`: RustBuffer.ByValue,`contextHashHex`: RustBuffer.ByValue,`saltHex`: RustBuffer.ByValue,
 ): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sent_tokens(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
+): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_set_soft_balance_cap(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,`capGrains`: Long,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_snapshot(`ptr`: Pointer,
@@ -1028,6 +1050,8 @@ fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sqisign_pubkey_hex(`ptr`: Pointe
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_federation(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_note_states(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
+): Long
+fun uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_sent_token_states(`ptr`: Pointer,`federationId`: RustBuffer.ByValue,
 ): Long
 fun uniffi_scruple_cash_ffi_fn_func_blake3_hash_hex(`data`: RustBuffer.ByValue,uniffi_out_err: UniffiRustCallStatus, 
 ): RustBuffer.ByValue
@@ -1239,6 +1263,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_balances() != 25623.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_dismiss_sent_token() != 58343.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_execute_pending_melt() != 51702.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1287,6 +1314,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_receive() != 25391.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_reclaim_sent_token() != 31199.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_recover_pending() != 40248.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1305,6 +1335,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_send_p2pk_with_context() != 8341.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sent_tokens() != 3740.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_set_soft_balance_cap() != 62033.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
@@ -1318,6 +1351,9 @@ private fun uniffiCheckApiChecksums(lib: IntegrityCheckingUniffiLib) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
     if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_note_states() != 50046.toShort()) {
+        throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
+    }
+    if (lib.uniffi_scruple_cash_ffi_checksum_method_ffiwallet_sync_sent_token_states() != 53004.toShort()) {
         throw RuntimeException("UniFFI API checksum mismatch: try cleaning and rebuilding your project")
     }
 }
@@ -1814,6 +1850,12 @@ public interface FfiWalletInterface {
     suspend fun `balances`(): List<FfiFederationBalance>
     
     /**
+     * Dismiss a terminal (`ClaimedByRecipient` / `ReclaimedBySelf`) sent token record from local
+     * history. Refuses to delete `Unclaimed` tokens.
+     */
+    suspend fun `dismissSentToken`(`sentId`: kotlin.String): kotlin.Boolean
+    
+    /**
      * Execute/retry an unsubmitted write-ahead pending melt by its `quote_id`.
      */
     suspend fun `executePendingMelt`(`quoteId`: kotlin.String): FfiMeltSubmission
@@ -1903,6 +1945,11 @@ public interface FfiWalletInterface {
     suspend fun `receive`(`token`: kotlin.String): FfiReceiveResult
     
     /**
+     * Reclaim an `Unclaimed` outgoing bearer sent token back into this wallet's balance.
+     */
+    suspend fun `reclaimSentToken`(`sentId`: kotlin.String): FfiReceiveResult
+    
+    /**
      * Resume all interrupted sends, receives, mints, and melts persisted on disk.
      */
     suspend fun `recoverPending`(): FfiRecoverySummary
@@ -1938,6 +1985,11 @@ public interface FfiWalletInterface {
     suspend fun `sendP2pkWithContext`(`federationId`: kotlin.String, `amountGrains`: kotlin.ULong, `receiverPkHex`: kotlin.String, `locktimeOffsetSecs`: kotlin.ULong?, `memo`: kotlin.String, `contextHashHex`: kotlin.String, `saltHex`: kotlin.String): FfiSendResult
     
     /**
+     * Return persisted outgoing sent tokens (optionally filtered to one federation), newest first.
+     */
+    suspend fun `sentTokens`(`federationId`: kotlin.String?): List<FfiSentToken>
+    
+    /**
      * Update the configurable per-federation soft balance cap (in grains).
      */
     suspend fun `setSoftBalanceCap`(`federationId`: kotlin.String, `capGrains`: kotlin.ULong)
@@ -1962,6 +2014,12 @@ public interface FfiWalletInterface {
      * Returns the number of local notes whose state changed.
      */
     suspend fun `syncNoteStates`(`federationId`: kotlin.String): kotlin.ULong
+    
+    /**
+     * Quorum-check all `Unclaimed` outgoing sent tokens on `federation_id` and return the count
+     * of records whose state transitioned.
+     */
+    suspend fun `syncSentTokenStates`(`federationId`: kotlin.String): kotlin.ULong
     
     companion object
 }
@@ -2119,6 +2177,31 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
         { FfiConverterSequenceTypeFfiFederationBalance.lift(it) },
         // Error FFI converter
         UniffiNullRustCallStatusErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Dismiss a terminal (`ClaimedByRecipient` / `ReclaimedBySelf`) sent token record from local
+     * history. Refuses to delete `Unclaimed` tokens.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `dismissSentToken`(`sentId`: kotlin.String) : kotlin.Boolean {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_dismiss_sent_token(
+                thisPtr,
+                FfiConverterString.lower(`sentId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_i8(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_i8(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_i8(future) },
+        // lift function
+        { FfiConverterBoolean.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
     )
     }
 
@@ -2507,6 +2590,30 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
+     * Reclaim an `Unclaimed` outgoing bearer sent token back into this wallet's balance.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `reclaimSentToken`(`sentId`: kotlin.String) : FfiReceiveResult {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_reclaim_sent_token(
+                thisPtr,
+                FfiConverterString.lower(`sentId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterTypeFfiReceiveResult.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Resume all interrupted sends, receives, mints, and melts persisted on disk.
      */
     @Throws(FfiWalletException::class)
@@ -2656,6 +2763,30 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
 
     
     /**
+     * Return persisted outgoing sent tokens (optionally filtered to one federation), newest first.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `sentTokens`(`federationId`: kotlin.String?) : List<FfiSentToken> {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_sent_tokens(
+                thisPtr,
+                FfiConverterOptionalString.lower(`federationId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_rust_buffer(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_rust_buffer(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_rust_buffer(future) },
+        // lift function
+        { FfiConverterSequenceTypeFfiSentToken.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
      * Update the configurable per-federation soft balance cap (in grains).
      */
     @Throws(FfiWalletException::class)
@@ -2752,6 +2883,31 @@ open class FfiWallet: Disposable, AutoCloseable, FfiWalletInterface
         return uniffiRustCallAsync(
         callWithPointer { thisPtr ->
             UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_note_states(
+                thisPtr,
+                FfiConverterString.lower(`federationId`),
+            )
+        },
+        { future, callback, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_poll_u64(future, callback, continuation) },
+        { future, continuation -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_complete_u64(future, continuation) },
+        { future -> UniffiLib.INSTANCE.ffi_scruple_cash_ffi_rust_future_free_u64(future) },
+        // lift function
+        { FfiConverterULong.lift(it) },
+        // Error FFI converter
+        FfiWalletException.ErrorHandler,
+    )
+    }
+
+    
+    /**
+     * Quorum-check all `Unclaimed` outgoing sent tokens on `federation_id` and return the count
+     * of records whose state transitioned.
+     */
+    @Throws(FfiWalletException::class)
+    @Suppress("ASSIGNED_BUT_NEVER_ACCESSED_VARIABLE")
+    override suspend fun `syncSentTokenStates`(`federationId`: kotlin.String) : kotlin.ULong {
+        return uniffiRustCallAsync(
+        callWithPointer { thisPtr ->
+            UniffiLib.INSTANCE.uniffi_scruple_cash_ffi_fn_method_ffiwallet_sync_sent_token_states(
                 thisPtr,
                 FfiConverterString.lower(`federationId`),
             )
@@ -2894,6 +3050,7 @@ data class FfiFederationBalance (
     val `network`: FfiNetwork, 
     val `unspentGrains`: kotlin.ULong, 
     val `pendingSendGrains`: kotlin.ULong, 
+    val `unclaimedSentGrains`: kotlin.ULong, 
     val `pendingMeltGrains`: kotlin.ULong, 
     val `softBalanceCapGrains`: kotlin.ULong, 
     val `unspentNoteCount`: kotlin.ULong, 
@@ -2920,6 +3077,7 @@ public object FfiConverterTypeFfiFederationBalance: FfiConverterRustBuffer<FfiFe
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterSequenceString.read(buf),
         )
     }
@@ -2929,6 +3087,7 @@ public object FfiConverterTypeFfiFederationBalance: FfiConverterRustBuffer<FfiFe
             FfiConverterTypeFfiNetwork.allocationSize(value.`network`) +
             FfiConverterULong.allocationSize(value.`unspentGrains`) +
             FfiConverterULong.allocationSize(value.`pendingSendGrains`) +
+            FfiConverterULong.allocationSize(value.`unclaimedSentGrains`) +
             FfiConverterULong.allocationSize(value.`pendingMeltGrains`) +
             FfiConverterULong.allocationSize(value.`softBalanceCapGrains`) +
             FfiConverterULong.allocationSize(value.`unspentNoteCount`) +
@@ -2942,6 +3101,7 @@ public object FfiConverterTypeFfiFederationBalance: FfiConverterRustBuffer<FfiFe
             FfiConverterTypeFfiNetwork.write(value.`network`, buf)
             FfiConverterULong.write(value.`unspentGrains`, buf)
             FfiConverterULong.write(value.`pendingSendGrains`, buf)
+            FfiConverterULong.write(value.`unclaimedSentGrains`, buf)
             FfiConverterULong.write(value.`pendingMeltGrains`, buf)
             FfiConverterULong.write(value.`softBalanceCapGrains`, buf)
             FfiConverterULong.write(value.`unspentNoteCount`, buf)
@@ -3767,6 +3927,8 @@ data class FfiRestoreSummary (
     val `totalHintsFound`: kotlin.ULong, 
     val `unspentNotesRestored`: kotlin.ULong, 
     val `restoredBalanceGrains`: kotlin.ULong, 
+    val `unclaimedSentTokensRestored`: kotlin.ULong, 
+    val `unclaimedSentGrains`: kotlin.ULong, 
     val `nextCounters`: Map<kotlin.UInt, kotlin.UInt>
 ) {
     
@@ -3784,6 +3946,8 @@ public object FfiConverterTypeFfiRestoreSummary: FfiConverterRustBuffer<FfiResto
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterMapUIntUInt.read(buf),
         )
     }
@@ -3794,6 +3958,8 @@ public object FfiConverterTypeFfiRestoreSummary: FfiConverterRustBuffer<FfiResto
             FfiConverterULong.allocationSize(value.`totalHintsFound`) +
             FfiConverterULong.allocationSize(value.`unspentNotesRestored`) +
             FfiConverterULong.allocationSize(value.`restoredBalanceGrains`) +
+            FfiConverterULong.allocationSize(value.`unclaimedSentTokensRestored`) +
+            FfiConverterULong.allocationSize(value.`unclaimedSentGrains`) +
             FfiConverterMapUIntUInt.allocationSize(value.`nextCounters`)
     )
 
@@ -3803,6 +3969,8 @@ public object FfiConverterTypeFfiRestoreSummary: FfiConverterRustBuffer<FfiResto
             FfiConverterULong.write(value.`totalHintsFound`, buf)
             FfiConverterULong.write(value.`unspentNotesRestored`, buf)
             FfiConverterULong.write(value.`restoredBalanceGrains`, buf)
+            FfiConverterULong.write(value.`unclaimedSentTokensRestored`, buf)
+            FfiConverterULong.write(value.`unclaimedSentGrains`, buf)
             FfiConverterMapUIntUInt.write(value.`nextCounters`, buf)
     }
 }
@@ -3891,6 +4059,7 @@ public object FfiConverterTypeFfiRetiredTreeInfo: FfiConverterRustBuffer<FfiReti
 
 
 data class FfiSendResult (
+    val `sentId`: kotlin.String, 
     val `token`: kotlin.String, 
     val `amountGrains`: kotlin.ULong, 
     val `feeGrains`: kotlin.ULong, 
@@ -3908,6 +4077,7 @@ public object FfiConverterTypeFfiSendResult: FfiConverterRustBuffer<FfiSendResul
     override fun read(buf: ByteBuffer): FfiSendResult {
         return FfiSendResult(
             FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
@@ -3916,6 +4086,7 @@ public object FfiConverterTypeFfiSendResult: FfiConverterRustBuffer<FfiSendResul
     }
 
     override fun allocationSize(value: FfiSendResult) = (
+            FfiConverterString.allocationSize(value.`sentId`) +
             FfiConverterString.allocationSize(value.`token`) +
             FfiConverterULong.allocationSize(value.`amountGrains`) +
             FfiConverterULong.allocationSize(value.`feeGrains`) +
@@ -3924,11 +4095,80 @@ public object FfiConverterTypeFfiSendResult: FfiConverterRustBuffer<FfiSendResul
     )
 
     override fun write(value: FfiSendResult, buf: ByteBuffer) {
+            FfiConverterString.write(value.`sentId`, buf)
             FfiConverterString.write(value.`token`, buf)
             FfiConverterULong.write(value.`amountGrains`, buf)
             FfiConverterULong.write(value.`feeGrains`, buf)
             FfiConverterULong.write(value.`changeGrains`, buf)
             FfiConverterTypeFfiSwapReceipt.write(value.`swap`, buf)
+    }
+}
+
+
+
+data class FfiSentToken (
+    val `id`: kotlin.String, 
+    val `federationId`: kotlin.String, 
+    val `treeId`: kotlin.UInt, 
+    val `leafIndex`: kotlin.UInt, 
+    val `amountGrains`: kotlin.ULong, 
+    val `feeGrains`: kotlin.ULong, 
+    val `memo`: kotlin.String, 
+    val `token`: kotlin.String, 
+    val `createdUnix`: kotlin.ULong, 
+    val `state`: FfiSentTokenState, 
+    val `hasLockDescriptor`: kotlin.Boolean
+) {
+    
+    companion object
+}
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSentToken: FfiConverterRustBuffer<FfiSentToken> {
+    override fun read(buf: ByteBuffer): FfiSentToken {
+        return FfiSentToken(
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterUInt.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterString.read(buf),
+            FfiConverterULong.read(buf),
+            FfiConverterTypeFfiSentTokenState.read(buf),
+            FfiConverterBoolean.read(buf),
+        )
+    }
+
+    override fun allocationSize(value: FfiSentToken) = (
+            FfiConverterString.allocationSize(value.`id`) +
+            FfiConverterString.allocationSize(value.`federationId`) +
+            FfiConverterUInt.allocationSize(value.`treeId`) +
+            FfiConverterUInt.allocationSize(value.`leafIndex`) +
+            FfiConverterULong.allocationSize(value.`amountGrains`) +
+            FfiConverterULong.allocationSize(value.`feeGrains`) +
+            FfiConverterString.allocationSize(value.`memo`) +
+            FfiConverterString.allocationSize(value.`token`) +
+            FfiConverterULong.allocationSize(value.`createdUnix`) +
+            FfiConverterTypeFfiSentTokenState.allocationSize(value.`state`) +
+            FfiConverterBoolean.allocationSize(value.`hasLockDescriptor`)
+    )
+
+    override fun write(value: FfiSentToken, buf: ByteBuffer) {
+            FfiConverterString.write(value.`id`, buf)
+            FfiConverterString.write(value.`federationId`, buf)
+            FfiConverterUInt.write(value.`treeId`, buf)
+            FfiConverterUInt.write(value.`leafIndex`, buf)
+            FfiConverterULong.write(value.`amountGrains`, buf)
+            FfiConverterULong.write(value.`feeGrains`, buf)
+            FfiConverterString.write(value.`memo`, buf)
+            FfiConverterString.write(value.`token`, buf)
+            FfiConverterULong.write(value.`createdUnix`, buf)
+            FfiConverterTypeFfiSentTokenState.write(value.`state`, buf)
+            FfiConverterBoolean.write(value.`hasLockDescriptor`, buf)
     }
 }
 
@@ -4143,11 +4383,13 @@ data class FfiWalletSnapshot (
     val `sqisignPubkeyHex`: kotlin.String, 
     val `totalUnspentGrains`: kotlin.ULong, 
     val `totalPendingSendGrains`: kotlin.ULong, 
+    val `totalUnclaimedSentGrains`: kotlin.ULong, 
     val `totalPendingMeltGrains`: kotlin.ULong, 
     val `totalRetiredTreeGrains`: kotlin.ULong, 
     val `federations`: List<FfiFederationSummary>, 
     val `balances`: List<FfiFederationBalance>, 
     val `notes`: List<FfiWalletNote>, 
+    val `sentTokens`: List<FfiSentToken>, 
     val `pendingMints`: List<FfiMintQuote>, 
     val `pendingSends`: List<FfiPendingSend>, 
     val `pendingReceives`: List<FfiPendingReceive>, 
@@ -4169,9 +4411,11 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
             FfiConverterULong.read(buf),
+            FfiConverterULong.read(buf),
             FfiConverterSequenceTypeFfiFederationSummary.read(buf),
             FfiConverterSequenceTypeFfiFederationBalance.read(buf),
             FfiConverterSequenceTypeFfiWalletNote.read(buf),
+            FfiConverterSequenceTypeFfiSentToken.read(buf),
             FfiConverterSequenceTypeFfiMintQuote.read(buf),
             FfiConverterSequenceTypeFfiPendingSend.read(buf),
             FfiConverterSequenceTypeFfiPendingReceive.read(buf),
@@ -4184,11 +4428,13 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterString.allocationSize(value.`sqisignPubkeyHex`) +
             FfiConverterULong.allocationSize(value.`totalUnspentGrains`) +
             FfiConverterULong.allocationSize(value.`totalPendingSendGrains`) +
+            FfiConverterULong.allocationSize(value.`totalUnclaimedSentGrains`) +
             FfiConverterULong.allocationSize(value.`totalPendingMeltGrains`) +
             FfiConverterULong.allocationSize(value.`totalRetiredTreeGrains`) +
             FfiConverterSequenceTypeFfiFederationSummary.allocationSize(value.`federations`) +
             FfiConverterSequenceTypeFfiFederationBalance.allocationSize(value.`balances`) +
             FfiConverterSequenceTypeFfiWalletNote.allocationSize(value.`notes`) +
+            FfiConverterSequenceTypeFfiSentToken.allocationSize(value.`sentTokens`) +
             FfiConverterSequenceTypeFfiMintQuote.allocationSize(value.`pendingMints`) +
             FfiConverterSequenceTypeFfiPendingSend.allocationSize(value.`pendingSends`) +
             FfiConverterSequenceTypeFfiPendingReceive.allocationSize(value.`pendingReceives`) +
@@ -4200,11 +4446,13 @@ public object FfiConverterTypeFfiWalletSnapshot: FfiConverterRustBuffer<FfiWalle
             FfiConverterString.write(value.`sqisignPubkeyHex`, buf)
             FfiConverterULong.write(value.`totalUnspentGrains`, buf)
             FfiConverterULong.write(value.`totalPendingSendGrains`, buf)
+            FfiConverterULong.write(value.`totalUnclaimedSentGrains`, buf)
             FfiConverterULong.write(value.`totalPendingMeltGrains`, buf)
             FfiConverterULong.write(value.`totalRetiredTreeGrains`, buf)
             FfiConverterSequenceTypeFfiFederationSummary.write(value.`federations`, buf)
             FfiConverterSequenceTypeFfiFederationBalance.write(value.`balances`, buf)
             FfiConverterSequenceTypeFfiWalletNote.write(value.`notes`, buf)
+            FfiConverterSequenceTypeFfiSentToken.write(value.`sentTokens`, buf)
             FfiConverterSequenceTypeFfiMintQuote.write(value.`pendingMints`, buf)
             FfiConverterSequenceTypeFfiPendingSend.write(value.`pendingSends`, buf)
             FfiConverterSequenceTypeFfiPendingReceive.write(value.`pendingReceives`, buf)
@@ -4495,6 +4743,37 @@ public object FfiConverterTypeFfiNoteState : FfiConverterRustBuffer<FfiNoteState
                 Unit
             }
         }.let { /* this makes the `when` an expression, which ensures it is exhaustive */ }
+    }
+}
+
+
+
+
+
+
+enum class FfiSentTokenState {
+    
+    UNCLAIMED,
+    CLAIMED_BY_RECIPIENT,
+    RECLAIMED_BY_SELF;
+    companion object
+}
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterTypeFfiSentTokenState: FfiConverterRustBuffer<FfiSentTokenState> {
+    override fun read(buf: ByteBuffer) = try {
+        FfiSentTokenState.values()[buf.getInt() - 1]
+    } catch (e: IndexOutOfBoundsException) {
+        throw RuntimeException("invalid enum value, something is very wrong!!", e)
+    }
+
+    override fun allocationSize(value: FfiSentTokenState) = 4UL
+
+    override fun write(value: FfiSentTokenState, buf: ByteBuffer) {
+        buf.putInt(value.ordinal + 1)
     }
 }
 
@@ -5462,6 +5741,34 @@ public object FfiConverterSequenceTypeFfiSendResult: FfiConverterRustBuffer<List
         buf.putInt(value.size)
         value.iterator().forEach {
             FfiConverterTypeFfiSendResult.write(it, buf)
+        }
+    }
+}
+
+
+
+
+/**
+ * @suppress
+ */
+public object FfiConverterSequenceTypeFfiSentToken: FfiConverterRustBuffer<List<FfiSentToken>> {
+    override fun read(buf: ByteBuffer): List<FfiSentToken> {
+        val len = buf.getInt()
+        return List<FfiSentToken>(len) {
+            FfiConverterTypeFfiSentToken.read(buf)
+        }
+    }
+
+    override fun allocationSize(value: List<FfiSentToken>): ULong {
+        val sizeForLength = 4UL
+        val sizeForItems = value.map { FfiConverterTypeFfiSentToken.allocationSize(it) }.sum()
+        return sizeForLength + sizeForItems
+    }
+
+    override fun write(value: List<FfiSentToken>, buf: ByteBuffer) {
+        buf.putInt(value.size)
+        value.iterator().forEach {
+            FfiConverterTypeFfiSentToken.write(it, buf)
         }
     }
 }
