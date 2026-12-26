@@ -73,11 +73,7 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
     let federations: Vec<FfiFederationSummary> =
         data.federations.values().map(Into::into).collect();
     let notes: Vec<FfiWalletNote> = data.notes.iter().map(Into::into).collect();
-    let sent_tokens: Vec<FfiSentToken> = wallet
-        .sent_tokens(None)
-        .iter()
-        .map(Into::into)
-        .collect();
+    let sent_tokens: Vec<FfiSentToken> = wallet.sent_tokens(None).iter().map(Into::into).collect();
     let pending_mints: Vec<FfiMintQuote> =
         data.pending_mint_quotes.values().map(Into::into).collect();
     let pending_sends: Vec<FfiPendingSend> = data.pending_sends.values().map(Into::into).collect();

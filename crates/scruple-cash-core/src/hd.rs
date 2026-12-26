@@ -521,7 +521,10 @@ mod tests {
         let send_fed_b = derive_send_note_secret(&master_seed, &fed_b, 0, 0);
 
         assert_eq!(*send_0, *send_0_again);
-        assert_ne!(*send_0, *owned_0, "send secret MUST be domain-separated from owned secret");
+        assert_ne!(
+            *send_0, *owned_0,
+            "send secret MUST be domain-separated from owned secret"
+        );
         assert_ne!(derive_hint_tag(&send_0), derive_hint_tag(&owned_0));
         assert_ne!(*send_0, *send_1);
         assert_ne!(*send_0, *send_tree1);

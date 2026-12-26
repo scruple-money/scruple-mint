@@ -925,7 +925,11 @@ mod tests {
             }
         });
         let store = WalletStore::new(dir.path(), None);
-        fs::write(store.path(), serde_json::to_vec_pretty(&legacy_json).unwrap()).unwrap();
+        fs::write(
+            store.path(),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
 
         let loaded = store.load().unwrap();
         assert_eq!(loaded.mnemonic, mnemonic);

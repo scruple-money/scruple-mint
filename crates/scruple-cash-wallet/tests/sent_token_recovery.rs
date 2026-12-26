@@ -101,7 +101,10 @@ async fn sent_token_outbox_claim_detection_reclaim_dismiss_and_lock_guards() {
         SentTokenState::ReclaimedBySelf
     );
     let double_reclaim_err = alice.reclaim_sent_token(&send2.sent_id).await.unwrap_err();
-    assert!(matches!(double_reclaim_err, WalletError::InvalidArgument(_)));
+    assert!(matches!(
+        double_reclaim_err,
+        WalletError::InvalidArgument(_)
+    ));
     assert!(alice.dismiss_sent_token(&send2.sent_id).unwrap());
     assert!(!alice.dismiss_sent_token(&send2.sent_id).unwrap());
 
@@ -116,7 +119,10 @@ async fn sent_token_outbox_claim_detection_reclaim_dismiss_and_lock_guards() {
         alice.data().sent_tokens[&send3.sent_id].state,
         SentTokenState::ClaimedByRecipient
     );
-    assert_eq!(alice.data().sent_tokens[&send1.sent_id].state, SentTokenState::Unclaimed);
+    assert_eq!(
+        alice.data().sent_tokens[&send1.sent_id].state,
+        SentTokenState::Unclaimed
+    );
     // Second sync is a no-op.
     assert_eq!(alice.sync_sent_token_states(&fed_id).await.unwrap(), 0);
     assert!(alice.dismiss_sent_token(&send3.sent_id).unwrap());
@@ -161,7 +167,14 @@ async fn sent_token_outbox_claim_detection_reclaim_dismiss_and_lock_guards() {
     let preimage = [0x42u8; 32];
     let htlc_digest = compute_htlc_digest(&preimage);
     let (htlc_send, htlc_lock) = alice
-        .htlc_create_note(&fed_id, 25_000, htlc_digest, bob.sqisign_pubkey(), 60, "htlc-outbox")
+        .htlc_create_note(
+            &fed_id,
+            25_000,
+            htlc_digest,
+            bob.sqisign_pubkey(),
+            60,
+            "htlc-outbox",
+        )
         .await
         .unwrap();
     let htlc_rec = &alice.data().sent_tokens[&htlc_send.sent_id];
@@ -172,7 +185,10 @@ async fn sent_token_outbox_claim_detection_reclaim_dismiss_and_lock_guards() {
         .reclaim_sent_token(&htlc_send.sent_id)
         .await
         .unwrap_err();
-    assert!(matches!(locked_reclaim_err, WalletError::InvalidArgument(_)));
+    assert!(matches!(
+        locked_reclaim_err,
+        WalletError::InvalidArgument(_)
+    ));
     assert_eq!(
         alice.data().sent_tokens[&htlc_send.sent_id].state,
         SentTokenState::Unclaimed
@@ -231,12 +247,8 @@ async fn recover_pending_resumes_interrupted_send_and_persists_sent_token() {
     drop(alice);
 
     // Simulate full app restart by reopening wallet from disk.
-    let mut reopened = Wallet::open(
-        alice_dir.path(),
-        Network::Devnet,
-        Some("crash-pass".into()),
-    )
-    .unwrap();
+    let mut reopened =
+        Wallet::open(alice_dir.path(), Network::Devnet, Some("crash-pass".into())).unwrap();
     assert_eq!(reopened.data().pending_sends.len(), 1);
     let pending = reopened.data().pending_sends.values().next().unwrap();
     assert_eq!(pending.recipient_send_counter, Some(0));
@@ -253,12 +265,8 @@ async fn recover_pending_resumes_interrupted_send_and_persists_sent_token() {
     assert_eq!(reopened.balance_for_federation(&fed_id), 149_999);
 
     // Confirm SentTokenRecord was persisted atomically to disk.
-    let mut reopened2 = Wallet::open(
-        alice_dir.path(),
-        Network::Devnet,
-        Some("crash-pass".into()),
-    )
-    .unwrap();
+    let mut reopened2 =
+        Wallet::open(alice_dir.path(), Network::Devnet, Some("crash-pass".into())).unwrap();
     assert!(reopened2.data().pending_sends.is_empty());
     let sent = reopened2
         .data()
@@ -314,13 +322,22 @@ async fn bip39_restore_recovers_change_and_unclaimed_sent_tokens_for_change_and_
 
     // Send A (change > 0): 60,000 grains from 200,000 note -> 139,999 change, send_counter = 0.
     // Leave UNCLAIMED!
-    let send_a = alice.send(&fed_id, 60_000, "unclaimed-with-change").await.unwrap();
+    let send_a = alice
+        .send(&fed_id, 60_000, "unclaimed-with-change")
+        .await
+        .unwrap();
     assert_eq!(send_a.change_grains, 139_999);
-    assert_eq!(alice.data().sent_tokens[&send_a.sent_id].send_counter, Some(0));
+    assert_eq!(
+        alice.data().sent_tokens[&send_a.sent_id].send_counter,
+        Some(0)
+    );
 
     // Send B (change > 0): 20,000 grains -> Bob CLAIMS it! send_counter = 1.
     let send_b = alice.send(&fed_id, 20_000, "claimed-by-bob").await.unwrap();
-    assert_eq!(alice.data().sent_tokens[&send_b.sent_id].send_counter, Some(1));
+    assert_eq!(
+        alice.data().sent_tokens[&send_b.sent_id].send_counter,
+        Some(1)
+    );
     let (bob_b, _) = bob.receive(&send_b.token).await.unwrap();
     assert_eq!(bob_b.amount, 19_999);
 
@@ -328,9 +345,15 @@ async fn bip39_restore_recovers_change_and_unclaimed_sent_tokens_for_change_and_
     // `change_grains == 0` and places the recipient hint at `recovery_hints[0]`! send_counter = 2.
     // Leave UNCLAIMED!
     fund_wallet(&fed, &mut alice, 50_000).await;
-    let send_c = alice.send(&fed_id, 49_999, "unclaimed-exact").await.unwrap();
+    let send_c = alice
+        .send(&fed_id, 49_999, "unclaimed-exact")
+        .await
+        .unwrap();
     assert_eq!(send_c.change_grains, 0);
-    assert_eq!(alice.data().sent_tokens[&send_c.sent_id].send_counter, Some(2));
+    assert_eq!(
+        alice.data().sent_tokens[&send_c.sent_id].send_counter,
+        Some(2)
+    );
 
     // Send D (HTLC locked, unclaimed): send_counter = 3. Must advance send_counters on restore
     // while NOT being imported as an auto-reclaimable bearer token!
@@ -345,7 +368,10 @@ async fn bip39_restore_recovers_change_and_unclaimed_sent_tokens_for_change_and_
         )
         .await
         .unwrap();
-    assert_eq!(alice.data().sent_tokens[&send_d.sent_id].send_counter, Some(3));
+    assert_eq!(
+        alice.data().sent_tokens[&send_d.sent_id].send_counter,
+        Some(3)
+    );
 
     // Remaining spendable balance in Alice's live wallet:
     // 200,000 - 60,001 = 139,999; - 20,001 = 119,998; - 10,001 = 109,997
@@ -367,7 +393,10 @@ async fn bip39_restore_recovers_change_and_unclaimed_sent_tokens_for_change_and_
     assert_eq!(summaries.len(), 1);
     assert_eq!(summaries[0].unspent_notes_restored, 1);
     assert_eq!(summaries[0].restored_balance_grains, expected_live_balance);
-    assert_eq!(restored.balance_for_federation(&fed_id), expected_live_balance);
+    assert_eq!(
+        restored.balance_for_federation(&fed_id),
+        expected_live_balance
+    );
 
     // Both unclaimed bearer sends (Send A = 60,000, Send C = 49,999) MUST be restored into
     // `sent_tokens` (NEVER `notes`!), while claimed Send B and locked Send D are excluded.
@@ -429,7 +458,10 @@ async fn bip39_restore_recovers_change_and_unclaimed_sent_tokens_for_change_and_
     )
     .await
     .unwrap();
-    assert_eq!(summaries2[0].restored_balance_grains, expected_after_reclaim);
+    assert_eq!(
+        summaries2[0].restored_balance_grains,
+        expected_after_reclaim
+    );
     assert_eq!(summaries2[0].unclaimed_sent_tokens_restored, 0);
     assert_eq!(summaries2[0].unclaimed_sent_grains, 0);
     assert!(restored2.sent_tokens(Some(&fed_id)).is_empty());

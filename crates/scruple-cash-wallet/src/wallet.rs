@@ -21,17 +21,16 @@ use scruple_cash_core::{
     compute_mint_claim_digest, compute_note_id, compute_nullifier, compute_spend_digest,
     compute_swap_bind_digest, decrypt_recovery_hint, derive_mint_claim_keypair,
     derive_multisig_keypair, derive_note_secret, derive_send_note_secret, encrypt_recovery_hint,
-    generate_mnemonic_24,
-    mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24, sign_message,
-    CheckStateRequest, CompactNote, CustodyMode, FederationInfo, Hash32, HintTag, HtlcLock,
-    HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest,
-    MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePath, MerkleRootResponse,
-    MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest, MintQuoteState,
-    MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState, P2pkWitness,
-    RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1, TreeState,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT, DUST_FLOOR,
-    MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, PK_LEN, SUITE_PQ_STARK_BLAKE3,
-    TOKEN_VERSION_V1,
+    generate_mnemonic_24, mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24,
+    sign_message, CheckStateRequest, CompactNote, CustodyMode, FederationInfo, Hash32, HintTag,
+    HtlcLock, HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuote,
+    MeltQuoteRequest, MeltRequest, MeltResponse, MeltSpeed, MeltState, MerklePath,
+    MerkleRootResponse, MerkleSubtreeResponse, MintOutputSpec, MintQuote, MintQuoteRequest,
+    MintQuoteState, MintRequest, MintResponse, MonotonicCounterTracker, Network, NullifierState,
+    P2pkWitness, RecoveryHintEnvelope, RestoreRequest, SwapRequest, SwapResponse, TokenV1,
+    TreeState, ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DEFAULT_RESTORE_GAP_LIMIT,
+    DUST_FLOOR, MAX_CHECKSTATE_BATCH, MAX_RESTORE_BATCH, MAX_SWAP_INPUTS, PK_LEN,
+    SUITE_PQ_STARK_BLAKE3, TOKEN_VERSION_V1,
 };
 use scruple_cash_zk::{
     prove_swap_melt, InputNoteWitness, OutputNoteWitness, SwapMeltPublicInputs, SwapMeltWitness,
@@ -1939,10 +1938,8 @@ impl Wallet {
             Some(s) => (Zeroizing::new(s), None),
             None => {
                 let sc = self.data.send_counters.allocate_next(fed_id, out_tree_id)?;
-                let secret =
-                    derive_send_note_secret(&self.master_seed, fed_id, out_tree_id, sc);
-                let recip_hint =
-                    encrypt_recovery_hint(&secret, amount_grains, &recip_lock_hash)?;
+                let secret = derive_send_note_secret(&self.master_seed, fed_id, out_tree_id, sc);
+                let recip_hint = encrypt_recovery_hint(&secret, amount_grains, &recip_lock_hash)?;
                 recovery_hints.push(recip_hint);
                 (secret, Some(sc))
             }
@@ -2368,12 +2365,10 @@ impl Wallet {
         &mut self,
         sent_id: &str,
     ) -> WalletResult<(WalletNote, SwapResponse)> {
-        let rec = self
-            .data
-            .sent_tokens
-            .get(sent_id)
-            .cloned()
-            .ok_or_else(|| WalletError::InvalidArgument(format!("unknown sent token {sent_id}")))?;
+        let rec =
+            self.data.sent_tokens.get(sent_id).cloned().ok_or_else(|| {
+                WalletError::InvalidArgument(format!("unknown sent token {sent_id}"))
+            })?;
 
         match rec.state {
             SentTokenState::Unclaimed => {}
@@ -2423,9 +2418,11 @@ impl Wallet {
                 }
                 Ok((note, swap))
             }
-            Err(err @ WalletError::Api {
-                status: 409 | 410, ..
-            }) => {
+            Err(
+                err @ WalletError::Api {
+                    status: 409 | 410, ..
+                },
+            ) => {
                 if !had_pending_rx {
                     self.data.pending_receives.remove(&pending_rx_key);
                 }
@@ -4723,7 +4720,11 @@ impl Wallet {
             .copied()
             .fold(0u32, u32::saturating_add);
         if restored_claim_floor > 0 {
-            let entry = self.data.mint_claim_counters.entry(fed_hex.clone()).or_insert(0);
+            let entry = self
+                .data
+                .mint_claim_counters
+                .entry(fed_hex.clone())
+                .or_insert(0);
             if *entry < restored_claim_floor {
                 *entry = restored_claim_floor;
             }
