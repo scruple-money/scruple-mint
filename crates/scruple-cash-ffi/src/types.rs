@@ -12,7 +12,7 @@ use scruple_cash_core::{
 use scruple_cash_wallet::{
     FederationBalance, FederationRecord, HtlcInvoice, MeltSubmission, PendingMeltRecord,
     PendingMintQuoteRecord, PendingReceiveRecord, PendingSendRecord, RecoverySummary,
-    RestoreSummary, SendResult, WalletNote, WalletNoteState,
+    RestoreSummary, SendResult, SentTokenRecord, SentTokenState, WalletNote, WalletNoteState,
 };
 
 use crate::error::{FfiResult, FfiWalletError};
@@ -174,6 +174,23 @@ impl From<&WalletNoteState> for FfiNoteState {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum FfiSentTokenState {
+    Unclaimed,
+    ClaimedByRecipient,
+    ReclaimedBySelf,
+}
+
+impl From<SentTokenState> for FfiSentTokenState {
+    fn from(value: SentTokenState) -> Self {
+        match value {
+            SentTokenState::Unclaimed => Self::Unclaimed,
+            SentTokenState::ClaimedByRecipient => Self::ClaimedByRecipient,
+            SentTokenState::ReclaimedBySelf => Self::ReclaimedBySelf,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, uniffi::Enum)]
 pub enum FfiTokenLockInfo {
     Bearer,
@@ -314,6 +331,7 @@ pub struct FfiFederationBalance {
     pub network: FfiNetwork,
     pub unspent_grains: u64,
     pub pending_send_grains: u64,
+    pub unclaimed_sent_grains: u64,
     pub pending_melt_grains: u64,
     pub soft_balance_cap_grains: u64,
     pub unspent_note_count: u64,
@@ -329,6 +347,7 @@ impl From<FederationBalance> for FfiFederationBalance {
             network: b.network.into(),
             unspent_grains: b.unspent_grains,
             pending_send_grains: b.pending_send_grains,
+            unclaimed_sent_grains: b.unclaimed_sent_grains,
             pending_melt_grains: b.pending_melt_grains,
             soft_balance_cap_grains: b.soft_balance_cap_grains,
             unspent_note_count: b.unspent_note_count as u64,
@@ -459,6 +478,7 @@ impl From<&SwapResponse> for FfiSwapReceipt {
 
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct FfiSendResult {
+    pub sent_id: String,
     pub token: String,
     pub amount_grains: u64,
     pub fee_grains: u64,
@@ -469,11 +489,45 @@ pub struct FfiSendResult {
 impl From<SendResult> for FfiSendResult {
     fn from(s: SendResult) -> Self {
         Self {
+            sent_id: s.sent_id,
             token: s.token,
             amount_grains: s.amount_grains,
             fee_grains: s.fee_grains,
             change_grains: s.change_grains,
             swap: (&s.swap).into(),
+        }
+    }
+}
+
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FfiSentToken {
+    pub id: String,
+    pub federation_id: String,
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    pub memo: String,
+    pub token: String,
+    pub created_unix: u64,
+    pub state: FfiSentTokenState,
+    pub has_lock_descriptor: bool,
+}
+
+impl From<&SentTokenRecord> for FfiSentToken {
+    fn from(r: &SentTokenRecord) -> Self {
+        Self {
+            id: r.id.clone(),
+            federation_id: hex::encode(r.fed_id),
+            tree_id: r.tree_id,
+            leaf_index: r.leaf_index,
+            amount_grains: r.amount_grains,
+            fee_grains: r.fee_grains,
+            memo: r.memo.clone(),
+            token: r.token.clone(),
+            created_unix: r.created_unix,
+            state: r.state.into(),
+            has_lock_descriptor: r.has_lock_descriptor,
         }
     }
 }
@@ -661,11 +715,13 @@ pub struct FfiWalletSnapshot {
     pub sqisign_pubkey_hex: String,
     pub total_unspent_grains: u64,
     pub total_pending_send_grains: u64,
+    pub total_unclaimed_sent_grains: u64,
     pub total_pending_melt_grains: u64,
     pub total_retired_tree_grains: u64,
     pub federations: Vec<FfiFederationSummary>,
     pub balances: Vec<FfiFederationBalance>,
     pub notes: Vec<FfiWalletNote>,
+    pub sent_tokens: Vec<FfiSentToken>,
     pub pending_mints: Vec<FfiMintQuote>,
     pub pending_sends: Vec<FfiPendingSend>,
     pub pending_receives: Vec<FfiPendingReceive>,
@@ -704,6 +760,8 @@ pub struct FfiRestoreSummary {
     pub total_hints_found: u64,
     pub unspent_notes_restored: u64,
     pub restored_balance_grains: u64,
+    pub unclaimed_sent_tokens_restored: u64,
+    pub unclaimed_sent_grains: u64,
     pub next_counters: HashMap<u32, u32>,
 }
 
@@ -715,6 +773,8 @@ impl From<RestoreSummary> for FfiRestoreSummary {
             total_hints_found: s.total_hints_found as u64,
             unspent_notes_restored: s.unspent_notes_restored as u64,
             restored_balance_grains: s.restored_balance_grains,
+            unclaimed_sent_tokens_restored: s.unclaimed_sent_tokens_restored as u64,
+            unclaimed_sent_grains: s.unclaimed_sent_grains,
             next_counters: s.next_counters.into_iter().collect(),
         }
     }

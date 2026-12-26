@@ -6,7 +6,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::STANDARD as BASE64_STD;
 use base64::Engine;
@@ -20,7 +20,8 @@ use scruple_cash_core::{
     compute_commitment, compute_htlc_digest, compute_melt_bind_digest_with_refund,
     compute_mint_claim_digest, compute_note_id, compute_nullifier, compute_spend_digest,
     compute_swap_bind_digest, decrypt_recovery_hint, derive_mint_claim_keypair,
-    derive_multisig_keypair, derive_note_secret, encrypt_recovery_hint, generate_mnemonic_24,
+    derive_multisig_keypair, derive_note_secret, derive_send_note_secret, encrypt_recovery_hint,
+    generate_mnemonic_24,
     mnemonic_to_master_seed, parse_bech32m_for_network, parse_mnemonic_24, sign_message,
     CheckStateRequest, CompactNote, CustodyMode, FederationInfo, Hash32, HintTag, HtlcLock,
     HtlcWitness, LockAuthorization, LockDescriptor, LockWitness, MeltQuote, MeltQuoteRequest,
@@ -47,8 +48,8 @@ use crate::error::{WalletError, WalletResult};
 use crate::storage::{
     CompletedReceiveRecord, FederationRecord, HtlcSecretRecord, IssuedMintQuoteRef,
     PendingMeltRecord, PendingMintQuoteRecord, PendingOutputNote, PendingReceiveMode,
-    PendingReceiveRecord, PendingSendRecord, WalletData, WalletNote, WalletNoteState, WalletStore,
-    DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+    PendingReceiveRecord, PendingSendRecord, SentTokenRecord, SentTokenState, WalletData,
+    WalletNote, WalletNoteState, WalletStore, DEFAULT_SOFT_BALANCE_CAP_GRAINS,
 };
 
 /// 1,024-leaf privacy subtree bucket height (`2^10 = 1,024`) per SIP-0002 §6.1 / §8.5.
@@ -92,6 +93,8 @@ pub struct FederationBalance {
     pub network: Network,
     pub unspent_grains: u64,
     pub pending_send_grains: u64,
+    #[serde(default)]
+    pub unclaimed_sent_grains: u64,
     pub pending_melt_grains: u64,
     pub soft_balance_cap_grains: u64,
     pub unspent_note_count: usize,
@@ -103,6 +106,9 @@ pub struct FederationBalance {
 /// Result of a `Wallet::send` operation.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SendResult {
+    /// Persisted `SentTokenRecord::id` in `WalletData::sent_tokens` (equals `swap.request_id`).
+    #[serde(default)]
+    pub sent_id: String,
     pub token: String,
     pub amount_grains: u64,
     pub fee_grains: u64,
@@ -141,6 +147,10 @@ pub struct RestoreSummary {
     pub total_hints_found: usize,
     pub unspent_notes_restored: usize,
     pub restored_balance_grains: u64,
+    #[serde(default)]
+    pub unclaimed_sent_tokens_restored: usize,
+    #[serde(default)]
+    pub unclaimed_sent_grains: u64,
     pub next_counters: BTreeMap<u32, u32>,
 }
 
@@ -164,6 +174,15 @@ struct DerivedHdOutput {
     note_id: Hash32,
     commitment: Hash32,
     recovery_hint: RecoveryHintEnvelope,
+}
+
+struct RestoredHintCandidate {
+    counter: u32,
+    secret: Hash32,
+    leaf_index: u32,
+    amount: u64,
+    lock_hash: Hash32,
+    nullifier: Hash32,
 }
 
 /// High-level multi-federation SIP-0002 post-quantum eCash wallet.
@@ -382,6 +401,7 @@ impl Wallet {
                     .collect();
                 let mut unspent_grains = 0u64;
                 let mut pending_send_grains = 0u64;
+                let mut unclaimed_sent_grains = 0u64;
                 let mut pending_melt_grains = 0u64;
                 let mut unspent_note_count = 0usize;
                 let mut retired_tree_note_count = 0usize;
@@ -408,11 +428,19 @@ impl Wallet {
                         WalletNoteState::Spent => {}
                     }
                 }
+                for st in self.data.sent_tokens.values() {
+                    if st.fed_id == rec.info.federation_id && st.state == SentTokenState::Unclaimed
+                    {
+                        unclaimed_sent_grains =
+                            unclaimed_sent_grains.saturating_add(st.amount_grains);
+                    }
+                }
                 FederationBalance {
                     federation_id: fed_hex.clone(),
                     network: rec.info.network,
                     unspent_grains,
                     pending_send_grains,
+                    unclaimed_sent_grains,
                     pending_melt_grains,
                     soft_balance_cap_grains: rec.soft_balance_cap_grains,
                     unspent_note_count,
@@ -1883,8 +1911,9 @@ impl Wallet {
             input_note_ids.push(n.id.clone());
         }
 
-        // Build outputs: put sender's HD change note FIRST (index 0) so `recovery_hints[0]`
-        // aligns cleanly with `leaf_indices[0]` in `FederationEngine::swap`!
+        // Build outputs: put sender's HD change note FIRST (index 0, if any) and recipient note
+        // next (index 0 if change_grains == 0, index 1 if change_grains > 0) so `recovery_hints`
+        // aligns 1-to-1 with `out_commitments` / `leaf_indices` in `write_indexed_hints_in_wtx`!
         let mut out_commitments = Vec::new();
         let mut recovery_hints = Vec::new();
         let mut change_counter = None;
@@ -1897,17 +1926,28 @@ impl Wallet {
             change_counter = Some(cc);
         }
 
-        // Recipient bearer/locked output note with caller-provided or fresh OS random 32-byte secret.
-        let mut recip_secret = Zeroizing::new([0u8; 32]);
-        match secret_override {
-            Some(s) => recip_secret.copy_from_slice(&s),
-            None => OsRng.fill_bytes(recip_secret.as_mut()),
-        }
-        let recip_note_id = compute_note_id(&recip_secret);
         let recip_lock_hash = lock_descriptor
             .as_ref()
             .map(LockDescriptor::lock_hash)
             .unwrap_or(BEARER_LOCK_HASH);
+
+        // Recipient bearer/locked output note: when no caller-provided `secret_override` is given,
+        // derive deterministically from `DOMAIN_SEND_SECRET` via `send_counters` and attach an
+        // encrypted recovery hint aligned with `recip_cm` so unclaimed outgoing tokens are
+        // recoverable from the 24-word BIP-39 mnemonic with zero mint server changes.
+        let (recip_secret, recipient_send_counter) = match secret_override {
+            Some(s) => (Zeroizing::new(s), None),
+            None => {
+                let sc = self.data.send_counters.allocate_next(fed_id, out_tree_id)?;
+                let secret =
+                    derive_send_note_secret(&self.master_seed, fed_id, out_tree_id, sc);
+                let recip_hint =
+                    encrypt_recovery_hint(&secret, amount_grains, &recip_lock_hash)?;
+                recovery_hints.push(recip_hint);
+                (secret, Some(sc))
+            }
+        };
+        let recip_note_id = compute_note_id(&recip_secret);
         let recip_cm = compute_commitment(
             fed_id,
             out_tree_id,
@@ -1947,6 +1987,7 @@ impl Wallet {
             recovery_hints,
             fee_grains: swap_fee,
             memo: memo.to_string(),
+            recipient_send_counter,
         };
         self.set_notes_state(
             &input_note_ids,
@@ -2137,8 +2178,31 @@ impl Wallet {
                 None
             };
 
-        // All subtree verifications succeeded — now atomically mark inputs Spent, record change,
-        // and remove `PendingSendRecord`.
+        // Build portable `scashA...` token BEFORE mutating any input note state, outbox, or WAL
+        // so encoding failures can never drop `PendingSendRecord` or strand the token.
+        let has_lock_descriptor = rec.recipient_lock_desc.is_some();
+        let token_v1 = TokenV1 {
+            version: TOKEN_VERSION_V1,
+            suite_id: rec.suite_id,
+            fed_id,
+            gateway_url: rec.gateway_url,
+            memo: rec.memo.clone(),
+            notes: vec![CompactNote {
+                tree_id: rec.out_tree_id,
+                leaf_index: recip_leaf,
+                amount: rec.recipient_amount,
+                secret: rec.recipient_secret,
+                lock_desc: rec.recipient_lock_desc,
+            }],
+        };
+        let token = token_v1.encode_string()?;
+        let recip_nullifier =
+            compute_nullifier(&fed_id, rec.out_tree_id, &recip_cm, &rec.recipient_secret);
+        let sent_id = rec.request_id.clone();
+
+        // All subtree verifications and token encoding succeeded — now atomically mark inputs
+        // Spent, record change, persist `SentTokenRecord` into the encrypted outbox, and remove
+        // `PendingSendRecord` in a SINGLE `fsync`ed `self.save()?`.
         self.set_notes_state(&rec.input_note_ids, WalletNoteState::Spent);
         if let Some((cc, change_secret, change_leaf, change_path, change_root)) =
             verified_change_note
@@ -2156,32 +2220,260 @@ impl Wallet {
             );
         }
 
+        let mut existing_terminal_state = None;
+        let dup_keys: Vec<String> = self
+            .data
+            .sent_tokens
+            .iter()
+            .filter(|(k, st)| {
+                k.as_str() != sent_id.as_str()
+                    && st.fed_id == fed_id
+                    && st.tree_id == rec.out_tree_id
+                    && st.leaf_index == recip_leaf
+            })
+            .map(|(k, st)| {
+                if st.state.is_terminal() {
+                    existing_terminal_state = Some(st.state);
+                }
+                k.clone()
+            })
+            .collect();
+        for k in dup_keys {
+            self.data.sent_tokens.remove(&k);
+        }
+        let state = self
+            .data
+            .sent_tokens
+            .get(&sent_id)
+            .filter(|st| st.state.is_terminal())
+            .map(|st| st.state)
+            .or(existing_terminal_state)
+            .unwrap_or(SentTokenState::Unclaimed);
+        let created_unix = current_unix_secs(swap_resp.epoch_timestamp);
+        self.data.sent_tokens.insert(
+            sent_id.clone(),
+            SentTokenRecord {
+                id: sent_id.clone(),
+                fed_id,
+                tree_id: rec.out_tree_id,
+                leaf_index: recip_leaf,
+                amount_grains: rec.recipient_amount,
+                fee_grains: rec.fee_grains,
+                memo: rec.memo,
+                token: token.clone(),
+                nullifier: recip_nullifier,
+                created_unix,
+                state,
+                send_counter: rec.recipient_send_counter,
+                has_lock_descriptor,
+            },
+        );
         self.data.pending_sends.remove(request_id);
         self.save()?;
 
-        let token_v1 = TokenV1 {
-            version: TOKEN_VERSION_V1,
-            suite_id: rec.suite_id,
-            fed_id,
-            gateway_url: rec.gateway_url,
-            memo: rec.memo,
-            notes: vec![CompactNote {
-                tree_id: rec.out_tree_id,
-                leaf_index: recip_leaf,
-                amount: rec.recipient_amount,
-                secret: rec.recipient_secret,
-                lock_desc: rec.recipient_lock_desc,
-            }],
-        };
-        let token = token_v1.encode_string()?;
-
         Ok(SendResult {
+            sent_id,
             token,
             amount_grains: rec.recipient_amount,
             fee_grains: rec.fee_grains,
             change_grains: rec.change_amount,
             swap: swap_resp,
         })
+    }
+
+    // -----------------------------------------------------------------------
+    // Outgoing Sent Token Outbox (Inspection, Claim Sync, Self-Reclaim, Dismiss)
+    // -----------------------------------------------------------------------
+
+    /// Return persisted outgoing sent token records (optionally filtered to one federation),
+    /// sorted newest-first.
+    pub fn sent_tokens(&self, fed_id: Option<&Hash32>) -> Vec<SentTokenRecord> {
+        let mut out: Vec<SentTokenRecord> = self
+            .data
+            .sent_tokens
+            .values()
+            .filter(|r| fed_id.is_none_or(|fid| r.fed_id == *fid))
+            .cloned()
+            .collect();
+        out.sort_by(|a, b| {
+            b.created_unix
+                .cmp(&a.created_unix)
+                .then_with(|| b.tree_id.cmp(&a.tree_id))
+                .then_with(|| b.leaf_index.cmp(&a.leaf_index))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+        out
+    }
+
+    /// Quorum-check all `Unclaimed` outgoing sent tokens on `fed_id` via padded `/v1/checkstate`,
+    /// transitioning `Spent | Pruned` tokens to `ClaimedByRecipient` (or `ReclaimedBySelf` if
+    /// already recorded in `completed_receives`) and saving if any record changed.
+    ///
+    /// Returns the number of sent token records whose state changed.
+    pub async fn sync_sent_token_states(&mut self, fed_id: &Hash32) -> WalletResult<usize> {
+        let mut by_tree: BTreeMap<u32, Vec<(String, Hash32)>> = BTreeMap::new();
+        for (id, rec) in &self.data.sent_tokens {
+            if rec.fed_id == *fed_id && rec.state == SentTokenState::Unclaimed {
+                by_tree
+                    .entry(rec.tree_id)
+                    .or_default()
+                    .push((id.clone(), rec.nullifier));
+            }
+        }
+        if by_tree.is_empty() {
+            return Ok(0);
+        }
+
+        let mut updates: Vec<(String, u32, Hash32, Option<NullifierState>)> = Vec::new();
+        for (tree_id, items) in by_tree {
+            let nfs: Vec<Hash32> = items.iter().map(|(_, nf)| *nf).collect();
+            let states = self.checkstate_quorum_agreed(fed_id, tree_id, &nfs).await?;
+            for ((id, nf), st) in items.into_iter().zip(states) {
+                updates.push((id, tree_id, nf, st));
+            }
+        }
+
+        let mut changed = 0usize;
+        for (id, tree_id, nf, st) in updates {
+            if matches!(st, Some(NullifierState::Spent | NullifierState::Pruned)) {
+                let completed_key = compute_completed_receive_key(fed_id, tree_id, &[nf]);
+                let new_state = if self.data.completed_receives.contains_key(&completed_key) {
+                    SentTokenState::ReclaimedBySelf
+                } else {
+                    SentTokenState::ClaimedByRecipient
+                };
+                if let Some(rec) = self.data.sent_tokens.get_mut(&id) {
+                    if rec.state == SentTokenState::Unclaimed {
+                        rec.state = new_state;
+                        changed += 1;
+                    }
+                }
+            }
+        }
+        if changed > 0 {
+            self.save()?;
+        }
+        Ok(changed)
+    }
+
+    /// Reclaim an `Unclaimed` outgoing bearer sent token back into this wallet's spendable
+    /// balance via mandatory swap-on-receipt (`self.receive(&token)`).
+    ///
+    /// - Rejects unknown, locked (P2PK/HTLC), or already-terminal sent tokens cleanly.
+    /// - On success, marks the record `SentTokenState::ReclaimedBySelf` and saves.
+    /// - If `receive()` fails with HTTP 409/410 (already spent / pruned), quorum-checks the sent
+    ///   token's nullifier and, if confirmed `Spent | Pruned`, marks it `ClaimedByRecipient`,
+    ///   cleans up any stale `PendingReceiveRecord`, saves, and returns a clear error.
+    pub async fn reclaim_sent_token(
+        &mut self,
+        sent_id: &str,
+    ) -> WalletResult<(WalletNote, SwapResponse)> {
+        let rec = self
+            .data
+            .sent_tokens
+            .get(sent_id)
+            .cloned()
+            .ok_or_else(|| WalletError::InvalidArgument(format!("unknown sent token {sent_id}")))?;
+
+        match rec.state {
+            SentTokenState::Unclaimed => {}
+            SentTokenState::ClaimedByRecipient => {
+                return Err(WalletError::InvalidArgument(format!(
+                    "sent token {sent_id} was already claimed by recipient"
+                )));
+            }
+            SentTokenState::ReclaimedBySelf => {
+                return Err(WalletError::InvalidArgument(format!(
+                    "sent token {sent_id} was already reclaimed"
+                )));
+            }
+        }
+
+        if rec.has_lock_descriptor {
+            return Err(WalletError::InvalidArgument(format!(
+                "sent token {sent_id} is lock-protected (P2PK/HTLC) and cannot be reclaimed as a bearer token; use htlc_refund() after locktime"
+            )));
+        }
+        let decoded = TokenV1::decode_string(&rec.token)?;
+        if decoded.notes.iter().any(|n| n.lock_desc.is_some()) {
+            return Err(WalletError::InvalidArgument(format!(
+                "sent token {sent_id} carries a lock descriptor and cannot be reclaimed as a bearer token; use htlc_refund() after locktime"
+            )));
+        }
+
+        let pending_rx_key = format!(
+            "{}:{}:{}",
+            hex::encode(rec.fed_id),
+            rec.tree_id,
+            hex::encode(rec.nullifier)
+        );
+        let had_pending_rx = self.data.pending_receives.contains_key(&pending_rx_key);
+
+        match self.receive(&rec.token).await {
+            Ok((note, swap)) => {
+                let mut needs_save = false;
+                if let Some(entry) = self.data.sent_tokens.get_mut(sent_id) {
+                    if entry.state != SentTokenState::ReclaimedBySelf {
+                        entry.state = SentTokenState::ReclaimedBySelf;
+                        needs_save = true;
+                    }
+                }
+                if needs_save {
+                    self.save()?;
+                }
+                Ok((note, swap))
+            }
+            Err(err @ WalletError::Api {
+                status: 409 | 410, ..
+            }) => {
+                if !had_pending_rx {
+                    self.data.pending_receives.remove(&pending_rx_key);
+                }
+                if let Ok(states) = self
+                    .checkstate_quorum_agreed(&rec.fed_id, rec.tree_id, &[rec.nullifier])
+                    .await
+                {
+                    if matches!(
+                        states.first().copied().flatten(),
+                        Some(NullifierState::Spent | NullifierState::Pruned)
+                    ) {
+                        self.data.pending_receives.remove(&pending_rx_key);
+                        if let Some(entry) = self.data.sent_tokens.get_mut(sent_id) {
+                            entry.state = SentTokenState::ClaimedByRecipient;
+                        }
+                        self.save()?;
+                        return Err(WalletError::InvalidArgument(format!(
+                            "sent token {sent_id} was already claimed by recipient"
+                        )));
+                    }
+                }
+                if !had_pending_rx {
+                    let _ = self.save();
+                }
+                Err(err)
+            }
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Remove a terminal (`ClaimedByRecipient` or `ReclaimedBySelf`) sent token record from the
+    /// local outbox. Refuses to delete `Unclaimed` records so active bearer tokens cannot be
+    /// accidentally lost.
+    ///
+    /// Returns `Ok(true)` if removed, `Ok(false)` if `sent_id` does not exist, or
+    /// `Err(WalletError::InvalidArgument(_))` if the token is still `Unclaimed`.
+    pub fn dismiss_sent_token(&mut self, sent_id: &str) -> WalletResult<bool> {
+        let Some(rec) = self.data.sent_tokens.get(sent_id) else {
+            return Ok(false);
+        };
+        if !rec.state.is_terminal() {
+            return Err(WalletError::InvalidArgument(format!(
+                "cannot dismiss unclaimed sent token {sent_id}; reclaim it or wait until it is claimed"
+            )));
+        }
+        self.data.sent_tokens.remove(sent_id);
+        self.save()?;
+        Ok(true)
     }
 
     // -----------------------------------------------------------------------
@@ -2742,6 +3034,15 @@ impl Wallet {
                 note.id.clone(),
                 swap_resp.clone(),
             );
+        }
+        for sent in self.data.sent_tokens.values_mut() {
+            if sent.fed_id == fed_id
+                && sent.tree_id == in_tree_id
+                && sent.state == SentTokenState::Unclaimed
+                && nullifiers.contains(&sent.nullifier)
+            {
+                sent.state = SentTokenState::ReclaimedBySelf;
+            }
         }
         self.save()?;
 
@@ -4126,140 +4427,46 @@ impl Wallet {
             .filter(|n| n.fed_id == *fed_id)
             .map(|n| (n.tree_id, n.leaf_index))
             .collect();
+        let mut existing_sent_leaves: BTreeSet<(u32, u32)> = self
+            .data
+            .sent_tokens
+            .values()
+            .filter(|s| s.fed_id == *fed_id)
+            .map(|s| (s.tree_id, s.leaf_index))
+            .collect();
+        let gateway_url = self
+            .federation_rec(fed_id)
+            .ok()
+            .and_then(|r| r.guardian_urls.first())
+            .cloned()
+            .unwrap_or_default();
+        let fed_hex = hex::encode(fed_id);
 
         let mut total_hints_found = 0usize;
         let mut unspent_notes_restored = 0usize;
         let mut restored_balance_grains = 0u64;
+        let mut unclaimed_sent_tokens_restored = 0usize;
+        let mut unclaimed_sent_grains = 0u64;
         let mut next_counters = BTreeMap::new();
 
         for &tree_id in &tree_ids {
-            let mut next_scan_counter = 0u32;
-            let mut consecutive_misses = 0u32;
-            let mut max_discovered_counter: Option<u32> = None;
+            let mut verified_buckets: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
+            let mut tree_known_root: Option<VerifiedMerkleRoot> = None;
 
-            let mut seen_candidates: BTreeSet<(u32, u32)> = BTreeSet::new();
-            let mut candidates: Vec<(u32, Hash32, u32, u64, Hash32, Hash32)> = Vec::new();
-
-            while consecutive_misses < gap_limit {
-                let window_size = 64u32.min(gap_limit.saturating_sub(consecutive_misses).max(1));
-                let mut tag_to_counter: BTreeMap<HintTag, (u32, Hash32)> = BTreeMap::new();
-                let mut real_tags = Vec::with_capacity(window_size as usize);
-
-                for offset in 0..window_size {
-                    let c = next_scan_counter.saturating_add(offset);
-                    let secret = derive_note_secret(&self.master_seed, fed_id, tree_id, c);
-                    let tag = scruple_cash_core::derive_hint_tag(&secret);
-                    tag_to_counter.insert(tag, (c, *secret));
-                    real_tags.push(tag);
-                }
-
-                // H9: Query `/v1/restore` across >= (N - M + 1) distinct guardians (up to M)
-                // with independent padded/shuffled decoy batches and union decrypted hints!
-                let mut union_hints = Vec::new();
-                if num_guardians == 1 {
-                    let padded_tags = build_padded_restore_batch(&real_tags);
-                    let resp = client
-                        .restore_at(
-                            &RestoreRequest {
-                                hint_tags: padded_tags,
-                            },
-                            0,
-                        )
-                        .await?;
-                    union_hints.extend(resp.hints);
-                } else {
-                    // Independent freshly-shuffled decoy batch per guardian (§8.5).
-                    let mut set = spawn_guardian_fanout(&client, |c, idx| {
-                        let padded_tags = build_padded_restore_batch(&real_tags);
-                        async move {
-                            c.restore_at(
-                                &RestoreRequest {
-                                    hint_tags: padded_tags,
-                                },
-                                idx,
-                            )
-                            .await
-                        }
-                    });
-                    let mut responded = 0usize;
-                    let mut last_err: Option<WalletError> = None;
-                    while let Some(joined) = set.join_next().await {
-                        match joined {
-                            Ok(Ok(resp)) => {
-                                responded += 1;
-                                union_hints.extend(resp.hints);
-                                if responded >= threshold {
-                                    break;
-                                }
-                            }
-                            Ok(Err(e)) => {
-                                last_err = Some(e);
-                            }
-                            Err(e) => {
-                                last_err = Some(WalletError::Transport(format!(
-                                    "restore task join error: {e}"
-                                )));
-                            }
-                        }
-                    }
-                    if responded < min_restore_guardians {
-                        return Err(last_err.unwrap_or_else(|| {
-                            WalletError::Transport(format!(
-                                "insufficient guardians responded to /v1/restore ({responded} < required {min_restore_guardians})"
-                            ))
-                        }));
-                    }
-                }
-
-                let mut matched_counters = BTreeSet::new();
-                for entry in union_hints {
-                    if entry.tree_id != tree_id {
-                        continue;
-                    }
-                    if let Some(&(counter, secret)) = tag_to_counter.get(&entry.tag) {
-                        if let Ok(pt) = decrypt_recovery_hint(&secret, &entry.ciphertext) {
-                            if !seen_candidates.insert((counter, entry.leaf_index)) {
-                                continue;
-                            }
-                            let note_id = compute_note_id(&secret);
-                            if let Ok(cm) = compute_commitment(
-                                fed_id,
-                                tree_id,
-                                pt.amount,
-                                &pt.lock_hash,
-                                &note_id,
-                            ) {
-                                let nf = compute_nullifier(fed_id, tree_id, &cm, &secret);
-                                matched_counters.insert(counter);
-                                max_discovered_counter = Some(
-                                    max_discovered_counter
-                                        .map(|m| m.max(counter))
-                                        .unwrap_or(counter),
-                                );
-                                total_hints_found += 1;
-                                candidates.push((
-                                    counter,
-                                    secret,
-                                    entry.leaf_index,
-                                    pt.amount,
-                                    pt.lock_hash,
-                                    nf,
-                                ));
-                            }
-                        }
-                    }
-                }
-
-                for offset in 0..window_size {
-                    let c = next_scan_counter.saturating_add(offset);
-                    if matched_counters.contains(&c) {
-                        consecutive_misses = 0;
-                    } else {
-                        consecutive_misses += 1;
-                    }
-                }
-                next_scan_counter = next_scan_counter.saturating_add(window_size);
-            }
+            // Pass 1: Owned notes (`DOMAIN_SECRET` / `derive_note_secret`) -> `self.data.notes`.
+            let (owned_candidates, max_discovered_counter, owned_hints_found) =
+                scan_restore_hints_for_tree(
+                    &client,
+                    fed_id,
+                    tree_id,
+                    gap_limit,
+                    num_guardians,
+                    threshold,
+                    min_restore_guardians,
+                    |c| derive_note_secret(&self.master_seed, fed_id, tree_id, c),
+                )
+                .await?;
+            total_hints_found += owned_hints_found;
 
             if let Some(max_c) = max_discovered_counter {
                 let next_c = self.data.counters.record_restored_max(
@@ -4273,15 +4480,11 @@ impl Wallet {
                 next_counters.insert(tree_id, self.data.counters.peek(fed_id, tree_id));
             }
 
-            if !candidates.is_empty() {
-                let nfs: Vec<Hash32> = candidates.iter().map(|c| c.5).collect();
+            if !owned_candidates.is_empty() {
+                let nfs: Vec<Hash32> = owned_candidates.iter().map(|c| c.nullifier).collect();
                 let states = self.checkstate_quorum_agreed(fed_id, tree_id, &nfs).await?;
-                let mut verified_buckets: BTreeMap<u32, MerkleSubtreeResponse> = BTreeMap::new();
-                let mut tree_known_root: Option<VerifiedMerkleRoot> = None;
 
-                for ((counter, secret, leaf_index, amount, lock_hash, _nf), nf_state) in
-                    candidates.into_iter().zip(states)
-                {
+                for (cand, nf_state) in owned_candidates.into_iter().zip(states) {
                     // H9: Only skip a recovered candidate when >= M guardians agree it is
                     // Spent/Pruned/Pending (a single lying guardian cannot hide unspent notes!).
                     if matches!(
@@ -4294,26 +4497,27 @@ impl Wallet {
                     ) {
                         continue;
                     }
-                    if existing_cms.contains(&(tree_id, leaf_index)) {
+                    if existing_cms.contains(&(tree_id, cand.leaf_index)) {
                         continue;
                     }
                     let Ok(cm) = compute_commitment(
                         fed_id,
                         tree_id,
-                        amount,
-                        &lock_hash,
-                        &compute_note_id(&secret),
+                        cand.amount,
+                        &cand.lock_hash,
+                        &compute_note_id(&cand.secret),
                     ) else {
                         eprintln!(
-                            "[scruple-cash] warning: skipping invalid restored hint commitment at tree {tree_id} leaf {leaf_index}"
+                            "[scruple-cash] warning: skipping invalid restored hint commitment at tree {tree_id} leaf {}",
+                            cand.leaf_index
                         );
                         continue;
                     };
                     // M7: Skip/warn on a single corrupt or unverifiable candidate hint instead of
                     // aborting the entire restore!
-                    let bucket_index = leaf_index / SUBTREE_BUCKET_SIZE;
+                    let bucket_index = cand.leaf_index / SUBTREE_BUCKET_SIZE;
                     let cached_extract = verified_buckets.get(&bucket_index).and_then(|sub| {
-                        extract_verified_subtree_path(sub, leaf_index, &cm)
+                        extract_verified_subtree_path(sub, cand.leaf_index, &cm)
                             .ok()
                             .map(|p| (p, sub.anchor_root))
                     });
@@ -4323,7 +4527,7 @@ impl Wallet {
                             .fetch_verified_subtree_path_inner(
                                 fed_id,
                                 tree_id,
-                                leaf_index,
+                                cand.leaf_index,
                                 &cm,
                                 None,
                                 tree_known_root.as_ref(),
@@ -4337,26 +4541,176 @@ impl Wallet {
                             }
                             Err(err) => {
                                 eprintln!(
-                                    "[scruple-cash] warning: skipping unverifiable restored hint at tree {tree_id} leaf {leaf_index}: {err}"
+                                    "[scruple-cash] warning: skipping unverifiable restored hint at tree {tree_id} leaf {}: {err}",
+                                    cand.leaf_index
                                 );
                                 continue;
                             }
                         },
                     };
-                    existing_cms.insert((tree_id, leaf_index));
+                    existing_cms.insert((tree_id, cand.leaf_index));
                     let _ = self.insert_unspent_note_if_absent(
                         *fed_id,
                         tree_id,
-                        leaf_index,
-                        amount,
-                        lock_hash,
-                        secret,
-                        Some(counter),
+                        cand.leaf_index,
+                        cand.amount,
+                        cand.lock_hash,
+                        cand.secret,
+                        Some(cand.counter),
                         path,
                         root,
                     );
                     unspent_notes_restored += 1;
-                    restored_balance_grains = restored_balance_grains.saturating_add(amount);
+                    restored_balance_grains = restored_balance_grains.saturating_add(cand.amount);
+                }
+            }
+
+            // Pass 2: Outgoing sent tokens (`DOMAIN_SEND_SECRET` / `derive_send_note_secret`) ->
+            // `self.data.sent_tokens` (NEVER `self.data.notes` as auto-spendable `Unspent`!).
+            let (send_candidates, max_send_counter, send_hints_found) =
+                scan_restore_hints_for_tree(
+                    &client,
+                    fed_id,
+                    tree_id,
+                    gap_limit,
+                    num_guardians,
+                    threshold,
+                    min_restore_guardians,
+                    |c| derive_send_note_secret(&self.master_seed, fed_id, tree_id, c),
+                )
+                .await?;
+            total_hints_found += send_hints_found;
+
+            if let Some(max_sc) = max_send_counter {
+                let _ = self.data.send_counters.record_restored_max(
+                    fed_id,
+                    tree_id,
+                    max_sc,
+                    MonotonicCounterTracker::RESTORE_SAFETY_MARGIN,
+                )?;
+            }
+
+            if !send_candidates.is_empty() {
+                let send_nfs: Vec<Hash32> = send_candidates.iter().map(|c| c.nullifier).collect();
+                let send_states = self
+                    .checkstate_quorum_agreed(fed_id, tree_id, &send_nfs)
+                    .await?;
+
+                for (cand, nf_state) in send_candidates.into_iter().zip(send_states) {
+                    if matches!(
+                        nf_state,
+                        Some(
+                            NullifierState::Spent
+                                | NullifierState::Pruned
+                                | NullifierState::Pending
+                        )
+                    ) {
+                        continue;
+                    }
+                    // Only restore unconditional bearer outgoing notes into the reclaimable outbox
+                    // (locked notes require the full LockDescriptor preimage to spend).
+                    if cand.lock_hash != BEARER_LOCK_HASH {
+                        continue;
+                    }
+                    if existing_sent_leaves.contains(&(tree_id, cand.leaf_index)) {
+                        continue;
+                    }
+                    let Ok(cm) = compute_commitment(
+                        fed_id,
+                        tree_id,
+                        cand.amount,
+                        &cand.lock_hash,
+                        &compute_note_id(&cand.secret),
+                    ) else {
+                        eprintln!(
+                            "[scruple-cash] warning: skipping invalid restored sent-token hint commitment at tree {tree_id} leaf {}",
+                            cand.leaf_index
+                        );
+                        continue;
+                    };
+                    let bucket_index = cand.leaf_index / SUBTREE_BUCKET_SIZE;
+                    let cached_ok = verified_buckets
+                        .get(&bucket_index)
+                        .and_then(|sub| {
+                            extract_verified_subtree_path(sub, cand.leaf_index, &cm).ok()
+                        })
+                        .is_some();
+                    if !cached_ok {
+                        match self
+                            .fetch_verified_subtree_path_inner(
+                                fed_id,
+                                tree_id,
+                                cand.leaf_index,
+                                &cm,
+                                None,
+                                tree_known_root.as_ref(),
+                            )
+                            .await
+                        {
+                            Ok((_, _, sub, rresp)) => {
+                                verified_buckets.insert(bucket_index, sub);
+                                tree_known_root = Some(rresp);
+                            }
+                            Err(err) => {
+                                eprintln!(
+                                    "[scruple-cash] warning: skipping unverifiable restored sent-token hint at tree {tree_id} leaf {}: {err}",
+                                    cand.leaf_index
+                                );
+                                continue;
+                            }
+                        }
+                    }
+
+                    let token_v1 = TokenV1 {
+                        version: TOKEN_VERSION_V1,
+                        suite_id: info.suite_id,
+                        fed_id: *fed_id,
+                        gateway_url: gateway_url.clone(),
+                        memo: String::new(),
+                        notes: vec![CompactNote {
+                            tree_id,
+                            leaf_index: cand.leaf_index,
+                            amount: cand.amount,
+                            secret: cand.secret,
+                            lock_desc: None,
+                        }],
+                    };
+                    let Ok(token) = token_v1.encode_string() else {
+                        eprintln!(
+                            "[scruple-cash] warning: skipping unencodable restored sent token at tree {tree_id} leaf {}",
+                            cand.leaf_index
+                        );
+                        continue;
+                    };
+
+                    let sent_id = format!(
+                        "restored_send_{}_{}_{}",
+                        &fed_hex[..16],
+                        tree_id,
+                        cand.leaf_index
+                    );
+                    let created_unix = current_unix_secs(info.epoch_timestamp);
+                    self.data.sent_tokens.insert(
+                        sent_id.clone(),
+                        SentTokenRecord {
+                            id: sent_id,
+                            fed_id: *fed_id,
+                            tree_id,
+                            leaf_index: cand.leaf_index,
+                            amount_grains: cand.amount,
+                            fee_grains: 0,
+                            memo: String::new(),
+                            token,
+                            nullifier: cand.nullifier,
+                            created_unix,
+                            state: SentTokenState::Unclaimed,
+                            send_counter: Some(cand.counter),
+                            has_lock_descriptor: false,
+                        },
+                    );
+                    existing_sent_leaves.insert((tree_id, cand.leaf_index));
+                    unclaimed_sent_tokens_restored += 1;
+                    unclaimed_sent_grains = unclaimed_sent_grains.saturating_add(cand.amount);
                 }
             }
         }
@@ -4369,8 +4723,7 @@ impl Wallet {
             .copied()
             .fold(0u32, u32::saturating_add);
         if restored_claim_floor > 0 {
-            let fed_key = hex::encode(fed_id);
-            let entry = self.data.mint_claim_counters.entry(fed_key).or_insert(0);
+            let entry = self.data.mint_claim_counters.entry(fed_hex.clone()).or_insert(0);
             if *entry < restored_claim_floor {
                 *entry = restored_claim_floor;
             }
@@ -4378,11 +4731,13 @@ impl Wallet {
 
         self.save()?;
         Ok(RestoreSummary {
-            federation_id: hex::encode(fed_id),
+            federation_id: fed_hex,
             trees_scanned: tree_ids,
             total_hints_found,
             unspent_notes_restored,
             restored_balance_grains,
+            unclaimed_sent_tokens_restored,
+            unclaimed_sent_grains,
             next_counters,
         })
     }
@@ -5139,6 +5494,155 @@ fn derive_hd_output(
         commitment,
         recovery_hint,
     })
+}
+
+fn current_unix_secs(fallback: u64) -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(fallback)
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn scan_restore_hints_for_tree<F>(
+    client: &FederationClient,
+    fed_id: &Hash32,
+    tree_id: u32,
+    gap_limit: u32,
+    num_guardians: usize,
+    threshold: usize,
+    min_restore_guardians: usize,
+    derive_secret: F,
+) -> WalletResult<(Vec<RestoredHintCandidate>, Option<u32>, usize)>
+where
+    F: Fn(u32) -> Zeroizing<Hash32>,
+{
+    let mut next_scan_counter = 0u32;
+    let mut consecutive_misses = 0u32;
+    let mut max_discovered_counter: Option<u32> = None;
+    let mut hints_found = 0usize;
+
+    let mut seen_candidates: BTreeSet<(u32, u32)> = BTreeSet::new();
+    let mut candidates: Vec<RestoredHintCandidate> = Vec::new();
+
+    while consecutive_misses < gap_limit {
+        let window_size = 64u32.min(gap_limit.saturating_sub(consecutive_misses).max(1));
+        let mut tag_to_counter: BTreeMap<HintTag, (u32, Hash32)> = BTreeMap::new();
+        let mut real_tags = Vec::with_capacity(window_size as usize);
+
+        for offset in 0..window_size {
+            let c = next_scan_counter.saturating_add(offset);
+            let secret = derive_secret(c);
+            let tag = scruple_cash_core::derive_hint_tag(&secret);
+            tag_to_counter.insert(tag, (c, *secret));
+            real_tags.push(tag);
+        }
+
+        // H9: Query `/v1/restore` across >= (N - M + 1) distinct guardians (up to M)
+        // with independent padded/shuffled decoy batches and union decrypted hints!
+        let mut union_hints = Vec::new();
+        if num_guardians == 1 {
+            let padded_tags = build_padded_restore_batch(&real_tags);
+            let resp = client
+                .restore_at(
+                    &RestoreRequest {
+                        hint_tags: padded_tags,
+                    },
+                    0,
+                )
+                .await?;
+            union_hints.extend(resp.hints);
+        } else {
+            // Independent freshly-shuffled decoy batch per guardian (§8.5).
+            let mut set = spawn_guardian_fanout(client, |c, idx| {
+                let padded_tags = build_padded_restore_batch(&real_tags);
+                async move {
+                    c.restore_at(
+                        &RestoreRequest {
+                            hint_tags: padded_tags,
+                        },
+                        idx,
+                    )
+                    .await
+                }
+            });
+            let mut responded = 0usize;
+            let mut last_err: Option<WalletError> = None;
+            while let Some(joined) = set.join_next().await {
+                match joined {
+                    Ok(Ok(resp)) => {
+                        responded += 1;
+                        union_hints.extend(resp.hints);
+                        if responded >= threshold {
+                            break;
+                        }
+                    }
+                    Ok(Err(e)) => {
+                        last_err = Some(e);
+                    }
+                    Err(e) => {
+                        last_err = Some(WalletError::Transport(format!(
+                            "restore task join error: {e}"
+                        )));
+                    }
+                }
+            }
+            if responded < min_restore_guardians {
+                return Err(last_err.unwrap_or_else(|| {
+                    WalletError::Transport(format!(
+                        "insufficient guardians responded to /v1/restore ({responded} < required {min_restore_guardians})"
+                    ))
+                }));
+            }
+        }
+
+        let mut matched_counters = BTreeSet::new();
+        for entry in union_hints {
+            if entry.tree_id != tree_id {
+                continue;
+            }
+            if let Some(&(counter, secret)) = tag_to_counter.get(&entry.tag) {
+                if let Ok(pt) = decrypt_recovery_hint(&secret, &entry.ciphertext) {
+                    if !seen_candidates.insert((counter, entry.leaf_index)) {
+                        continue;
+                    }
+                    let note_id = compute_note_id(&secret);
+                    if let Ok(cm) =
+                        compute_commitment(fed_id, tree_id, pt.amount, &pt.lock_hash, &note_id)
+                    {
+                        let nullifier = compute_nullifier(fed_id, tree_id, &cm, &secret);
+                        matched_counters.insert(counter);
+                        max_discovered_counter = Some(
+                            max_discovered_counter
+                                .map(|m| m.max(counter))
+                                .unwrap_or(counter),
+                        );
+                        hints_found += 1;
+                        candidates.push(RestoredHintCandidate {
+                            counter,
+                            secret,
+                            leaf_index: entry.leaf_index,
+                            amount: pt.amount,
+                            lock_hash: pt.lock_hash,
+                            nullifier,
+                        });
+                    }
+                }
+            }
+        }
+
+        for offset in 0..window_size {
+            let c = next_scan_counter.saturating_add(offset);
+            if matched_counters.contains(&c) {
+                consecutive_misses = 0;
+            } else {
+                consecutive_misses += 1;
+            }
+        }
+        next_scan_counter = next_scan_counter.saturating_add(window_size);
+    }
+
+    Ok((candidates, max_discovered_counter, hints_found))
 }
 
 fn spawn_guardian_fanout<T, F, Fut>(

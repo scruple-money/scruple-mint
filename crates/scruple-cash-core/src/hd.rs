@@ -8,7 +8,9 @@ use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
-use crate::crypto::{Hash32, HintTag, DOMAIN_HINT, DOMAIN_MINT_CLAIM_HD, DOMAIN_SECRET};
+use crate::crypto::{
+    Hash32, HintTag, DOMAIN_HINT, DOMAIN_MINT_CLAIM_HD, DOMAIN_SECRET, DOMAIN_SEND_SECRET,
+};
 use crate::error::{CoreError, CoreResult};
 use crate::params::validate_note_amount;
 use crate::protocol::RecoveryHintEnvelope;
@@ -82,6 +84,29 @@ pub fn derive_note_secret(
 ) -> Zeroizing<Hash32> {
     let mut hasher = blake3::Hasher::new();
     hasher.update(DOMAIN_SECRET);
+    hasher.update(master_seed);
+    hasher.update(fed_id);
+    hasher.update(&tree_id.to_le_bytes());
+    hasher.update(&counter.to_le_bytes());
+    Zeroizing::new(*hasher.finalize().as_bytes())
+}
+
+/// Deterministically derive a 32-byte outgoing sent-note `secret_i` from the 64-byte Scruple
+/// BIP-39 master seed using a dedicated domain-separation tag (`scruple-ecash-send-secret-v1`):
+///
+/// `send_secret_i = BLAKE3("scruple-ecash-send-secret-v1" || master_seed_64 || fed_id_32 || u32_le(tree_id) || u32_le(counter))`
+///
+/// Distinct from [`derive_note_secret`] (`DOMAIN_SECRET`) so seed restoration can discover
+/// unclaimed outgoing sent tokens separately from owned spendable notes and never silently
+/// double-spend a token already handed to a recipient.
+pub fn derive_send_note_secret(
+    master_seed: &[u8; 64],
+    fed_id: &Hash32,
+    tree_id: u32,
+    counter: u32,
+) -> Zeroizing<Hash32> {
+    let mut hasher = blake3::Hasher::new();
+    hasher.update(DOMAIN_SEND_SECRET);
     hasher.update(master_seed);
     hasher.update(fed_id);
     hasher.update(&tree_id.to_le_bytes());
@@ -479,5 +504,38 @@ mod tests {
         let json = serde_json::to_string(&tracker).unwrap();
         let loaded: MonotonicCounterTracker = serde_json::from_str(&json).unwrap();
         assert_eq!(loaded, tracker);
+    }
+
+    #[test]
+    fn send_note_secret_is_domain_separated_deterministic_and_hint_compatible() {
+        let mnemonic = generate_mnemonic_24().unwrap();
+        let master_seed = mnemonic_to_master_seed(&mnemonic, "");
+        let fed_a = [0xAAu8; 32];
+        let fed_b = [0xBBu8; 32];
+
+        let owned_0 = derive_note_secret(&master_seed, &fed_a, 0, 0);
+        let send_0 = derive_send_note_secret(&master_seed, &fed_a, 0, 0);
+        let send_0_again = derive_send_note_secret(&master_seed, &fed_a, 0, 0);
+        let send_1 = derive_send_note_secret(&master_seed, &fed_a, 0, 1);
+        let send_tree1 = derive_send_note_secret(&master_seed, &fed_a, 1, 0);
+        let send_fed_b = derive_send_note_secret(&master_seed, &fed_b, 0, 0);
+
+        assert_eq!(*send_0, *send_0_again);
+        assert_ne!(*send_0, *owned_0, "send secret MUST be domain-separated from owned secret");
+        assert_ne!(derive_hint_tag(&send_0), derive_hint_tag(&owned_0));
+        assert_ne!(*send_0, *send_1);
+        assert_ne!(*send_0, *send_tree1);
+        assert_ne!(*send_0, *send_fed_b);
+
+        // Recovery hint roundtrip works for both bearer and non-bearer (P2PK/HTLC) lock_hash.
+        for lock_hash in [BEARER_LOCK_HASH, [0x55u8; 32]] {
+            let env = encrypt_recovery_hint(&send_0, 75_000, &lock_hash).unwrap();
+            assert_eq!(env.tag, derive_hint_tag(&send_0));
+            assert_eq!(env.ciphertext.len(), HINT_CIPHERTEXT_LEN);
+            let pt = decrypt_recovery_hint(&send_0, &env.ciphertext).unwrap();
+            assert_eq!(pt.amount, 75_000);
+            assert_eq!(pt.lock_hash, lock_hash);
+            assert!(decrypt_recovery_hint(&owned_0, &env.ciphertext).is_err());
+        }
     }
 }
