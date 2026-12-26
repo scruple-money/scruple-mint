@@ -64,11 +64,14 @@ pub use storage::{
     USED_GOV_CERTS_TABLE, VAULT_UTXOS_TABLE,
 };
 pub use vault::{
-    build_single_guardian_setup, estimate_multisig_tx_fee, export_cold_to_hot_refill,
-    generate_local_guardian_keys, generate_local_guardian_keys_from_seeds,
+    build_single_guardian_setup, compute_melt_batch_fee, distinct_partial_input_addr_count,
+    estimate_melt_batch_signed_bytes, estimate_multisig_tx_fee, exact_signed_multisig_tx_bytes,
+    export_cold_to_hot_refill, generate_local_guardian_keys,
+    generate_local_guardian_keys_from_seeds, min_relay_fee_for_tx_bytes, multisig_auth_entry_bytes,
     sign_cold_refill_partial_tx, transpose_pubkey_batches, ApprovedMeltPayout, ColdRefillExport,
     ConservationInputs, DerivedVaultAddress, GuardianPartialSigs, GuardianPublicBundle,
-    HotSignerPolicy, IsolatedHotSigner, LocalGuardianSecretFile, SignedMeltBatch, VaultKeyManager,
-    VaultTier, VaultUtxoRecord, COLD_VAULT_ACCOUNT, DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT,
-    HOT_POOL_ACCOUNT, MAX_MELTS_PER_BATCH,
+    HotSignerPolicy, IsolatedHotSigner, LocalGuardianSecretFile, MeltBatchSizeEstimator,
+    SignedMeltBatch, VaultKeyManager, VaultTier, VaultUtxoRecord, COLD_VAULT_ACCOUNT,
+    DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT, HOT_POOL_ACCOUNT, MAX_MELTS_PER_BATCH,
+    MAX_OUTPUT_ENCODED_LEN,
 };

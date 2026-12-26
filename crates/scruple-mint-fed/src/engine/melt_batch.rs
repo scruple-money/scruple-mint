@@ -6,21 +6,27 @@ use std::sync::MutexGuard;
 
 use scruple_cash_core::{
     compute_commitment, GuardianSignature, Hash32, MeltSpeed, MeltState,
-    ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DUST_FLOOR,
+    ADDR_VERSION_MULTISIG_SQISIGN_L1, BEARER_LOCK_HASH, DUST_FLOOR, MAX_L1_TX_SIZE,
+    MIN_RELAY_FEE_PER_BYTE,
 };
 
 use crate::bft::StarkVerifier;
 use crate::distributed::{BftAction, MeltPartialSig, TxConfirmObservation};
 use crate::error::{FedError, FedResult};
-use crate::l1_tx::{MultisigDescriptor, OutPoint, Output, PartialInput, Transaction, Utxo};
+use crate::l1_tx::{
+    MultisigDescriptor, OutPoint, Output, PartialInput, Transaction, Utxo, MAX_TX_IO,
+};
 use crate::rpc_client::{ScrupleL1Rpc, SpendableUtxo};
 use crate::storage::{
     FedStorage, MeltBatchState, StoredFederationState, StoredMeltBatch, StoredMeltRecord,
     StoredVaultTransfer, VaultTransferKind, VaultTransferState,
 };
 use crate::vault::{
-    export_cold_to_hot_refill, ApprovedMeltPayout, ColdRefillExport, ConservationInputs,
-    GuardianPartialSigs, VaultTier, VaultUtxoRecord, MAX_MELTS_PER_BATCH,
+    compute_melt_batch_fee, distinct_partial_input_addr_count, exact_signed_multisig_tx_bytes,
+    export_cold_to_hot_refill, min_relay_fee_for_tx_bytes, multisig_auth_entry_bytes,
+    ApprovedMeltPayout, ColdRefillExport, ConservationInputs, GuardianPartialSigs,
+    MeltBatchSizeEstimator, VaultTier, VaultUtxoRecord, MAX_MELTS_PER_BATCH,
+    MAX_OUTPUT_ENCODED_LEN,
 };
 
 use super::{
@@ -522,6 +528,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             auth: Vec::new(),
             coinbase_height: None,
         };
+        let distinct_auth = distinct_partial_input_addr_count(&inputs);
+        let exact_signed_bytes = exact_signed_multisig_tx_bytes(
+            &unsigned_tx,
+            distinct_auth,
+            self.config.threshold,
+            self.config.guardians.len() as u8,
+        );
+        let min_relay_fee = min_relay_fee_for_tx_bytes(exact_signed_bytes);
+        if exact_signed_bytes > MAX_L1_TX_SIZE || fee_grains < min_relay_fee {
+            return Err(FedError::PolicyViolation(format!(
+                "proposed melt batch fails Scruple L1 relay bounds (size={exact_signed_bytes} B, fee={fee_grains} < min={min_relay_fee})"
+            )));
+        }
         let l1_txid = unsigned_tx.txid();
         let unsigned_tx_bytes = unsigned_tx.to_bytes();
         let batch_id = format!("mb_{:016x}", state.next_batch_seq);
@@ -713,8 +732,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         )?;
 
         // H1: Enforce bounded L1 miner fee and mandatory Hot Pool change return!
+        // `enforce_relay_fee_floor = false` here so any pre-upgrade committed batch remains
+        // unaffected; live `ProposeMeltBatch` strictly enforces the L1 relay fee floor.
         self.validate_melt_batch_fee_and_change(
-            batch.spent_inputs.len(),
+            &unsigned_tx,
+            &batch.spent_inputs,
             batch.quote_ids.len(),
             validated_inputs.total_in,
             total_out,
@@ -723,6 +745,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             batch.fee_grains,
             batch.change_amount_grains,
             saw_change,
+            false,
         )?;
 
         // Enforce IsolatedHotSigner conservation invariant & rate limits (computed off-lock above).
@@ -1019,31 +1042,176 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .try_fold(0u64, |acc, m| acc.checked_add(m.fee_reserve_grains))
             .ok_or_else(|| FedError::InvalidRequest("batch fee reserve overflow".into()))?;
 
-        let min_fee = self.config.hot_signer_policy.min_tx_fee_grains;
-        let fee_cap = total_fee_reserve.max(min_fee);
-        let mut selected_inputs = Vec::new();
-        let mut selected_sum = 0u64;
-        let mut required_fee = min_fee;
-        for u in avail_hot_utxos {
-            selected_inputs.push(u.clone());
-            selected_sum = selected_sum.saturating_add(u.utxo.output.amount);
-            required_fee = self
-                .estimate_multisig_fee(selected_inputs.len(), batch_melts.len() + 1)
-                .min(fee_cap);
-            if selected_sum >= total_payout.saturating_add(required_fee) {
-                break;
-            }
-        }
-        if selected_inputs.is_empty() || selected_sum < total_payout.saturating_add(required_fee) {
+        if avail_hot_utxos.is_empty() {
             return Ok(Err(batch_melts));
         }
-        Ok(Ok(SelectedMeltBatch {
-            batch_melts,
-            selected_inputs,
-            selected_sum,
-            total_payout,
-            required_fee,
-        }))
+
+        let threshold = self.config.threshold;
+        let guardians_total = self.config.guardians.len() as u8;
+        let policy = &self.config.hot_signer_policy;
+        let base_est = MeltBatchSizeEstimator::new(
+            batch_melts.iter().map(|m| m.payout_amount_grains),
+            threshold,
+            guardians_total,
+        );
+
+        // Tier 1a: Best-fit single UTXO (1 input, 1 `TxAuth::Multisig` entry).
+        // Choosing the smallest single UTXO covering `total_payout + required_fee` minimizes L1
+        // transaction size and avoids unnecessarily locking large Hot Pool UTXOs.
+        let mut best_single: Option<(u64, OutPoint, VaultUtxoRecord, u64)> = None;
+        for u in avail_hot_utxos {
+            let amt = u.utxo.output.amount;
+            let est_bytes = base_est.est_signed_bytes_with(u);
+            if est_bytes > MAX_L1_TX_SIZE {
+                continue;
+            }
+            let req_fee = compute_melt_batch_fee(est_bytes, total_fee_reserve, policy);
+            if amt >= total_payout.saturating_add(req_fee) {
+                let better = match &best_single {
+                    None => true,
+                    Some((best_amt, best_op, _, _)) => (amt, u.outpoint) < (*best_amt, *best_op),
+                };
+                if better {
+                    best_single = Some((amt, u.outpoint, u.clone(), req_fee));
+                }
+            }
+        }
+        if let Some((selected_sum, _, u, required_fee)) = best_single {
+            return Ok(Ok(SelectedMeltBatch {
+                batch_melts,
+                selected_inputs: vec![u],
+                selected_sum,
+                total_payout,
+                required_fee,
+            }));
+        }
+
+        // Group UTXOs by `(addr_version, addr_hash)`: Scruple L1 deduplicates `TxAuth::Multisig`
+        // per unique spent address, so extra UTXOs sharing an address (e.g., Hot Pool index 0
+        // change outputs) add only ~5-8 B instead of a full ~1 KB multisig auth entry.
+        let mut by_addr: BTreeMap<(u8, Hash32), Vec<VaultUtxoRecord>> = BTreeMap::new();
+        for u in avail_hot_utxos {
+            by_addr
+                .entry((u.utxo.output.addr_version, u.utxo.output.addr_hash))
+                .or_default()
+                .push(u.clone());
+        }
+        struct AddrGroup {
+            total_amount: u64,
+            min_outpoint: OutPoint,
+            utxos: Vec<VaultUtxoRecord>,
+        }
+        let mut groups: Vec<AddrGroup> = by_addr
+            .into_values()
+            .map(|mut utxos| {
+                // Largest-first within each address group (deterministic tie-break by OutPoint).
+                utxos.sort_by(|a, b| {
+                    b.utxo
+                        .output
+                        .amount
+                        .cmp(&a.utxo.output.amount)
+                        .then_with(|| a.outpoint.cmp(&b.outpoint))
+                });
+                let total_amount = utxos
+                    .iter()
+                    .fold(0u64, |acc, u| acc.saturating_add(u.utxo.output.amount));
+                let min_outpoint = utxos
+                    .iter()
+                    .map(|u| u.outpoint)
+                    .min()
+                    .expect("non-empty address group");
+                AddrGroup {
+                    total_amount,
+                    min_outpoint,
+                    utxos,
+                }
+            })
+            .collect();
+
+        // Tier 1b: Single address group (still only 1 `TxAuth::Multisig` entry).
+        // Prefer the group needing the fewest inputs, then smallest total sum, then oldest outpoint.
+        let mut best_group: Option<(usize, u64, OutPoint, Vec<VaultUtxoRecord>, u64)> = None;
+        for g in &groups {
+            if g.total_amount < total_payout {
+                continue;
+            }
+            let mut est = base_est.clone();
+            let mut chosen = Vec::new();
+            let mut sum = 0u64;
+            for u in &g.utxos {
+                if chosen.len() >= MAX_TX_IO || est.est_signed_bytes_with(u) > MAX_L1_TX_SIZE {
+                    break;
+                }
+                est.push(u);
+                chosen.push(u.clone());
+                sum = sum.saturating_add(u.utxo.output.amount);
+                let req_fee =
+                    compute_melt_batch_fee(est.est_signed_bytes(), total_fee_reserve, policy);
+                if sum >= total_payout.saturating_add(req_fee) {
+                    let key = (chosen.len(), sum, g.min_outpoint);
+                    let better = match &best_group {
+                        None => true,
+                        Some((blen, bsum, bop, _, _)) => key < (*blen, *bsum, *bop),
+                    };
+                    if better {
+                        best_group = Some((chosen.len(), sum, g.min_outpoint, chosen, req_fee));
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some((_, selected_sum, _, selected_inputs, required_fee)) = best_group {
+            return Ok(Ok(SelectedMeltBatch {
+                batch_melts,
+                selected_inputs,
+                selected_sum,
+                total_payout,
+                required_fee,
+            }));
+        }
+
+        // Tier 2: Multi-address fallback — spend largest-value address groups first so we
+        // minimize distinct `TxAuth::Multisig` entries and stay well within `MAX_L1_TX_SIZE`.
+        groups.sort_by(|a, b| {
+            b.total_amount
+                .cmp(&a.total_amount)
+                .then_with(|| a.min_outpoint.cmp(&b.min_outpoint))
+        });
+
+        let auth_min_relay =
+            min_relay_fee_for_tx_bytes(multisig_auth_entry_bytes(threshold, guardians_total));
+        let mut est = base_est;
+        let mut selected_inputs = Vec::new();
+        let mut selected_sum = 0u64;
+        for g in groups {
+            // Skip any hypothetical sub-fee dust group that cannot cover its own auth entry fee.
+            if g.total_amount <= auth_min_relay {
+                continue;
+            }
+            for u in g.utxos {
+                if selected_inputs.len() >= MAX_TX_IO
+                    || est.est_signed_bytes_with(&u) > MAX_L1_TX_SIZE
+                {
+                    return Ok(Err(batch_melts));
+                }
+                est.push(&u);
+                selected_sum = selected_sum.saturating_add(u.utxo.output.amount);
+                selected_inputs.push(u);
+                let req_fee =
+                    compute_melt_batch_fee(est.est_signed_bytes(), total_fee_reserve, policy);
+                if selected_sum >= total_payout.saturating_add(req_fee) {
+                    return Ok(Ok(SelectedMeltBatch {
+                        batch_melts,
+                        selected_inputs,
+                        selected_sum,
+                        total_payout,
+                        required_fee: req_fee,
+                    }));
+                }
+            }
+        }
+
+        Ok(Err(batch_melts))
     }
 
     fn select_anti_zombie_extra_inputs(
@@ -1059,13 +1227,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             let all_utxos = self.storage.list_vault_utxos()?;
             let active_res = self.active_utxo_reservations()?;
             let deposit_addrs = self.storage.deposit_addr_hashes()?;
-            let extras = self.list_spendable_hot_utxos(
+            let mut extras = self.list_spendable_hot_utxos(
                 &all_utxos,
                 &active_res,
                 &deposit_addrs,
                 Some(first_inp.outpoint),
             )?;
+            // Prefer largest extra Hot Pool UTXOs first so an anti-zombie sweep rarely needs more
+            // than 1 extra input even when the Hot Pool contains older dust UTXOs.
+            extras.sort_by(|a, b| {
+                b.utxo
+                    .output
+                    .amount
+                    .cmp(&a.utxo.output.amount)
+                    .then_with(|| a.outpoint.cmp(&b.outpoint))
+            });
             for u in extras {
+                if 1 + extra_utxos.len() >= MAX_TX_IO {
+                    break;
+                }
                 total_in = total_in.saturating_add(u.utxo.output.amount);
                 extra_utxos.push(u);
                 est_fee = self
@@ -1497,12 +1677,14 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(partial)
     }
 
-    /// H1 shared fee-bound & mandatory Hot Pool change check enforced in BOTH `validate_bft_action`
-    /// and `sign_local_melt_batch` so a Byzantine leader can never burn Hot Pool UTXOs as L1 fees.
+    /// H1 shared fee-bound, L1 relay-fee floor, & mandatory Hot Pool change check enforced in
+    /// BOTH `validate_bft_action` and `sign_local_melt_batch` so a leader can neither burn Hot
+    /// Pool UTXOs as L1 fees nor commit an unbroadcastable under-fee / oversized L1 transaction.
     #[allow(clippy::too_many_arguments)]
     pub(super) fn validate_melt_batch_fee_and_change(
         &self,
-        num_inputs: usize,
+        unsigned_tx: &Transaction,
+        inputs: &[PartialInput],
         num_melts: usize,
         total_in: u64,
         total_out: u64,
@@ -1511,6 +1693,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         fee_grains: u64,
         change_amount_grains: u64,
         has_change_output: bool,
+        enforce_relay_fee_floor: bool,
     ) -> FedResult<()> {
         if total_out != total_payout.saturating_add(change_amount_grains) {
             return Err(FedError::PolicyViolation(
@@ -1522,18 +1705,50 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 "melt batch input/output/fee conservation mismatch".into(),
             ));
         }
-        let estimated_fee = self.estimate_multisig_fee(num_inputs, num_melts + 1);
+        let distinct_auth = distinct_partial_input_addr_count(inputs);
+        let exact_signed_bytes = exact_signed_multisig_tx_bytes(
+            unsigned_tx,
+            distinct_auth,
+            self.config.threshold,
+            self.config.guardians.len() as u8,
+        );
+        let min_relay_fee = min_relay_fee_for_tx_bytes(exact_signed_bytes);
+        if enforce_relay_fee_floor {
+            if exact_signed_bytes > MAX_L1_TX_SIZE {
+                return Err(FedError::PolicyViolation(format!(
+                    "melt batch signed tx size {exact_signed_bytes} B exceeds MAX_L1_TX_SIZE ({MAX_L1_TX_SIZE} B)"
+                )));
+            }
+            if fee_grains < min_relay_fee {
+                return Err(FedError::PolicyViolation(format!(
+                    "melt batch fee_grains {fee_grains} below Scruple L1 minimum relay fee {min_relay_fee} grains for {exact_signed_bytes} B ({MIN_RELAY_FEE_PER_BYTE} grain/B)"
+                )));
+            }
+        }
+        let estimated_fee = self.estimate_multisig_fee(inputs.len(), num_melts + 1);
         let min_fee = self.config.hot_signer_policy.min_tx_fee_grains;
         let max_allowed_fee = estimated_fee
             .max(total_fee_reserve)
             .max(min_fee)
+            .max(min_relay_fee)
             .saturating_add(DUST_FLOOR);
         if fee_grains > max_allowed_fee {
             return Err(FedError::PolicyViolation(format!(
                 "melt batch fee_grains {fee_grains} exceeds maximum allowed {max_allowed_fee}"
             )));
         }
-        let expected_fee = estimated_fee.min(total_fee_reserve.max(min_fee));
+        let with_change_bytes = if has_change_output {
+            exact_signed_bytes
+        } else {
+            exact_signed_bytes.saturating_add(MAX_OUTPUT_ENCODED_LEN)
+        };
+        let legacy_expected_fee = estimated_fee.min(total_fee_reserve.max(min_fee));
+        let expected_fee = compute_melt_batch_fee(
+            with_change_bytes,
+            total_fee_reserve,
+            &self.config.hot_signer_policy,
+        )
+        .max(legacy_expected_fee);
         let expected_raw_change = total_in
             .saturating_sub(total_payout)
             .saturating_sub(expected_fee);
@@ -1616,9 +1831,18 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             last_tree_snap = Some((target_tree, tree_meta.leaf_count, tree_meta.current_root));
         }
 
-        // Unused melt fee reserve (fee_reserves - actual L1 miner fee) accrues to fee_reserve_grains.
-        let surplus_fee = total_fee_reserves.saturating_sub(batch.fee_grains);
-        state.fee_reserve_grains = state.fee_reserve_grains.saturating_add(surplus_fee);
+        // Unused melt fee reserve accrues to `fee_reserve_grains`, while any L1 miner fee above
+        // `total_fee_reserves` (e.g., heavily fragmented multi-input batch meeting `1 grain/B`)
+        // draws down `fee_reserve_grains` so reserve accounting remains accurate.
+        if total_fee_reserves >= batch.fee_grains {
+            state.fee_reserve_grains = state
+                .fee_reserve_grains
+                .saturating_add(total_fee_reserves - batch.fee_grains);
+        } else {
+            state.fee_reserve_grains = state
+                .fee_reserve_grains
+                .saturating_sub(batch.fee_grains - total_fee_reserves);
+        }
 
         batch.state = MeltBatchState::Confirmed;
         FedStorage::write_melt_batch_in_wtx(wtx, batch)?;

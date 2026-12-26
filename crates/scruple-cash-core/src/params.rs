@@ -18,6 +18,12 @@ pub const DUST_FLOOR: u64 = 5_000;
 /// Non-consensus mempool/relay & wallet standardness cap on outputs per L1 transaction.
 pub const MAX_STANDARD_TX_OUTPUTS: usize = 64;
 
+/// Minimum L1 transaction relay fee in grains per serialized byte (matches `scruple::params::MIN_RELAY_FEE_PER_BYTE`).
+pub const MIN_RELAY_FEE_PER_BYTE: u64 = 1;
+
+/// Maximum serialized Scruple L1 transaction size in bytes (matches `scruple::params::MAX_TX_SIZE`).
+pub const MAX_L1_TX_SIZE: usize = 100_000;
+
 /// Maximum number of cosigner public keys allowed in a Scruple v2 multisig address / auth entry.
 pub const MAX_MULTISIG_KEYS: usize = 15;
 
@@ -330,6 +336,8 @@ mod tests {
 
         assert_eq!(DUST_FLOOR, 5_000);
         assert_eq!(MAX_STANDARD_TX_OUTPUTS, 64);
+        assert_eq!(MIN_RELAY_FEE_PER_BYTE, 1);
+        assert_eq!(MAX_L1_TX_SIZE, 100_000);
         assert_eq!(MAX_MULTISIG_KEYS, 15);
         assert_eq!(GRAINS_PER_SCRUPLE, 100_000_000);
         assert_eq!(TREE_DEPTH, 28);
