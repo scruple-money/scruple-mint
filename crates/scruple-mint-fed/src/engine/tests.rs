@@ -10411,3 +10411,622 @@ fn mainnet_fragmented_hot_pool_coin_selection_relay_fee_and_bft_guards() {
         MeltState::Confirmed
     );
 }
+
+#[test]
+fn restart_syncs_hot_signer_policy_preserving_outflow_log_and_circuit_breaker() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("fed.redb");
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+
+    let open_engine = |policy: HotSignerPolicy| {
+        let bft_kp = GuardianBftKeypair::from_seed(0, &[10u8; 32]);
+        let cold_seed = [50u8; 64];
+        let hot_seed = [100u8; 64];
+        let descs = vec![GuardianDescriptor {
+            guardian_id: 0,
+            name: "g0".into(),
+            url: "https://g0.devnet.scruple.test".into(),
+            mldsa65_pk: bft_kp.public_key.to_vec(),
+            cold_master_pk: derive_multisig_pubkey(&cold_seed, COLD_VAULT_ACCOUNT, 0),
+            hot_master_pk: derive_multisig_pubkey(&hot_seed, crate::vault::HOT_POOL_ACCOUNT, 0),
+        }];
+        let mut cfg =
+            FederationConfig::default_for_network(Network::Devnet, 1, descs.clone(), 1_800_000_000);
+        cfg.l1_policy.standard_confirmations = 1;
+        cfg.hot_signer_policy = policy;
+        let quorum = GuardianQuorum::new(1, &descs, vec![bft_kp]).unwrap();
+        let vault_keys = VaultKeyManager::from_seeds_for_setup(
+            Network::Devnet,
+            1,
+            &[cold_seed],
+            vec![hot_seed],
+            4,
+        )
+        .unwrap();
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::open(&db_path).unwrap(),
+            rpc.clone(),
+            TestDigestStarkVerifier,
+        )
+        .unwrap()
+    };
+
+    let initial_policy = HotSignerPolicy {
+        hot_pool_cap_grains: 10_000_000,
+        hot_refill_threshold_grains: 1_000_000,
+        hot_hourly_rate_limit_grains: 100_000,
+        hot_daily_rate_limit_grains: 200_000,
+        fee_rate_grains_per_byte: 2,
+        min_tx_fee_grains: 500,
+        max_rbf_fee_grains: 500_000,
+    };
+
+    let rx_hash = [0x95u8; 32];
+    let rx_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+
+    let queue_single_melt =
+        |engine: &FederationEngine<MockScrupleL1Rpc, TestDigestStarkVerifier>,
+         note: &Note,
+         anchor_root: Hash32,
+         req_id: &str,
+         payout_grains: u64,
+         change_secret: Hash32|
+         -> String {
+            let fed_id = engine.federation_id();
+            let mq = engine
+                .create_melt_quote(MeltQuoteRequest {
+                    address: rx_addr.clone(),
+                    amount_grains: payout_grains,
+                    speed: MeltSpeed::Batched,
+                })
+                .unwrap();
+            let melt_amt = payout_grains + mq.fee_reserve_grains;
+            let chg_cm = Note::new_bearer(fed_id, 0, note.amount - melt_amt, change_secret)
+                .unwrap()
+                .commitment()
+                .unwrap();
+            let nf = note.nullifier().unwrap();
+            let mbd = compute_melt_bind_digest_with_refund(
+                req_id,
+                &mq.quote_id,
+                ADDR_VERSION_SQISIGN_L1,
+                &rx_hash,
+                payout_grains,
+                &[0u8; 32],
+                &BEARER_LOCK_HASH,
+                &[],
+                None,
+            );
+            let stmt = SwapMeltStatement {
+                federation_id: fed_id,
+                in_tree_id: 0,
+                out_tree_id: 0,
+                anchor_root,
+                nullifiers: vec![nf],
+                out_commitments: vec![chg_cm],
+                in_lock_hashes: vec![BEARER_LOCK_HASH],
+                melt_amount: melt_amt,
+                fee: 0,
+                bind_digest: mbd,
+            };
+            let _mresp = engine
+                .melt(MeltRequest {
+                    request_id: req_id.into(),
+                    quote_id: mq.quote_id.clone(),
+                    in_tree_id: 0,
+                    out_tree_id: 0,
+                    anchor_root,
+                    nullifiers: vec![nf],
+                    out_commitments: vec![chg_cm],
+                    in_lock_hashes: vec![BEARER_LOCK_HASH],
+                    fee: 0,
+                    bind_digest: mbd,
+                    stark_proof_b64: BASE64_STD
+                        .encode(TestDigestStarkVerifier::make_test_proof(&stmt)),
+                    lock_witnesses: vec![],
+                    refund_note_id: None,
+                    refund_lock_hash: None,
+                    refund_recovery_hint: None,
+                    recovery_hints: vec![],
+                })
+                .unwrap();
+            mq.quote_id
+        };
+
+    // 1. Initial boot: fund Hot Pool with 300_000 grains (3 x 100_000 notes) and confirm a
+    //    60_000-grain melt batch to populate persisted `outflow_log`.
+    let (note2, note3, root_after_mints) = {
+        let engine = open_engine(initial_policy.clone());
+        let fed_id = engine.federation_id();
+        let q = engine.create_mint_quote(test_mq_req(300_000)).unwrap();
+        let (ver, hash) = parse_bech32m_for_network(&q.address, Network::Devnet).unwrap();
+        rpc.credit_confirmed_outputs(vec![Output::new(ver, hash, 300_000)]);
+        rpc.mine_empty_blocks(1);
+        engine.tick_l1_sync().unwrap();
+
+        let n1 = Note::new_bearer(fed_id, 0, 100_000, [0xA1; 32]).unwrap();
+        let n2 = Note::new_bearer(fed_id, 0, 100_000, [0xA2; 32]).unwrap();
+        let n3 = Note::new_bearer(fed_id, 0, 100_000, [0xA3; 32]).unwrap();
+        let mint_resp = engine
+            .mint(signed_mint_req(
+                &fed_id,
+                q.quote_id,
+                0,
+                300_000,
+                vec![
+                    MintOutputSpec {
+                        amount: n1.amount,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n1.note_id(),
+                        recovery_hint: None,
+                    },
+                    MintOutputSpec {
+                        amount: n2.amount,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n2.note_id(),
+                        recovery_hint: None,
+                    },
+                    MintOutputSpec {
+                        amount: n3.amount,
+                        lock_hash: BEARER_LOCK_HASH,
+                        note_id: n3.note_id(),
+                        recovery_hint: None,
+                    },
+                ],
+            ))
+            .unwrap();
+
+        let mq1 = queue_single_melt(&engine, &n1, mint_resp.new_root, "m1", 60_000, [0xB1; 32]);
+        let rep1 = engine.tick_melt_batch().unwrap();
+        assert_eq!(rep1.melts_broadcast, 1);
+        rpc.mine_mempool_block();
+        engine.tick_l1_sync().unwrap();
+        assert_eq!(
+            engine.get_melt_quote(&mq1).unwrap().state,
+            MeltState::Confirmed
+        );
+
+        let snap = engine.reserves_snapshot().unwrap();
+        assert_eq!(snap.hot_hourly_outflow_grains, 60_000);
+        assert_eq!(snap.hot_daily_outflow_grains, 60_000);
+        (n2, n3, mint_resp.new_root)
+    };
+
+    let make_approved = |payout: u64| {
+        vec![crate::vault::ApprovedMeltPayout {
+            quote_id: "probe".into(),
+            recipient_addr_version: ADDR_VERSION_SQISIGN_L1,
+            recipient_addr_hash: rx_hash,
+            payout_amount_grains: payout,
+            fee_reserve_grains: 5_000,
+            bind_digest: [0x11; 32],
+            nullifiers_locked: true,
+        }]
+    };
+
+    // 2. Restart with UNCHANGED policy: zero write tx, identical policy & preserved outflow_log.
+    {
+        let engine = open_engine(initial_policy.clone());
+        assert_eq!(
+            engine.storage_write_revision(),
+            0,
+            "restarting with unchanged HotSignerPolicy must not issue an unnecessary write tx"
+        );
+        let ts = engine.info().unwrap().epoch_timestamp;
+        let g = engine.inner.lock().unwrap();
+        assert_eq!(g.hot_signer.policy, initial_policy);
+        assert_eq!(g.hot_signer.outflow_log, vec![(ts, 60_000)]);
+        assert!(g.hot_signer.circuit_breaker_reason.is_none());
+        // 60_000 + 50_000 = 110_000 > 100_000 must still fail under unchanged policy.
+        assert!(matches!(
+            g.hot_signer
+                .check_melt_batch_deterministic_policy(ts, &make_approved(50_000), true),
+            Err(FedError::PolicyViolation(_))
+        ));
+    }
+
+    // 3. Restart with UPDATED policy (all 7 fields changed, hourly 100_000 -> 150_000,
+    //    daily 200_000 -> 300_000): synced in memory AND on disk while preserving outflow_log.
+    let updated_policy = HotSignerPolicy {
+        hot_pool_cap_grains: 20_000_000,
+        hot_refill_threshold_grains: 2_000_000,
+        hot_hourly_rate_limit_grains: 150_000,
+        hot_daily_rate_limit_grains: 300_000,
+        fee_rate_grains_per_byte: 4,
+        min_tx_fee_grains: 1_000,
+        max_rbf_fee_grains: 900_000,
+    };
+    {
+        let engine = open_engine(updated_policy.clone());
+        assert_eq!(
+            engine.storage_write_revision(),
+            1,
+            "policy change on restart must persist the synced IsolatedHotSigner immediately"
+        );
+        let ts = engine.info().unwrap().epoch_timestamp;
+        {
+            let g = engine.inner.lock().unwrap();
+            assert_eq!(g.hot_signer.policy, updated_policy);
+            assert_eq!(g.hot_signer.outflow_log, vec![(ts, 60_000)]);
+            // Preserved outflow_log check: 100_000 alone <= 150_000, but 60_000 + 100_000 = 160_000 > 150_000!
+            assert!(matches!(
+                g.hot_signer.check_melt_batch_deterministic_policy(
+                    ts,
+                    &make_approved(100_000),
+                    true
+                ),
+                Err(FedError::PolicyViolation(_))
+            ));
+        }
+        let persisted = engine.storage.load_hot_signer().unwrap().unwrap();
+        assert_eq!(persisted.policy, updated_policy);
+        assert_eq!(persisted.outflow_log, vec![(ts, 60_000)]);
+
+        // A real 60_000-grain melt (60_000 + 60_000 = 120_000 > old 100_000, <= new 150_000)
+        // MUST now succeed and broadcast!
+        let mq2 = queue_single_melt(&engine, &note2, root_after_mints, "m2", 60_000, [0xB2; 32]);
+        let rep2 = engine.tick_melt_batch().unwrap();
+        assert_eq!(rep2.melts_broadcast, 1);
+        rpc.mine_mempool_block();
+        engine.tick_l1_sync().unwrap();
+        assert_eq!(
+            engine.get_melt_quote(&mq2).unwrap().state,
+            MeltState::Confirmed
+        );
+
+        let snap = engine.reserves_snapshot().unwrap();
+        assert_eq!(snap.hot_hourly_outflow_grains, 120_000);
+        assert_eq!(snap.hot_daily_outflow_grains, 120_000);
+
+        // Trip the circuit breaker before the next restart to prove it is never wiped on policy sync.
+        {
+            let mut g = engine.inner.lock().unwrap();
+            let _ = engine
+                .trip_and_persist_hot_signer(&mut g, "persisted trip reason".into())
+                .unwrap();
+        }
+    }
+
+    // 4. Restart with LOWERED policy (hourly 150_000 -> 110_000) while circuit breaker is tripped:
+    //    policy updates, circuit_breaker_reason & outflow_log remain intact!
+    let lowered_policy = HotSignerPolicy {
+        hot_hourly_rate_limit_grains: 110_000,
+        hot_daily_rate_limit_grains: 250_000,
+        ..updated_policy
+    };
+    {
+        let engine = open_engine(lowered_policy.clone());
+        let ts = engine.info().unwrap().epoch_timestamp;
+
+        let solv = engine.solvency_snapshot().unwrap();
+        assert!(solv.circuit_breaker_tripped);
+        assert_eq!(
+            solv.circuit_breaker_reason.as_deref(),
+            Some("persisted trip reason")
+        );
+        let snap = engine.reserves_snapshot().unwrap();
+        assert_eq!(snap.hot_hourly_outflow_grains, 120_000);
+        assert_eq!(snap.hot_daily_outflow_grains, 120_000);
+
+        let persisted = engine.storage.load_hot_signer().unwrap().unwrap();
+        assert_eq!(persisted.policy, lowered_policy);
+        assert_eq!(
+            persisted.circuit_breaker_reason.as_deref(),
+            Some("persisted trip reason")
+        );
+        assert_eq!(persisted.outflow_log, vec![(ts, 60_000), (ts, 60_000)]);
+
+        // Queued melt while tripped MUST fail with CircuitBreakerTripped (not overwritten!).
+        let root_now = engine.merkle_root(0).unwrap().anchor_root;
+        let _ = queue_single_melt(&engine, &note3, root_now, "m3", 10_000, [0xB3; 32]);
+        let err = engine.tick_melt_batch().unwrap_err();
+        assert!(
+            matches!(err, FedError::CircuitBreakerTripped(ref r) if r == "persisted trip reason"),
+            "expected preserved CircuitBreakerTripped, got {err:?}"
+        );
+
+        // After operator resets the circuit breaker, the newly lowered 110_000 hourly limit
+        // MUST reject 120_000 + 10_000 = 130_000 > 110_000!
+        engine.reset_circuit_breaker().unwrap();
+        let g = engine.inner.lock().unwrap();
+        assert!(matches!(
+            g.hot_signer
+                .check_melt_batch_deterministic_policy(ts, &make_approved(10_000), true),
+            Err(FedError::PolicyViolation(_))
+        ));
+    }
+}
+
+#[test]
+fn distributed_bft_restart_policy_sync_converges_live_and_replay() {
+    use crate::vault::{build_single_guardian_setup, generate_local_guardian_keys_from_seeds};
+
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths: Vec<std::path::PathBuf> = (0..4)
+        .map(|i| dir.path().join(format!("guardian_{i}.redb")))
+        .collect();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let all = [0usize, 1, 2, 3];
+    let quorum3 = [0usize, 1, 2]; // Node 3 lags on batch #2 to test replay_committed_entry!
+
+    // Generate guardian keys once and reuse them across restart (just like federation.json +
+    // guardian-secret.json in production).
+    let mut secrets = Vec::with_capacity(4);
+    let mut bundles = Vec::with_capacity(4);
+    for i in 0..4u8 {
+        let gid = i + 1;
+        let (_cold, secret, bundle) = generate_local_guardian_keys_from_seeds(
+            gid,
+            format!("guardian-{gid}"),
+            format!("https://g{gid}.scruple.local"),
+            format!("https://g{gid}-p2p.scruple.local"),
+            2,
+            4,
+            [0x40u8.wrapping_add(gid); 64],
+            [0x80u8.wrapping_add(gid); 64],
+            [0x10u8.wrapping_add(gid); 32],
+        )
+        .unwrap();
+        secrets.push(secret);
+        bundles.push(bundle);
+    }
+
+    let open_cluster = |hourly_limit: u64, daily_limit: u64| {
+        secrets
+            .iter()
+            .enumerate()
+            .map(|(idx, secret)| {
+                let (descriptors, quorum, vault_keys) =
+                    build_single_guardian_setup(Network::Devnet, 3, &bundles, secret).unwrap();
+                let mut cfg = FederationConfig::default_for_network(
+                    Network::Devnet,
+                    3,
+                    descriptors,
+                    1_750_000_000,
+                );
+                cfg.l1_policy.standard_confirmations = 1;
+                cfg.hot_signer_policy.hot_pool_cap_grains = 10_000_000;
+                cfg.hot_signer_policy.hot_hourly_rate_limit_grains = hourly_limit;
+                cfg.hot_signer_policy.hot_daily_rate_limit_grains = daily_limit;
+                FederationEngine::new(
+                    cfg,
+                    quorum,
+                    vault_keys,
+                    FedStorage::open(&db_paths[idx]).unwrap(),
+                    rpc.clone(),
+                    TestDigestStarkVerifier,
+                )
+                .unwrap()
+            })
+            .collect::<Vec<_>>()
+    };
+
+    let rx_hash = [0x99u8; 32];
+
+    // 1. Boot cluster with initial 100_000/hr, 200_000/day limits; fund 3 notes of 100_000 grains
+    //    each and commit + confirm batch #1 (60_000 grains) across all 4 guardians.
+    let (note2, note3, ts, fed_id_before, fp_before) = {
+        let nodes = open_cluster(100_000, 200_000);
+        let ts = nodes[0].info().unwrap().epoch_timestamp;
+        let fed_id_before = nodes[0].federation_id();
+        let fp_before = nodes[0].policy_fingerprint();
+
+        let (_, _, note1, _, mint1) =
+            dist_fund_and_mint_bearer(&nodes, &all, &rpc, ts, 100_000, [0xC1; 32], true);
+        let (_, _, note2, _, _) =
+            dist_fund_and_mint_bearer(&nodes, &all, &rpc, ts, 100_000, [0xC2; 32], true);
+        let (_, _, note3, _, _) =
+            dist_fund_and_mint_bearer(&nodes, &all, &rpc, ts, 100_000, [0xC3; 32], true);
+
+        let mq1 = dist_create_and_submit_melt(
+            &nodes,
+            &all,
+            ts,
+            &note1,
+            mint1.new_root,
+            "dist_pol_m1",
+            rx_hash,
+            60_000,
+            [0xD1; 32],
+        );
+        let act1 = nodes[0]
+            .build_melt_batch_proposal_action()
+            .unwrap()
+            .expect("must build melt batch #1");
+        let batch_id1 = match &act1 {
+            BftAction::ProposeMeltBatch { batch_id, .. } => batch_id.clone(),
+            other => panic!("expected ProposeMeltBatch, got {other:?}"),
+        };
+        run_bft_round(&nodes, &all, 0, ts, act1);
+
+        let partials1: Vec<_> = quorum3
+            .iter()
+            .map(|&i| nodes[i].sign_local_melt_batch(&batch_id1).unwrap())
+            .collect();
+        let (txid1, raw1) = nodes[0]
+            .verify_and_assemble_melt_batch(&batch_id1, &partials1)
+            .unwrap();
+        rpc.submit_tx(&Transaction::from_bytes(&raw1).unwrap(), true)
+            .unwrap();
+        rpc.mine_mempool_block();
+        let obs1: Vec<TxConfirmObservation> = quorum3
+            .iter()
+            .map(|&i| nodes[i].collect_local_tx_observations(&[txid1]).unwrap()[0].clone())
+            .collect();
+        run_bft_round(
+            &nodes,
+            &all,
+            0,
+            ts,
+            BftAction::ConfirmMeltBatch {
+                batch_id: batch_id1,
+                confirmations: 1,
+                observations: obs1,
+            },
+        );
+        assert_eq!(
+            nodes[0].get_melt_quote(&mq1.quote_id).unwrap().state,
+            MeltState::Confirmed
+        );
+        for &i in &all {
+            assert_eq!(
+                nodes[i]
+                    .reserves_snapshot()
+                    .unwrap()
+                    .hot_hourly_outflow_grains,
+                60_000
+            );
+        }
+        (note2, note3, ts, fed_id_before, fp_before)
+    };
+
+    // 2. Restart ALL 4 guardians on the SAME persisted `redb` files with raised 150_000/hr,
+    //    300_000/day limits!
+    let nodes = open_cluster(150_000, 300_000);
+    for &i in &all {
+        nodes[i].sync_vault_utxos_from_l1().unwrap();
+        assert_eq!(nodes[i].federation_id(), fed_id_before);
+        assert_ne!(nodes[i].policy_fingerprint(), fp_before);
+        assert_eq!(
+            nodes[i]
+                .info()
+                .unwrap()
+                .custody
+                .hot_hourly_rate_limit_grains,
+            150_000
+        );
+        assert_eq!(
+            nodes[i]
+                .storage
+                .load_hot_signer()
+                .unwrap()
+                .unwrap()
+                .policy
+                .hot_hourly_rate_limit_grains,
+            150_000
+        );
+        assert_eq!(
+            nodes[i]
+                .reserves_snapshot()
+                .unwrap()
+                .hot_hourly_outflow_grains,
+            60_000,
+            "guardian {i} must preserve pre-restart outflow_log"
+        );
+    }
+
+    // 3. Queue melt #2 for 60_000 grains (cumulative 120_000 > old 100_000, <= new 150_000) across
+    //    all 4 nodes, then commit ProposeMeltBatch on quorum [0, 1, 2] while node 3 lags.
+    let root2 = nodes[0].merkle_root(0).unwrap().anchor_root;
+    let _mq2 = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        ts,
+        &note2,
+        root2,
+        "dist_pol_m2",
+        rx_hash,
+        60_000,
+        [0xD2; 32],
+    );
+    let act2 = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("must build melt batch #2");
+    let batch_id2 = match &act2 {
+        BftAction::ProposeMeltBatch { batch_id, .. } => batch_id.clone(),
+        other => panic!("expected ProposeMeltBatch, got {other:?}"),
+    };
+    run_bft_round(&nodes, &quorum3, 0, ts, act2);
+
+    // Partial signing on restarted nodes 0..=2 MUST succeed without tripping circuit breaker!
+    let partials2: Vec<_> = quorum3
+        .iter()
+        .map(|&i| nodes[i].sign_local_melt_batch(&batch_id2).unwrap())
+        .collect();
+    let (txid2, raw2) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id2, &partials2)
+        .unwrap();
+    rpc.submit_tx(&Transaction::from_bytes(&raw2).unwrap(), true)
+        .unwrap();
+    rpc.mine_mempool_block();
+
+    // Catch up lagging restarted node 3 via `replay_committed_entry` -> MUST accept batch #2
+    // under the synced 150_000/hr policy and converge to exact same state and outflow total!
+    let seq3 = nodes[3].bft_replica_state().unwrap().current_epoch_seq;
+    let missed = nodes[0].bft_log_from(seq3 + 1, 16).unwrap();
+    assert_eq!(missed.len(), 1);
+    nodes[3]
+        .replay_committed_entry(&missed[0])
+        .expect("restarted lagging guardian must replay ProposeMeltBatch under synced policy");
+
+    let obs2: Vec<TxConfirmObservation> = quorum3
+        .iter()
+        .map(|&i| nodes[i].collect_local_tx_observations(&[txid2]).unwrap()[0].clone())
+        .collect();
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        ts,
+        BftAction::ConfirmMeltBatch {
+            batch_id: batch_id2,
+            confirmations: 1,
+            observations: obs2,
+        },
+    );
+    for &i in &all {
+        assert!(
+            !nodes[i]
+                .solvency_snapshot()
+                .unwrap()
+                .circuit_breaker_tripped
+        );
+        assert_eq!(
+            nodes[i]
+                .reserves_snapshot()
+                .unwrap()
+                .hot_hourly_outflow_grains,
+            120_000,
+            "guardian {i} must preserve cumulative 60_000 (pre-restart) + 60_000 (post-restart)"
+        );
+    }
+
+    // 4. Queue melt #3 for 40_000 grains (alone <= 150_000, but cumulative 120_000 + 40_000 =
+    //    160_000 > new 150_000) -> live BFT `handle_prepare` MUST reject with PolicyViolation!
+    for &i in &all {
+        nodes[i].sync_vault_utxos_from_l1().unwrap();
+    }
+    let root3 = nodes[0].merkle_root(0).unwrap().anchor_root;
+    let _mq3 = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        ts,
+        &note3,
+        root3,
+        "dist_pol_m3",
+        rx_hash,
+        40_000,
+        [0xD3; 32],
+    );
+    let act3 = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("must build melt batch #3 candidate");
+    let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let leader_gid = nodes[0].expected_leader(next_seq, 0);
+    let leader_idx = all
+        .iter()
+        .copied()
+        .find(|&i| nodes[i].quorum().local_guardian_id() == Some(leader_gid))
+        .unwrap();
+    let prop3 = nodes[leader_idx].build_proposal(0, ts, act3).unwrap();
+    let err = nodes[leader_idx].handle_prepare(&prop3).unwrap_err();
+    assert!(
+        matches!(err, FedError::PolicyViolation(ref msg) if msg.contains("hourly outflow rate limit")),
+        "expected hourly rate-limit rejection proving pre-restart outflow_log was preserved, got {err:?}"
+    );
+}

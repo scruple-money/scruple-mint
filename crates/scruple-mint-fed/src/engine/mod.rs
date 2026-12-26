@@ -475,9 +475,28 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         "persisted database belongs to a different federation_id".into(),
                     ));
                 }
-                let signer = storage
-                    .load_hot_signer()?
-                    .unwrap_or_else(|| IsolatedHotSigner::new(config.hot_signer_policy.clone()));
+                let signer = match storage.load_hot_signer()? {
+                    Some(mut signer) => {
+                        // Sync policy parameters from the active FederationConfig so restarts with
+                        // updated limits/fees (or CLI overrides) enforce the same HotSignerPolicy
+                        // as GET /v1/info, policy_fingerprint(), and freshly synced guardians,
+                        // while strictly preserving persisted outflow_log and circuit_breaker_reason.
+                        if signer.policy != config.hot_signer_policy {
+                            signer.policy = config.hot_signer_policy.clone();
+                            let wtx = storage.begin_write()?;
+                            FedStorage::write_hot_signer_in_wtx(&wtx, &signer)?;
+                            commit_wtx(wtx)?;
+                        }
+                        signer
+                    }
+                    None => {
+                        let signer = IsolatedHotSigner::new(config.hot_signer_policy.clone());
+                        let wtx = storage.begin_write()?;
+                        FedStorage::write_hot_signer_in_wtx(&wtx, &signer)?;
+                        commit_wtx(wtx)?;
+                        signer
+                    }
+                };
                 (existing, signer)
             }
             None => {
