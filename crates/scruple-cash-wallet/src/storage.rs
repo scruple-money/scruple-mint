@@ -193,6 +193,50 @@ pub struct PendingSendRecord {
     pub recovery_hints: Vec<RecoveryHintEnvelope>,
     pub fee_grains: u64,
     pub memo: String,
+    /// Allocated monotonic `send_counters` index for `recipient_secret` when deterministically
+    /// derived via `derive_send_note_secret` (`None` when a caller-provided `secret_override` was used).
+    #[serde(default)]
+    pub recipient_send_counter: Option<u32>,
+}
+
+/// Lifecycle state of an outgoing sent eCash token tracked in the wallet's encrypted outbox.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+pub enum SentTokenState {
+    Unclaimed,
+    ClaimedByRecipient,
+    ReclaimedBySelf,
+}
+
+impl SentTokenState {
+    /// Return `true` when this sent token has reached a final state (`ClaimedByRecipient` or
+    /// `ReclaimedBySelf`) and can safely be dismissed from local history.
+    pub fn is_terminal(self) -> bool {
+        matches!(self, Self::ClaimedByRecipient | Self::ReclaimedBySelf)
+    }
+}
+
+/// Persisted record of an outgoing sent eCash token stored in the encrypted wallet outbox
+/// so users can reopen, re-share, check claim status, or reclaim unclaimed bearer tokens.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SentTokenRecord {
+    pub id: String,
+    #[serde(with = "hex32")]
+    pub fed_id: Hash32,
+    pub tree_id: u32,
+    pub leaf_index: u32,
+    pub amount_grains: u64,
+    pub fee_grains: u64,
+    pub memo: String,
+    pub token: String,
+    #[serde(with = "hex32")]
+    pub nullifier: Hash32,
+    pub created_unix: u64,
+    pub state: SentTokenState,
+    #[serde(default)]
+    pub send_counter: Option<u32>,
+    #[serde(default)]
+    pub has_lock_descriptor: bool,
 }
 
 /// Mode under which a persisted `PendingReceiveRecord` should be resumed by `recover_pending()`.
@@ -323,10 +367,17 @@ pub struct WalletData {
     pub default_soft_balance_cap_grains: u64,
     /// Monotonic HD derivation counters per `(federation_id, tree_id)`. NEVER resets backward!
     pub counters: MonotonicCounterTracker,
+    /// Monotonic HD derivation counters per `(federation_id, tree_id)` for outgoing sent-note
+    /// secrets (`scruple-ecash-send-secret-v1`). NEVER resets backward!
+    #[serde(default)]
+    pub send_counters: MonotonicCounterTracker,
     /// Joined federations keyed by lowercase hex `federation_id`.
     pub federations: BTreeMap<String, FederationRecord>,
     /// All tracked notes across all joined federations.
     pub notes: Vec<WalletNote>,
+    /// Persisted outgoing sent eCash tokens keyed by `SentTokenRecord::id` (`request_id`).
+    #[serde(default)]
+    pub sent_tokens: BTreeMap<String, SentTokenRecord>,
     /// Active / recent L1 deposit mint quotes keyed by `quote_id`.
     #[serde(default)]
     pub pending_mint_quotes: BTreeMap<String, PendingMintQuoteRecord>,
@@ -363,8 +414,10 @@ impl WalletData {
             mnemonic,
             default_soft_balance_cap_grains,
             counters: MonotonicCounterTracker::new(),
+            send_counters: MonotonicCounterTracker::new(),
             federations: BTreeMap::new(),
             notes: Vec::new(),
+            sent_tokens: BTreeMap::new(),
             pending_mint_quotes: BTreeMap::new(),
             recent_issued_mint_quotes: BTreeMap::new(),
             pending_sends: BTreeMap::new(),
@@ -853,5 +906,58 @@ mod tests {
 
         let verify_store = WalletStore::new(dir.path(), Some("session-cache-passphrase".into()));
         assert_eq!(verify_store.load().unwrap().counters.peek(&fed, 0), 2);
+    }
+
+    #[test]
+    fn legacy_wallet_json_without_send_counters_and_sent_tokens_deserializes_cleanly() {
+        let dir = tempfile::tempdir().unwrap();
+        let mnemonic = generate_mnemonic_24().unwrap().to_string();
+        let legacy_json = serde_json::json!({
+            "format": "plain",
+            "data": {
+                "version": 1,
+                "network": "devnet",
+                "mnemonic": mnemonic,
+                "default_soft_balance_cap_grains": DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+                "counters": { "next_counters": {} },
+                "federations": {},
+                "notes": []
+            }
+        });
+        let store = WalletStore::new(dir.path(), None);
+        fs::write(
+            store.path(),
+            serde_json::to_vec_pretty(&legacy_json).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = store.load().unwrap();
+        assert_eq!(loaded.mnemonic, mnemonic);
+        assert!(loaded.sent_tokens.is_empty());
+        assert_eq!(loaded.send_counters.peek(&[0x11u8; 32], 0), 0);
+
+        // Legacy PendingSendRecord without `recipient_send_counter` also deserializes cleanly.
+        let legacy_pending_send = serde_json::json!({
+            "request_id": "swap_send_legacy",
+            "fed_id": hex::encode([0x11u8; 32]),
+            "suite_id": 1,
+            "gateway_url": "https://mint.example.com",
+            "in_tree_id": 0,
+            "out_tree_id": 0,
+            "input_note_ids": ["note_00000001"],
+            "input_nullifiers": [hex::encode([0x22u8; 32])],
+            "change_counter": 1,
+            "change_amount": 10_000,
+            "recipient_secret": hex::encode([0x33u8; 32]),
+            "recipient_amount": 5_000,
+            "recipient_lock_desc": null,
+            "out_commitments": [hex::encode([0x44u8; 32])],
+            "bind_digest": hex::encode([0x55u8; 32]),
+            "recovery_hints": [],
+            "fee_grains": 1,
+            "memo": "legacy"
+        });
+        let parsed_ps: PendingSendRecord = serde_json::from_value(legacy_pending_send).unwrap();
+        assert_eq!(parsed_ps.recipient_send_counter, None);
     }
 }

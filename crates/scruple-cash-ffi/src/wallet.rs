@@ -20,7 +20,7 @@ use crate::types::{
     FfiFederationSummary, FfiHtlcInvoice, FfiHtlcNoteResult, FfiMeltQuote, FfiMeltSpeed,
     FfiMeltSubmission, FfiMintQuote, FfiMintResult, FfiNetwork, FfiPendingMelt, FfiPendingReceive,
     FfiPendingSend, FfiReceiveResult, FfiRecoverySummary, FfiRestoreSummary, FfiRestoredWallet,
-    FfiSendResult, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
+    FfiSendResult, FfiSentToken, FfiTokenInfo, FfiWalletNote, FfiWalletSnapshot,
 };
 
 fn parse_hash32_hex(label: &str, value: &str) -> FfiResult<Hash32> {
@@ -54,6 +54,7 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
     let raw_balances = wallet.balances();
     let mut total_unspent_grains: u64 = 0;
     let mut total_pending_send_grains: u64 = 0;
+    let mut total_unclaimed_sent_grains: u64 = 0;
     let mut total_pending_melt_grains: u64 = 0;
     let mut total_retired_tree_grains: u64 = 0;
 
@@ -61,6 +62,8 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
     for b in raw_balances {
         total_unspent_grains = total_unspent_grains.saturating_add(b.unspent_grains);
         total_pending_send_grains = total_pending_send_grains.saturating_add(b.pending_send_grains);
+        total_unclaimed_sent_grains =
+            total_unclaimed_sent_grains.saturating_add(b.unclaimed_sent_grains);
         total_pending_melt_grains = total_pending_melt_grains.saturating_add(b.pending_melt_grains);
         total_retired_tree_grains = total_retired_tree_grains.saturating_add(b.retired_tree_grains);
         balances.push(b.into());
@@ -70,6 +73,7 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
     let federations: Vec<FfiFederationSummary> =
         data.federations.values().map(Into::into).collect();
     let notes: Vec<FfiWalletNote> = data.notes.iter().map(Into::into).collect();
+    let sent_tokens: Vec<FfiSentToken> = wallet.sent_tokens(None).iter().map(Into::into).collect();
     let pending_mints: Vec<FfiMintQuote> =
         data.pending_mint_quotes.values().map(Into::into).collect();
     let pending_sends: Vec<FfiPendingSend> = data.pending_sends.values().map(Into::into).collect();
@@ -82,11 +86,13 @@ fn build_snapshot(wallet: &Wallet, sqisign_pubkey_hex: &str) -> FfiWalletSnapsho
         sqisign_pubkey_hex: sqisign_pubkey_hex.to_string(),
         total_unspent_grains,
         total_pending_send_grains,
+        total_unclaimed_sent_grains,
         total_pending_melt_grains,
         total_retired_tree_grains,
         federations,
         balances,
         notes,
+        sent_tokens,
         pending_mints,
         pending_sends,
         pending_receives,
@@ -372,6 +378,42 @@ impl FfiWallet {
         let mut w = self.inner.lock().await;
         let res = w.resume_pending_send(&request_id).await?;
         Ok(res.into())
+    }
+
+    /// Return persisted outgoing sent tokens (optionally filtered to one federation), newest first.
+    pub async fn sent_tokens(&self, federation_id: Option<String>) -> FfiResult<Vec<FfiSentToken>> {
+        let fed_id = match federation_id {
+            Some(ref s) if !s.trim().is_empty() => Some(parse_hash32_hex("federation_id", s)?),
+            _ => None,
+        };
+        let w = self.inner.lock().await;
+        Ok(w.sent_tokens(fed_id.as_ref())
+            .iter()
+            .map(Into::into)
+            .collect())
+    }
+
+    /// Quorum-check all `Unclaimed` outgoing sent tokens on `federation_id` and return the count
+    /// of records whose state transitioned.
+    pub async fn sync_sent_token_states(&self, federation_id: String) -> FfiResult<u64> {
+        let fed_id = parse_hash32_hex("federation_id", &federation_id)?;
+        let mut w = self.inner.lock().await;
+        let updated = w.sync_sent_token_states(&fed_id).await?;
+        Ok(updated as u64)
+    }
+
+    /// Reclaim an `Unclaimed` outgoing bearer sent token back into this wallet's balance.
+    pub async fn reclaim_sent_token(&self, sent_id: String) -> FfiResult<FfiReceiveResult> {
+        let mut w = self.inner.lock().await;
+        let (note, swap) = w.reclaim_sent_token(&sent_id).await?;
+        Ok(FfiReceiveResult::new(&note, &swap))
+    }
+
+    /// Dismiss a terminal (`ClaimedByRecipient` / `ReclaimedBySelf`) sent token record from local
+    /// history. Refuses to delete `Unclaimed` tokens.
+    pub async fn dismiss_sent_token(&self, sent_id: String) -> FfiResult<bool> {
+        let mut w = self.inner.lock().await;
+        Ok(w.dismiss_sent_token(&sent_id)?)
     }
 
     /// Receive an incoming `scashA...` token with mandatory swap-on-receipt into a fresh

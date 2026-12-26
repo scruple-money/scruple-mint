@@ -30,6 +30,8 @@ pub const DOMAIN_NULLIFIER: &[u8] = b"scruple-ecash-nf-v1";
 pub const DOMAIN_MERKLE_LEAF: &[u8] = b"scruple-ecash-mleaf-v1";
 pub const DOMAIN_MERKLE_NODE: &[u8] = b"scruple-ecash-mnode-v1";
 pub const DOMAIN_SECRET: &[u8] = b"scruple-ecash-secret-v1";
+/// Domain separation tag for deterministic outgoing sent-note secret derivation (sender-side recovery).
+pub const DOMAIN_SEND_SECRET: &[u8] = b"scruple-ecash-send-secret-v1";
 /// Optional application-layer context-bound note secret derivation (SIP-0002 §3.7).
 pub const DOMAIN_CONTEXT: &[u8] = b"scruple-ecash-context-v1";
 pub const DOMAIN_HINT: &[u8] = b"scruple-ecash-hint-v1";

@@ -34,14 +34,14 @@ pub use crypto::{
     BIND_CONTEXT_SWAP, DOMAIN_BIND, DOMAIN_COMMITMENT, DOMAIN_CONTEXT, DOMAIN_EPOCH_ATTEST,
     DOMAIN_FEDERATION, DOMAIN_HINT, DOMAIN_HTLC, DOMAIN_MERKLE_LEAF, DOMAIN_MERKLE_NODE,
     DOMAIN_MINT_CLAIM, DOMAIN_MINT_CLAIM_HD, DOMAIN_MINT_QUOTE, DOMAIN_MINT_QUOTE_V2,
-    DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SPEND, DOMAIN_TOKEN,
-    HASH_LEN, MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
+    DOMAIN_NOTE_ID, DOMAIN_NULLIFIER, DOMAIN_P2PK, DOMAIN_SECRET, DOMAIN_SEND_SECRET, DOMAIN_SPEND,
+    DOMAIN_TOKEN, HASH_LEN, MLDSA65_BFT_CONTEXT, REFUND_HINT_SENTINEL,
 };
 pub use error::{CoreError, CoreResult};
 pub use hd::{
     decrypt_recovery_hint, derive_hint_key, derive_hint_nonce, derive_hint_nonce_for_payload,
-    derive_hint_tag, derive_mint_claim_keypair, derive_note_secret, encrypt_recovery_hint,
-    generate_mnemonic_24, mnemonic_to_master_seed, parse_mnemonic_24,
+    derive_hint_tag, derive_mint_claim_keypair, derive_note_secret, derive_send_note_secret,
+    encrypt_recovery_hint, generate_mnemonic_24, mnemonic_to_master_seed, parse_mnemonic_24,
     validate_recovery_hint_ciphertext, MonotonicCounterTracker, RecoveryHintPlaintext,
     HINT_CIPHERTEXT_LEN, HINT_LEGACY_CIPHERTEXT_LEN, HINT_NONCE_LEN, HINT_PLAINTEXT_LEN,
 };
