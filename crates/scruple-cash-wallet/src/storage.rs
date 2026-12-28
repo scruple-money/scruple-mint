@@ -323,10 +323,6 @@ fn default_true() -> bool {
     true
 }
 
-fn is_true(v: &bool) -> bool {
-    *v
-}
-
 fn default_next_subseed_index() -> u32 {
     1
 }
@@ -520,11 +516,12 @@ pub struct WalletData {
     )]
     pub next_subseed_index: u32,
     /// Whether sequential SIP-0003 slot allocation (`provision_next_sub_seed`) is confirmed safe
-    /// for this primary wallet. Defaults to `true` for freshly generated wallets (`Wallet::init`)
-    /// and legacy pre-SIP-0003 `wallet.json` files; initialized to `false` when a primary wallet
-    /// is imported or restored from an existing 24-word mnemonic (`Wallet::from_mnemonic` /
-    /// `Wallet::restore_from_mnemonic`) until `Wallet::confirm_next_subseed_index` is called.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
+    /// for this primary wallet. Explicitly serialized (`true` for freshly generated wallets via
+    /// `Wallet::init`, `false` when imported or restored from an existing 24-word mnemonic).
+    /// Legacy pre-SIP-0003 `wallet.json` files without this field load as `false` so existing
+    /// wallets confirm once via `Wallet::confirm_next_subseed_index` before allocating slot 1
+    /// (Issue #43).
+    #[serde(default)]
     pub subseed_allocation_confirmed: bool,
     /// Non-secret metadata for SIP-0003 child slots provisioned from this primary wallet.
     #[serde(
@@ -659,7 +656,7 @@ impl WalletData {
             subseed_index: Some(subseed_index),
             sub_seed: Some(Zeroizing::new(sub_seed)),
             next_subseed_index: 1,
-            subseed_allocation_confirmed: true,
+            subseed_allocation_confirmed: false,
             provisioned_subseeds: BTreeMap::new(),
             default_soft_balance_cap_grains,
             counters: MonotonicCounterTracker::new(),
@@ -1443,11 +1440,28 @@ mod tests {
         assert_eq!(loaded.subseed_index, None);
         assert!(loaded.sub_seed.is_none());
         assert_eq!(loaded.next_subseed_index, 1);
-        assert!(loaded.subseed_allocation_confirmed);
+        // Legacy pre-SIP-0003 wallet files without `subseed_allocation_confirmed` load as
+        // unconfirmed (`false`) so wallets previously imported from existing words confirm once
+        // before handing out sub-seed slot 1 (Issue #43).
+        assert!(!loaded.subseed_allocation_confirmed);
         assert!(loaded.provisioned_subseeds.is_empty());
 
-        // `subseed_allocation_confirmed = false` serializes explicitly and persists across reload.
-        let mut unconfirmed = loaded.clone();
+        // Freshly created wallets serialize `"subseed_allocation_confirmed": true` explicitly so
+        // they stay distinguishable from legacy pre-SIP-0003 files.
+        let fresh = WalletData::new(
+            Network::Devnet,
+            mnemonic.clone(),
+            DEFAULT_SOFT_BALANCE_CAP_GRAINS,
+        );
+        let fresh_dir = tempfile::tempdir().unwrap();
+        let fresh_store = WalletStore::new(fresh_dir.path(), None);
+        fresh_store.save(&fresh).unwrap();
+        let raw_fresh = fs::read_to_string(fresh_store.path()).unwrap();
+        assert!(raw_fresh.contains("\"subseed_allocation_confirmed\": true"));
+        assert!(fresh_store.load().unwrap().subseed_allocation_confirmed);
+
+        // `subseed_allocation_confirmed = false` also serializes explicitly and persists across reload.
+        let mut unconfirmed = fresh.clone();
         unconfirmed.subseed_allocation_confirmed = false;
         let unconfirmed_dir = tempfile::tempdir().unwrap();
         let unconfirmed_store = WalletStore::new(unconfirmed_dir.path(), None);

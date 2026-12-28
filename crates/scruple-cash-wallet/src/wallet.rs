@@ -588,9 +588,9 @@ impl Wallet {
     /// Return `true` if this primary wallet has confirmed its starting SIP-0003 slot index for
     /// sequential provisioning ([`Self::provision_next_sub_seed`]).
     ///
-    /// Returns `true` for newly generated primary wallets (`Wallet::init`) and legacy pre-SIP-0003
-    /// wallet files, `false` for primary wallets created from an existing mnemonic
-    /// (`Wallet::from_mnemonic` / `Wallet::restore_from_mnemonic`) until
+    /// Returns `true` for newly generated primary wallets (`Wallet::init`), `false` for primary
+    /// wallets created from an existing mnemonic (`Wallet::from_mnemonic` /
+    /// `Wallet::restore_from_mnemonic`) or loaded from legacy pre-SIP-0003 wallet files until
     /// [`Self::confirm_next_subseed_index`] is called, and `false` for sub-seed wallets.
     pub fn is_subseed_allocation_confirmed(&self) -> bool {
         !self.is_sub_seed() && self.data.subseed_allocation_confirmed

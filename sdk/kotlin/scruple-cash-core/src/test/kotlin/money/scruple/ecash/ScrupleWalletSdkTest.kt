@@ -459,8 +459,9 @@ class ScrupleWalletSdkTest {
             // 2. High-level ScrupleWallet API compiles and reads populated wallet without corruption
             val wallet = ScrupleWallet.open(walletDir = walletDir, network = ScrupleNetwork.DEVNET)
             try {
-                // Legacy pre-PR-41 wallet.json defaults to confirmed sequential sub-seed allocation.
-                assertTrue(wallet.isSubSeedAllocationConfirmed())
+                // Legacy pre-PR-41 wallet.json without `subseed_allocation_confirmed` loads as
+                // unconfirmed so previously imported wallets confirm once before handing out slot 1 (#43).
+                assertFalse(wallet.isSubSeedAllocationConfirmed())
                 assertEquals(115_000.grains, wallet.state.value.totalUnspent)
                 assertEquals(7_000.grains, wallet.state.value.totalPendingSend)
                 assertEquals(9_000.grains, wallet.state.value.totalPendingMelt)
