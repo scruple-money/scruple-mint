@@ -2,8 +2,14 @@
 name = "scruple-cash-ffi"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "UniFFI bindings for SIP-0002 Scruple eCash multi-federation wallet (Kotlin/Android/JVM)"
 
 [lib]
@@ -25,7 +31,7 @@ scruple-cash-wallet.workspace = true
 hex.workspace = true
 thiserror.workspace = true
 tokio = { version = "1", features = ["rt-multi-thread", "sync", "time"] }
-uniffi = { version = "0.29", features = ["tokio"] }
+uniffi.workspace = true
 
 [dev-dependencies]
 scruple-mint-api.workspace = true

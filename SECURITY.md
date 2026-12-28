@@ -49,12 +49,22 @@ To help us reproduce, triage, and patch the issue promptly, please include:
 
 ## Supported Versions
 
-During the experimental `0.1.x` / `0.2` phase, only the `master` branch receives security fixes:
+During the experimental `0.2.x` phase, only the latest release and the `master` branch receive security fixes:
 
 | Version | Supported |
 | --- | --- |
-| `0.1.x` (`master`) | Yes (Mainnet, Testnet & Devnet) |
+| `0.2.x` (latest) / `master` | Yes (Mainnet, Testnet & Devnet) |
 | Older snapshots | No |
+
+---
+
+## Maintainer Release Signing Key
+
+Official release tags (`v*`) and `SHA256SUMS.txt.asc` signatures are signed with the following GPG key:
+
+- **Maintainer:** Barry Deen (`barrydeen@protonmail.com`)
+- **Key ID:** `017B5EE0BF31899A`
+- **Fingerprint:** `5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A`
 
 ---
 
@@ -70,3 +80,4 @@ We support good-faith security research. If you test strictly against local `dev
 - **Never expose plain HTTP publicly:** Front `scruple-mint` with a Tor `.onion` hidden service or a TLS 1.3 (`X25519MLKEM768`) reverse proxy (Caddy/nginx/Envoy).
 - **Keep Cold Reserve seeds air-gapped:** `init-federation` intentionally omits cold private seeds from online `guardian_keys.json` (`0600`); store cold seeds strictly offline.
 - **Keep Scruple L1 JSON-RPC bound to `127.0.0.1`** and protect `.cookie` (`0600`).
+- **Verify release artifacts:** Always verify `SHA256SUMS.txt`, GitHub build provenance attestations, and the maintainer GPG signature (`SHA256SUMS.txt.asc`) before deploying prebuilt binaries (see [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)).

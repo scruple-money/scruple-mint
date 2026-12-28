@@ -104,7 +104,7 @@ detect_ndk() {
 
 build_jvm() {
   echo "==> Building host JVM native library ($PROFILE)..."
-  (cd "$REPO_ROOT" && cargo build -p scruple-cash-ffi $CARGO_PROFILE_FLAG)
+  (cd "$REPO_ROOT" && cargo build --locked -p scruple-cash-ffi $CARGO_PROFILE_FLAG)
   local src="$REPO_ROOT/target/$PROFILE/$HOST_LIB_NAME"
   mkdir -p "$JVM_RESOURCES_DIR/$JNA_PREFIX"
   cp "$src" "$JVM_RESOURCES_DIR/$JNA_PREFIX/$HOST_LIB_NAME"
@@ -116,7 +116,7 @@ generate_bindings() {
   echo "==> Generating UniFFI Kotlin bindings from $lib_path..."
   rm -rf "$GENERATED_DIR"
   mkdir -p "$GENERATED_DIR"
-  (cd "$REPO_ROOT" && cargo run -p scruple-cash-ffi --features bindgen --bin uniffi-bindgen -- \
+  (cd "$REPO_ROOT" && cargo run --locked -p scruple-cash-ffi --features bindgen --bin uniffi-bindgen -- \
     generate \
     --library "$lib_path" \
     --language kotlin \
@@ -181,7 +181,7 @@ build_android() {
       export "AR_${rust_target//-/_}=$ar"
       # Preserve 16 KiB ELF page alignment required by Android 15+ devices.
       export "RUSTFLAGS=${RUSTFLAGS:-} -C link-arg=-Wl,-z,max-page-size=16384"
-      cargo build -p scruple-cash-ffi --target "$rust_target" $CARGO_PROFILE_FLAG
+      cargo build --locked -p scruple-cash-ffi --target "$rust_target" $CARGO_PROFILE_FLAG
     )
 
     mkdir -p "$JNI_LIBS_DIR/$abi"

@@ -2,8 +2,14 @@
 name = "scruple-cash-wallet"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 authors.workspace = true
 license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+documentation.workspace = true
+keywords.workspace = true
+categories.workspace = true
 description = "Multi-federation wallet SDK and CLI for SIP-0002 Scruple eCash"
 
 [dependencies]
@@ -14,7 +20,7 @@ base64.workspace = true
 blake3.workspace = true
 chacha20poly1305.workspace = true
 clap = { version = "4", features = ["derive"] }
-fips204 = { version = "0.5", default-features = false, features = ["ml-dsa-65"] }
+fips204.workspace = true
 hex.workspace = true
 rand.workspace = true
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls-webpki-roots"] }

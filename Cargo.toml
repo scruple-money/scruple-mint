@@ -10,8 +10,9 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
+rust-version = "1.98"
 authors = ["Scruple Developers"]
 license = "MIT"
 repository = "https://github.com/scruple-money/scruple-mint"
@@ -25,6 +26,8 @@ base64 = "0.22"
 bip39 = "2"
 blake3 = { version = "1.5", features = ["pure"] }
 chacha20poly1305 = "0.10"
+# Minimum 0.5.2 resolves RUSTSEC-2026-0707 across the mint and all SDK consumers.
+fips204 = { version = "0.5.2", default-features = false, features = ["ml-dsa-65"] }
 hex = "0.4"
 rand = "0.8"
 rand_chacha = "0.3"
@@ -35,9 +38,14 @@ sha2 = "0.10"
 sqisign-rs = "=0.6.1"
 sqisign-verify = "=0.6.1"
 thiserror = "2.0"
+# Pinned to exact patch version matching the committed UniFFI Kotlin bindings in sdk/kotlin.
+uniffi = { version = "=0.29.5", features = ["tokio"] }
+# Pinned to exact patch versions so STARK proof serialization and FRI transcripts stay bit-identical across mints and SDK wallets.
+winter-prover = { version = "=0.13.1", features = ["concurrent"] }
+winterfell = { version = "=0.13.1", features = ["concurrent"] }
 zeroize = { version = "1", features = ["derive"] }
-scruple-cash-core = { path = "crates/scruple-cash-core" }
-scruple-cash-zk = { path = "crates/scruple-cash-zk" }
-scruple-mint-fed = { path = "crates/scruple-mint-fed" }
-scruple-mint-api = { path = "crates/scruple-mint-api" }
-scruple-cash-wallet = { path = "crates/scruple-cash-wallet" }
+scruple-cash-core = { version = "0.2.0", path = "crates/scruple-cash-core" }
+scruple-cash-zk = { version = "0.2.0", path = "crates/scruple-cash-zk" }
+scruple-mint-fed = { version = "0.2.0", path = "crates/scruple-mint-fed" }
+scruple-mint-api = { version = "0.2.0", path = "crates/scruple-mint-api" }
+scruple-cash-wallet = { version = "0.2.0", path = "crates/scruple-cash-wallet" }

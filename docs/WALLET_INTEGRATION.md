@@ -21,12 +21,12 @@ Embed [`scruple-cash-wallet`](../crates/scruple-cash-wallet) directly in Rust ap
 - Off-thread Winterfell FRI-based BLAKE3 STARK proving (`scruple-cash-zk::prove_swap_melt`, `<= 65,536` B)
 - Mandatory swap-on-receipt, confirmation-atomic melts (Path A & Path B), retired-tree migration, and post-quantum BLAKE3 + SQIsign HTLC swaps
 
-Add to your `Cargo.toml`:
+Add to your `Cargo.toml` (pinning to an official GPG-signed release tag):
 ```toml
 [dependencies]
-scruple-cash-core = { git = "https://github.com/scruple-money/scruple-mint" }
-scruple-cash-zk = { git = "https://github.com/scruple-money/scruple-mint" }
-scruple-cash-wallet = { git = "https://github.com/scruple-money/scruple-mint" }
+scruple-cash-core = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+scruple-cash-zk = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+scruple-cash-wallet = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 
@@ -156,8 +156,9 @@ use scruple_cash_wallet::{SubSeedSlotStatus, Wallet};
 // 1. Primary human wallet allocates the next sequential child slot (1, 2, 3, ...)
 //    and persists non-secret slot metadata (refuses index 0; refuses on sub-seed wallets).
 //    NOTE: If the primary wallet was imported/restored from existing words (`from_mnemonic` /
-//    `restore_from_mnemonic`), confirm the starting slot index first so live sub-wallets on
-//    other devices are never handed a duplicate slot:
+//    `restore_from_mnemonic`) or loaded from a legacy pre-SIP-0003 wallet file, confirm the
+//    starting slot index first so live sub-wallets on other devices are never handed a
+//    duplicate slot:
 if !primary_wallet.is_subseed_allocation_confirmed() {
     primary_wallet.confirm_next_subseed_index(1)?; // or max_known_slot + 1
 }

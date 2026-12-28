@@ -97,11 +97,35 @@ Measured in release mode (`cargo test --release -p scruple-cash-zk -- --nocaptur
 
 ## Quickstart (Devnet, Testnet & Mainnet)
 
-Build optimized release binaries (`target/release/scruple-mint` and `target/release/scruple-cash`):
+### Prebuilt Linux Server Releases (`x86_64` & `aarch64`)
+
+Official Linux server builds (`.tar.gz` and `.deb` packages containing `scruple-mint` and `scruple-cash`, built against `glibc <= 2.35`) are published on [GitHub Releases](https://github.com/scruple-money/scruple-mint/releases). Always verify checksums, build provenance attestations, and the maintainer GPG signature before running prebuilt binaries (see [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)):
 
 ```bash
-cargo build --workspace --release
+sha256sum --ignore-missing -c SHA256SUMS.txt
+gh attestation verify scruple-mint-v0.2.0-*.tar.gz --repo scruple-money/scruple-mint
+# Expected GPG fingerprint: 5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A
+gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
 ```
+
+Or build optimized release binaries from source (`target/release/scruple-mint` and `target/release/scruple-cash`):
+
+```bash
+cargo build --workspace --release --locked
+```
+
+### Pinning the Rust & Kotlin SDKs
+
+All six Rust workspace crates and the Kotlin/Android SDK (`sdk/kotlin`) are versioned in lockstep with each GPG-signed Git release tag (e.g., `v0.2.0`):
+
+```toml
+# Cargo.toml
+scruple-cash-core   = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+scruple-cash-zk     = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+scruple-cash-wallet = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+```
+
+For Android/JVM apps (`money.scruple:scruple-cash-{core,android}:0.2.0`), check out the signed `v0.2.0` tag and follow [`sdk/kotlin/README.md`](sdk/kotlin/README.md).
 
 ### 1. Local Devnet (`dxsl1...`, L1 RPC default `127.0.0.1:18332`)
 
@@ -236,10 +260,10 @@ For a quick single-host Testnet sandbox (`3-of-4` tiered Hot/Cold `txsl1z...`, c
 cargo fmt --all -- --check
 
 # Strict zero-warning Clippy lint across all workspace targets
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run the full workspace test suite in release mode (real STARK proofs & live HTTP e2e tests)
-cargo test --workspace --release
+cargo test --workspace --release --locked
 ```
 
 ---
@@ -248,6 +272,8 @@ cargo test --workspace --release
 
 - **Multi-Server Distributed BFT Operator Guide (`v0.2`):** [`docs/MULTI_SERVER_FEDERATION.md`](docs/MULTI_SERVER_FEDERATION.md)
 - **Wallet Developer Integration Guide:** [`docs/WALLET_INTEGRATION.md`](docs/WALLET_INTEGRATION.md)
+- **Release Process & Verification:** [`docs/RELEASE_PROCESS.md`](docs/RELEASE_PROCESS.md)
+- **Changelog:** [`CHANGELOG.md`](CHANGELOG.md)
 - **Security & Vulnerability Disclosure:** [`SECURITY.md`](SECURITY.md)
 - **Contributing Guidelines:** [`CONTRIBUTING.md`](CONTRIBUTING.md)
 - **Code of Conduct:** [`CODE_OF_CONDUCT.md`](CODE_OF_CONDUCT.md)
