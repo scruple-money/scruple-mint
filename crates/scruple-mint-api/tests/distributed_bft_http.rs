@@ -47,8 +47,8 @@ use scruple_mint_fed::{
     BftActionOutcome, BftLogEntry, BftProposal, CommitQc, DepositObservation, FedStorage,
     FederationConfig, FederationEngine, GovernanceActionKind, GovernanceActionSpec, GovernanceCert,
     GuardianPublicBundle, LocalGuardianSecretFile, MeltPartialSig, MockScrupleL1Rpc,
-    MultisigDescriptor, Output, PartialTx, PreCommitQc, PreCommitRequest, PrepareQc, ScrupleL1Rpc,
-    TestDigestStarkVerifier, VaultTier,
+    MultisigDescriptor, Output, PartialTx, PreCommitQc, PreCommitRequest, PrepareQc,
+    ScheduledPolicyUpdate, ScrupleL1Rpc, TestDigestStarkVerifier, VaultTier,
 };
 
 struct LiveGuardianNode {
@@ -3967,6 +3967,136 @@ async fn distributed_bft_sha256_htlc_rolling_upgrade_claim_and_refund() {
             expected_root
         );
     }
+
+    shutdown_cluster(&nodes);
+}
+
+#[tokio::test]
+async fn distributed_http_scheduled_policy_activates_on_bft_clock_and_invalidates_info_cache() {
+    let dir = tempfile::tempdir().unwrap();
+    let db_paths = make_db_paths(dir.path(), "sched_http", 4);
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+
+    let now_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs();
+    let activate_at = now_unix + 2;
+
+    let (nodes, _bundles, _secrets, _peer_url_map) =
+        spawn_four_server_cluster_with_opts(rpc.clone(), &db_paths, now_unix - 10, true, |cfg| {
+            cfg.hot_signer_policy.hot_pool_cap_grains = 100_000;
+            cfg.hot_signer_policy.hot_hourly_rate_limit_grains = 50_000;
+            cfg.hot_signer_policy.hot_daily_rate_limit_grains = 100_000;
+            cfg.limits.max_total_deposits_grains = Some(100_000);
+            cfg.enable_sha256_htlc = false;
+            cfg.scheduled_policy_updates = vec![ScheduledPolicyUpdate {
+                activate_at_unix: activate_at,
+                hot_pool_cap_grains: Some(500_000),
+                hot_refill_threshold_grains: Some(150_000),
+                hot_hourly_rate_limit_grains: Some(250_000),
+                hot_daily_rate_limit_grains: Some(500_000),
+                min_mint_grains: None,
+                max_mint_grains: None,
+                min_melt_grains: None,
+                max_melt_grains: Some(250_000),
+                max_total_deposits_grains: Some(Some(500_000)),
+                enable_sha256_htlc: Some(true),
+            }];
+        })
+        .await;
+
+    let client = TestHttpClient::new();
+    let fed_id = nodes[0].engine.federation_id();
+
+    // 1. Before `activate_at`: warm `/v1/info` cache on all 4 HTTP gateways -> all report OLD limits.
+    for (idx, node) in nodes.iter().enumerate() {
+        let info: FederationInfo = client
+            .get_json(&format!("{}/v1/info", node.public_url))
+            .await;
+        assert_eq!(info.federation_id, fed_id);
+        assert_eq!(
+            info.custody.hot_pool_cap_grains, 100_000,
+            "guardian {idx} before cutover"
+        );
+        assert_eq!(info.limits.max_total_deposits_grains, Some(100_000));
+        assert_eq!(info.supported_lock_tags, vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
+    }
+
+    // Mint quote > old 100_000 total deposit cap fails before cutover.
+    let (claim_pk, _) = test_claim_keypair();
+    let big_req = MintQuoteRequest {
+        amount_grains: 200_000,
+        claim_pubkey: *claim_pk,
+    };
+    let early = client
+        .post_raw(
+            &format!("{}/v1/mint/quote/xsl", nodes[0].public_url),
+            &big_req,
+        )
+        .await;
+    assert_eq!(early.status().as_u16(), 503);
+    let early_body = early.text().await.unwrap();
+    assert!(
+        early_body.contains("max_total_deposits_grains"),
+        "expected max_total_deposits_grains cap rejection before cutover, got: {early_body}"
+    );
+
+    // 2. Wait until wall clock reaches `activate_at`, then run leader sync tick with a huge
+    //    `clock_max_lag_secs = 3600` to prove `has_due_scheduled_policy` proactively fires
+    //    `AdvanceClock` right at activation time even on an idle mint!
+    while SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap()
+        .as_secs()
+        < activate_at
+    {
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let leader_idx = current_leader_idx(&nodes).await;
+    let tick = nodes[leader_idx]
+        .driver
+        .tick_distributed_l1_sync_leader_with_melts(3_600, Some(120))
+        .await;
+    assert!(
+        tick.clock_advanced_to.unwrap_or(0) >= activate_at,
+        "leader must advance BFT clock across activate_at={activate_at}, got {tick:?}"
+    );
+    for node in &nodes {
+        let _ = node.driver.sync_from_peers().await;
+    }
+
+    // 3. Immediately after `AdvanceClock`, `/v1/info` cache invalidates on ALL 4 gateways and
+    //    every gateway serves the NEW limits + tag 0x03 with the exact same `federation_id`!
+    for (idx, node) in nodes.iter().enumerate() {
+        let info: FederationInfo = client
+            .get_json(&format!("{}/v1/info", node.public_url))
+            .await;
+        assert_eq!(info.federation_id, fed_id);
+        assert_eq!(
+            info.custody.hot_pool_cap_grains, 500_000,
+            "guardian {idx} after cutover"
+        );
+        assert_eq!(info.custody.hot_refill_threshold_grains, 150_000);
+        assert_eq!(info.custody.hot_hourly_rate_limit_grains, 250_000);
+        assert_eq!(info.custody.hot_daily_rate_limit_grains, 500_000);
+        assert_eq!(info.limits.max_total_deposits_grains, Some(500_000));
+        assert_eq!(info.limits.max_melt_grains, 250_000);
+        assert_eq!(
+            info.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        );
+    }
+
+    // Mint quote for 200_000 now succeeds across the federation!
+    let ok_quote: MintQuote = client
+        .post_json(
+            &format!("{}/v1/mint/quote/xsl", nodes[1].public_url),
+            &big_req,
+        )
+        .await;
+    assert_eq!(ok_quote.amount_grains, 200_000);
 
     shutdown_cluster(&nodes);
 }

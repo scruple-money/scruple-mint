@@ -325,7 +325,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         };
 
         // Perform heavy STARK verification & optional L1 conservation/UTXO/tx RPC checks off-lock (#7).
-        self.verify_action_stark_off_lock(&proposal.action, false)?;
+        self.verify_action_stark_off_lock_at(&proposal.action, proposal.epoch_timestamp, false)?;
         let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action, false)?;
 
         let mut guard = self.inner.lock().unwrap();
@@ -548,7 +548,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         // Defensive off-lock STARK verification & optional L1 conservation/UTXO/tx RPC checks (#7).
-        self.verify_action_stark_off_lock(&proposal.action, false)?;
+        self.verify_action_stark_off_lock_at(&proposal.action, proposal.epoch_timestamp, false)?;
         let off_lock_ctx = self.prefetch_action_l1_context_off_lock(&proposal.action, false)?;
 
         let mut guard = self.inner.lock().unwrap();
@@ -701,8 +701,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             )));
         }
 
-        let mq_sigs_to_persist =
-            self.extract_commit_qc_mint_quote_sigs(&entry_pre.proposal.action, commit_qc, false)?;
+        let mq_sigs_to_persist = self.extract_commit_qc_mint_quote_sigs(
+            &entry_pre.proposal.action,
+            entry_pre.proposal.epoch_timestamp,
+            commit_qc,
+            false,
+        )?;
 
         let _guard = self.inner.lock().unwrap();
         let mut entry = self
@@ -818,11 +822,19 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             return Ok(());
         }
 
-        let replay_mq_sigs =
-            self.extract_commit_qc_mint_quote_sigs(&entry.proposal.action, &entry.commit_qc, true)?;
+        let replay_mq_sigs = self.extract_commit_qc_mint_quote_sigs(
+            &entry.proposal.action,
+            entry.proposal.epoch_timestamp,
+            &entry.commit_qc,
+            true,
+        )?;
 
         // Verify STARK proofs and prefetch L1 verification context off-lock before acquiring state mutex.
-        self.verify_action_stark_off_lock(&entry.proposal.action, true)?;
+        self.verify_action_stark_off_lock_at(
+            &entry.proposal.action,
+            entry.proposal.epoch_timestamp,
+            true,
+        )?;
         let off_lock_ctx =
             self.prefetch_action_l1_context_off_lock(&entry.proposal.action, true)?;
 
@@ -1130,6 +1142,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     fn extract_commit_qc_mint_quote_sigs(
         &self,
         action: &BftAction,
+        proposal_ts: u64,
         commit_qc: &CommitQc,
         plan_from_parent: bool,
     ) -> FedResult<Vec<(String, Vec<GuardianSignature>)>> {
@@ -1171,14 +1184,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         .storage
                         .load_deposit(quote_id)?
                         .ok_or_else(|| FedError::NotFound(format!("mint quote {quote_id}")))?;
+                    let eff = self.config.effective_policy_at(proposal_ts);
                     let (_, supplementals) = plan_confirm_deposit_chunks(
                         quote_id,
                         parent.state,
                         parent.credited_grains,
                         *confirmed_grains,
                         credited_outpoints,
-                        self.config.limits.min_mint_grains,
-                        self.config.limits.max_mint_grains,
+                        eff.limits.min_mint_grains,
+                        eff.limits.max_mint_grains,
                     );
                     supplementals
                         .into_iter()
@@ -1399,15 +1413,27 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         Ok(())
     }
 
+    #[cfg(test)]
     pub(super) fn verify_action_stark_off_lock(
         &self,
         action: &BftAction,
         is_replay: bool,
     ) -> FedResult<()> {
-        let allow_sha256_htlc = is_replay || self.config.enable_sha256_htlc;
+        let ts = self.load_state().map(|s| s.epoch_timestamp).unwrap_or(0);
+        self.verify_action_stark_off_lock_at(action, ts, is_replay)
+    }
+
+    pub(super) fn verify_action_stark_off_lock_at(
+        &self,
+        action: &BftAction,
+        proposal_ts: u64,
+        is_replay: bool,
+    ) -> FedResult<()> {
+        let eff = self.config.effective_policy_at(proposal_ts);
+        let allow_sha256_htlc = is_replay || eff.enable_sha256_htlc;
         match action {
             BftAction::Swap { req } => {
-                validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
+                validate_swap_shape(req, &self.config.fees, &eff.limits)?;
                 validate_enabled_lock_witnesses(&req.lock_witnesses, allow_sha256_htlc)?;
                 if self
                     .cached_swap_response_with_hash(req, hash_swap_request(req))?
@@ -1418,7 +1444,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 self.verify_swap_stark_off_lock(req)
             }
             BftAction::Melt { req } => {
-                validate_melt_shape(req, &self.config.limits)?;
+                validate_melt_shape(req, &eff.limits)?;
                 if self
                     .cached_melt_response_with_hash(req, hash_melt_request(req))?
                     .is_some()
@@ -1670,6 +1696,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         off_lock_ctx: Option<&ActionOffLockContext>,
     ) -> FedResult<ValidatedActionData> {
         let std_confs = self.config.l1_policy.standard_confirmations;
+        let eff = self.config.effective_policy_at(proposal_ts);
         let empty = ValidatedActionData {
             mint_commitments: None,
         };
@@ -1738,12 +1765,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     )));
                 }
                 // #10: 100% deterministic static Hot Pool cap guard (never depends on async local hot_balance).
-                if *is_hot_address
-                    && *amount_grains > self.config.hot_signer_policy.hot_pool_cap_grains
-                {
+                if *is_hot_address && *amount_grains > eff.hot_signer_policy.hot_pool_cap_grains {
                     return Err(FedError::PolicyViolation(format!(
                         "hot deposit quote amount {} exceeds hot_pool_cap_grains {}",
-                        amount_grains, self.config.hot_signer_policy.hot_pool_cap_grains
+                        amount_grains, eff.hot_signer_policy.hot_pool_cap_grains
                     )));
                 }
                 let tier = if *is_hot_address {
@@ -1806,13 +1831,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         q.state
                     )));
                 }
-                let max_confirmable = self.max_confirmable_deposit_grains();
-                if *confirmed_grains < self.config.limits.min_mint_grains
+                let max_confirmable = eff.max_confirmable_deposit_grains();
+                if *confirmed_grains < eff.limits.min_mint_grains
                     || *confirmed_grains > max_confirmable
                 {
                     return Err(FedError::InvalidRequest(format!(
                         "confirmed deposit amount {confirmed_grains} grains is outside allowed auto-split bounds [{}..={max_confirmable}]",
-                        self.config.limits.min_mint_grains
+                        eff.limits.min_mint_grains
                     )));
                 }
                 if credited_outpoints.is_empty() {
@@ -2057,7 +2082,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 }
             }
             BftAction::Swap { req } => {
-                validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
+                validate_swap_shape(req, &self.config.fees, &eff.limits)?;
                 if self
                     .cached_swap_response_with_hash(req, hash_swap_request(req))?
                     .is_some()
@@ -2083,7 +2108,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &req.bind_digest,
                     &req.lock_witnesses,
                     proposal_ts,
-                    is_replay || self.config.enable_sha256_htlc,
+                    is_replay || eff.enable_sha256_htlc,
                 )?;
                 Ok(empty)
             }
@@ -2143,7 +2168,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 Ok(empty)
             }
             BftAction::Melt { req } => {
-                validate_melt_shape(req, &self.config.limits)?;
+                validate_melt_shape(req, &eff.limits)?;
                 if self
                     .cached_melt_response_with_hash(req, hash_melt_request(req))?
                     .is_some()
@@ -2164,7 +2189,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     .ok_or_else(|| FedError::InvalidRequest("melt_amount overflow".into()))?;
                 validate_melt_lock_witnesses(
                     &req.lock_witnesses,
-                    is_replay || self.config.enable_sha256_htlc,
+                    is_replay || eff.enable_sha256_htlc,
                     is_replay,
                 )?;
                 verify_input_locks(
@@ -2179,7 +2204,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     &req.bind_digest,
                     &req.lock_witnesses,
                     proposal_ts,
-                    is_replay || self.config.enable_sha256_htlc,
+                    is_replay || eff.enable_sha256_htlc,
                 )?;
                 Ok(empty)
             }
@@ -3005,14 +3030,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         new_txids.push(*txid);
                     }
                 }
+                let eff = self.config.effective_policy_at(state.epoch_timestamp);
                 let (primary_new_credit, supplementals) = plan_confirm_deposit_chunks(
                     &q.quote_id,
                     q.state,
                     q.credited_grains,
                     *confirmed_grains,
                     credited_outpoints,
-                    self.config.limits.min_mint_grains,
-                    self.config.limits.max_mint_grains,
+                    eff.limits.min_mint_grains,
+                    eff.limits.max_mint_grains,
                 );
                 let mut created_sups = Vec::with_capacity(supplementals.len());
                 for (sup_id, chunk_grains) in supplementals {
@@ -3367,9 +3393,25 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             BftAction::AdvanceClock {
                 epoch_timestamp, ..
             } => {
+                let prev_eff = self.config.effective_policy_at(state.epoch_timestamp);
+                let next_eff = self.config.effective_policy_at(*epoch_timestamp);
                 state.epoch_id += 1;
                 state.epoch_timestamp = *epoch_timestamp;
                 guard.clock.epoch_timestamp = *epoch_timestamp;
+                if guard.hot_signer.policy != next_eff.hot_signer_policy {
+                    guard.hot_signer.policy = next_eff.hot_signer_policy.clone();
+                }
+                if prev_eff != next_eff {
+                    eprintln!(
+                        "[scruple-mint] scheduled policy activated at BFT epoch_timestamp={epoch_timestamp}: hot_cap={} hourly={} daily={} refill={} max_total={:?} enable_sha256_htlc={}",
+                        next_eff.hot_signer_policy.hot_pool_cap_grains,
+                        next_eff.hot_signer_policy.hot_hourly_rate_limit_grains,
+                        next_eff.hot_signer_policy.hot_daily_rate_limit_grains,
+                        next_eff.hot_signer_policy.hot_refill_threshold_grains,
+                        next_eff.limits.max_total_deposits_grains,
+                        next_eff.enable_sha256_htlc,
+                    );
+                }
                 FedStorage::expire_unpaid_deposits_in_wtx(wtx, *epoch_timestamp)?;
                 FedStorage::expire_unpaid_melts_in_wtx(wtx, *epoch_timestamp)?;
                 ok_active(

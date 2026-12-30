@@ -12079,3 +12079,540 @@ fn in_place_upgrade_backfills_pre_upgrade_pending_htlc_claim_melt_and_allows_ide
     assert_eq!(cs_confirmed.states, vec![NullifierState::Spent]);
     assert_eq!(cs_confirmed.preimages, vec![Some(preimage)]);
 }
+
+#[test]
+fn scheduled_policy_validation_serde_and_fingerprint() {
+    // 1. JSON round-trip distinguishes omitted vs null vs integer for max_total_deposits_grains.
+    let u_omitted: ScheduledPolicyUpdate =
+        serde_json::from_str(r#"{"activate_at_unix":1800000000,"hot_pool_cap_grains":1000000}"#)
+            .unwrap();
+    assert_eq!(u_omitted.max_total_deposits_grains, None);
+    let ser_omitted = serde_json::to_string(&u_omitted).unwrap();
+    assert!(!ser_omitted.contains("max_total_deposits_grains"));
+
+    let u_null: ScheduledPolicyUpdate =
+        serde_json::from_str(r#"{"activate_at_unix":1800000000,"max_total_deposits_grains":null}"#)
+            .unwrap();
+    assert_eq!(u_null.max_total_deposits_grains, Some(None));
+    let ser_null = serde_json::to_string(&u_null).unwrap();
+    assert!(ser_null.contains(r#""max_total_deposits_grains":null"#));
+    let rt_null: ScheduledPolicyUpdate = serde_json::from_str(&ser_null).unwrap();
+    assert_eq!(rt_null, u_null);
+
+    let u_set: ScheduledPolicyUpdate = serde_json::from_str(
+        r#"{"activate_at_unix":1800000000,"max_total_deposits_grains":50000000000}"#,
+    )
+    .unwrap();
+    assert_eq!(u_set.max_total_deposits_grains, Some(Some(50_000_000_000)));
+    let rt_set: ScheduledPolicyUpdate =
+        serde_json::from_str(&serde_json::to_string(&u_set).unwrap()).unwrap();
+    assert_eq!(rt_set, u_set);
+
+    // 2. Config validation & policy_fingerprint behavior (federation_id MUST stay identical).
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let nodes = build_distributed_cluster_with_cfg(
+        Network::Devnet,
+        3,
+        4,
+        rpc,
+        TestDigestStarkVerifier,
+        None,
+        |cfg| {
+            cfg.limits.max_total_deposits_grains = Some(200_000);
+        },
+    );
+    let base_cfg = nodes[0].config().clone();
+    let base_fed_id = base_cfg.validate().unwrap();
+    let base_fp = base_cfg.policy_fingerprint();
+
+    // Reject activate_at_unix == 0.
+    let mut bad0 = base_cfg.clone();
+    bad0.scheduled_policy_updates.push(ScheduledPolicyUpdate {
+        activate_at_unix: 0,
+        hot_pool_cap_grains: Some(500_000),
+        hot_refill_threshold_grains: None,
+        hot_hourly_rate_limit_grains: None,
+        hot_daily_rate_limit_grains: None,
+        min_mint_grains: None,
+        max_mint_grains: None,
+        min_melt_grains: None,
+        max_melt_grains: None,
+        max_total_deposits_grains: None,
+        enable_sha256_htlc: None,
+    });
+    assert!(bad0.validate().is_err());
+
+    // Reject empty scheduled update.
+    let mut bad_empty = base_cfg.clone();
+    bad_empty
+        .scheduled_policy_updates
+        .push(ScheduledPolicyUpdate {
+            activate_at_unix: 1_800_000_100,
+            hot_pool_cap_grains: None,
+            hot_refill_threshold_grains: None,
+            hot_hourly_rate_limit_grains: None,
+            hot_daily_rate_limit_grains: None,
+            min_mint_grains: None,
+            max_mint_grains: None,
+            min_melt_grains: None,
+            max_melt_grains: None,
+            max_total_deposits_grains: None,
+            enable_sha256_htlc: None,
+        });
+    assert!(bad_empty.validate().is_err());
+
+    // Reject invalid cumulative limits (max_total_deposits_grains < min_mint_grains).
+    let mut bad_cap = base_cfg.clone();
+    bad_cap
+        .scheduled_policy_updates
+        .push(ScheduledPolicyUpdate {
+            activate_at_unix: 1_800_000_100,
+            hot_pool_cap_grains: None,
+            hot_refill_threshold_grains: None,
+            hot_hourly_rate_limit_grains: None,
+            hot_daily_rate_limit_grains: None,
+            min_mint_grains: None,
+            max_mint_grains: None,
+            min_melt_grains: None,
+            max_melt_grains: None,
+            max_total_deposits_grains: Some(Some(DUST_FLOOR - 1)),
+            enable_sha256_htlc: None,
+        });
+    assert!(bad_cap.validate().is_err());
+
+    // Reject non-ascending timestamps.
+    let mut bad_order = base_cfg.clone();
+    bad_order.scheduled_policy_updates = vec![u_set.clone(), u_set.clone()];
+    assert!(bad_order.validate().is_err());
+
+    // Valid scheduled update keeps federation_id identical while changing policy_fingerprint.
+    let mut good = base_cfg.clone();
+    good.scheduled_policy_updates = vec![u_set];
+    assert_eq!(good.validate().unwrap(), base_fed_id);
+    assert_ne!(good.policy_fingerprint(), base_fp);
+
+    // Clearing cap to None (unlimited) has a distinct fingerprint from leaving it unchanged.
+    let mut good_null = base_cfg;
+    good_null.scheduled_policy_updates = vec![u_null];
+    assert_eq!(good_null.validate().unwrap(), base_fed_id);
+    assert_ne!(good_null.policy_fingerprint(), good.policy_fingerprint());
+    assert_eq!(
+        good_null
+            .effective_policy_at(1_800_000_000)
+            .limits
+            .max_total_deposits_grains,
+        None
+    );
+    assert_eq!(
+        good_null
+            .effective_policy_at(1_799_999_999)
+            .limits
+            .max_total_deposits_grains,
+        Some(200_000)
+    );
+}
+
+#[test]
+fn distributed_scheduled_policy_activates_on_bft_clock_and_replays_cleanly() {
+    let dir = tempfile::tempdir().unwrap();
+    let rpc = MockScrupleL1Rpc::new(Network::Devnet);
+    let all = [0usize, 1, 2, 3];
+    let quorum3 = [0usize, 1, 2];
+
+    let mut secrets = Vec::new();
+    let mut bundles = Vec::new();
+    let mut db_paths = Vec::new();
+    for i in 0..4usize {
+        let gid = (i + 1) as u8;
+        let (_cold, secret, bundle) = crate::vault::generate_local_guardian_keys_from_seeds(
+            gid,
+            format!("sched-g{gid}"),
+            format!("http://127.0.0.1:{}", 3920 + i),
+            format!("http://127.0.0.1:{}", 4920 + i),
+            16,
+            64,
+            [0x41u8.wrapping_add(gid); 64],
+            [0x81u8.wrapping_add(gid); 64],
+            [0x11u8.wrapping_add(gid); 32],
+        )
+        .unwrap();
+        secrets.push(secret);
+        bundles.push(bundle);
+        db_paths.push(dir.path().join(format!("g{gid}.redb")));
+    }
+
+    let t0 = 1_750_000_000u64;
+    let activate_at = t0 + 120;
+    let sched_update = ScheduledPolicyUpdate {
+        activate_at_unix: activate_at,
+        hot_pool_cap_grains: Some(500_000),
+        hot_refill_threshold_grains: Some(150_000),
+        hot_hourly_rate_limit_grains: Some(250_000),
+        hot_daily_rate_limit_grains: Some(500_000),
+        min_mint_grains: None,
+        max_mint_grains: None,
+        min_melt_grains: None,
+        max_melt_grains: Some(250_000),
+        max_total_deposits_grains: Some(Some(500_000)),
+        enable_sha256_htlc: Some(true),
+    };
+
+    let open_node = |idx: usize| {
+        let (descriptors, quorum, vault_keys) =
+            crate::vault::build_single_guardian_setup(Network::Devnet, 3, &bundles, &secrets[idx])
+                .unwrap();
+        let mut cfg = FederationConfig::default_for_network(Network::Devnet, 3, descriptors, t0);
+        cfg.l1_policy.standard_confirmations = 1;
+        cfg.hot_signer_policy.hot_pool_cap_grains = 100_000;
+        cfg.hot_signer_policy.hot_refill_threshold_grains = 25_000;
+        cfg.hot_signer_policy.hot_hourly_rate_limit_grains = 100_000;
+        cfg.hot_signer_policy.hot_daily_rate_limit_grains = 200_000;
+        cfg.limits.max_melt_grains = 100_000;
+        cfg.limits.max_total_deposits_grains = Some(150_000);
+        cfg.enable_sha256_htlc = false;
+        cfg.scheduled_policy_updates = vec![sched_update.clone()];
+        FederationEngine::new(
+            cfg,
+            quorum,
+            vault_keys,
+            FedStorage::open(&db_paths[idx]).unwrap(),
+            rpc.clone(),
+            TestDigestStarkVerifier,
+        )
+        .unwrap()
+    };
+
+    let nodes: Vec<_> = (0..4).map(open_node).collect();
+    let fed_id = nodes[0].federation_id();
+    let fp = nodes[0].policy_fingerprint();
+    let rx_hash = [0xA5u8; 32];
+
+    // 1. Before `activate_at`: ALL 4 guardians enforce & advertise the OLD base policy.
+    for &i in &all {
+        assert_eq!(nodes[i].federation_id(), fed_id);
+        assert_eq!(nodes[i].policy_fingerprint(), fp);
+        let info = nodes[i].info().unwrap();
+        assert_eq!(info.custody.hot_pool_cap_grains, 100_000);
+        assert_eq!(info.custody.hot_hourly_rate_limit_grains, 100_000);
+        assert_eq!(info.custody.hot_daily_rate_limit_grains, 200_000);
+        assert_eq!(info.limits.max_total_deposits_grains, Some(150_000));
+        assert_eq!(info.limits.max_melt_grains, 100_000);
+        assert_eq!(info.supported_lock_tags, vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]);
+        assert!(!nodes[i].has_due_scheduled_policy(activate_at - 1).unwrap());
+        assert!(nodes[i].has_due_scheduled_policy(activate_at).unwrap());
+    }
+
+    // Mint quote > old total cap (150_000) MUST fail before activation.
+    let too_big_before = nodes[0].build_create_mint_quote_action(&test_mq_req(160_000));
+    assert!(too_big_before.is_err());
+
+    // Fund two notes (80_000 + 70_000 = 150_000, at old cap) and complete melt #1 (60_000) across all 4.
+    let (_, _, note1, _, mint1) =
+        dist_fund_and_mint_bearer(&nodes, &all, &rpc, t0, 80_000, [0xC1; 32], true);
+    let (_, _, _note2, _, _) =
+        dist_fund_and_mint_bearer(&nodes, &all, &rpc, t0, 70_000, [0xC2; 32], true);
+    let mq1 = dist_create_and_submit_melt(
+        &nodes,
+        &all,
+        t0,
+        &note1,
+        mint1.new_root,
+        "sched_m1",
+        rx_hash,
+        60_000,
+        [0xD1; 32],
+    );
+    let act_b1 = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("melt batch #1");
+    let batch_id1 = match &act_b1 {
+        BftAction::ProposeMeltBatch { batch_id, .. } => batch_id.clone(),
+        other => panic!("expected ProposeMeltBatch, got {other:?}"),
+    };
+    run_bft_round(&nodes, &all, 0, t0, act_b1);
+    let partials1: Vec<_> = quorum3
+        .iter()
+        .map(|&i| nodes[i].sign_local_melt_batch(&batch_id1).unwrap())
+        .collect();
+    let (txid1, raw1) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id1, &partials1)
+        .unwrap();
+    rpc.submit_tx(&Transaction::from_bytes(&raw1).unwrap(), true)
+        .unwrap();
+    rpc.mine_mempool_block();
+    let obs1: Vec<TxConfirmObservation> = quorum3
+        .iter()
+        .map(|&i| nodes[i].collect_local_tx_observations(&[txid1]).unwrap()[0].clone())
+        .collect();
+    run_bft_round(
+        &nodes,
+        &all,
+        0,
+        t0,
+        BftAction::ConfirmMeltBatch {
+            batch_id: batch_id1,
+            confirmations: 1,
+            observations: obs1,
+        },
+    );
+    assert_eq!(
+        nodes[0].get_melt_quote(&mq1.quote_id).unwrap().state,
+        MeltState::Confirmed
+    );
+
+    let pick_view = |online: &[usize]| -> u64 {
+        let next_seq = nodes[online[0]]
+            .bft_replica_state()
+            .unwrap()
+            .current_epoch_seq
+            + 1;
+        (0u64..4)
+            .find(|&v| {
+                let lgid = nodes[online[0]].expected_leader(next_seq, v);
+                online
+                    .iter()
+                    .any(|&i| nodes[i].quorum().local_guardian_id() == Some(lgid))
+            })
+            .expect("online quorum must have an eligible leader within 4 views")
+    };
+
+    // 2. Node 3 lags behind while quorum [0, 1, 2] commits `AdvanceClock` across `activate_at`!
+    let next_seq = nodes[0].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let samples: Vec<(u8, u64, Vec<u8>)> = quorum3
+        .iter()
+        .map(|&i| {
+            nodes[i]
+                .sign_local_clock_sample_for_epoch(next_seq, activate_at)
+                .unwrap()
+        })
+        .collect();
+    run_bft_round(
+        &nodes,
+        &quorum3,
+        pick_view(&quorum3),
+        activate_at,
+        BftAction::AdvanceClock {
+            epoch_timestamp: activate_at,
+            samples,
+        },
+    );
+
+    // Immediately after `AdvanceClock`, nodes [0, 1, 2] atomically advertise & enforce NEW limits
+    // while keeping the exact same `federation_id` and preserving pre-cutover `outflow_log` (60_000).
+    for &i in &quorum3 {
+        let info = nodes[i].info().unwrap();
+        assert_eq!(info.federation_id, fed_id);
+        assert_eq!(info.custody.hot_pool_cap_grains, 500_000);
+        assert_eq!(info.custody.hot_refill_threshold_grains, 150_000);
+        assert_eq!(info.custody.hot_hourly_rate_limit_grains, 250_000);
+        assert_eq!(info.custody.hot_daily_rate_limit_grains, 500_000);
+        assert_eq!(info.limits.max_total_deposits_grains, Some(500_000));
+        assert_eq!(info.limits.max_melt_grains, 250_000);
+        assert_eq!(
+            info.supported_lock_tags,
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        );
+        assert_eq!(
+            nodes[i]
+                .storage
+                .load_hot_signer()
+                .unwrap()
+                .unwrap()
+                .policy
+                .hot_hourly_rate_limit_grains,
+            250_000
+        );
+        assert_eq!(
+            nodes[i]
+                .reserves_snapshot()
+                .unwrap()
+                .hot_hourly_outflow_grains,
+            60_000
+        );
+        assert!(!nodes[i].has_due_scheduled_policy(activate_at).unwrap());
+    }
+
+    // 3. Post-cutover on quorum [0, 1, 2] (using dynamic `pick_view` while node 3 remains offline):
+    //    a) Mint 200_000 (exceeds old 100_000 hot_cap AND old 150_000 max_total_deposits!) -> succeeds in Hot Pool.
+    let q3 = dist_create_mint_quote(&nodes, &quorum3, pick_view(&quorum3), activate_at, 200_000);
+    let _ = dist_fund_and_confirm_deposit(
+        &nodes,
+        &quorum3,
+        &rpc,
+        pick_view(&quorum3),
+        activate_at,
+        &q3,
+        200_000,
+        true,
+    );
+    let (note3, _mint_req3, mint3) = dist_mint_single_bearer(
+        &nodes,
+        &quorum3,
+        pick_view(&quorum3),
+        activate_at,
+        &q3.quote_id,
+        200_000,
+        [0xC3; 32],
+    );
+
+    //    b) Melt 150_000 (exceeds old 100_000 max_melt_grains AND cumulative 60_000+150_000 = 210_000 > old 100_000/hr!).
+    let rx_addr = format_address_bech32m(Network::Devnet, ADDR_VERSION_SQISIGN_L1, &rx_hash);
+    let mq2_act = nodes[0]
+        .build_create_melt_quote_action(MeltQuoteRequest {
+            address: rx_addr,
+            amount_grains: 150_000,
+            speed: MeltSpeed::Batched,
+        })
+        .unwrap();
+    let mq2 = match run_bft_round(&nodes, &quorum3, pick_view(&quorum3), activate_at, mq2_act).0 {
+        BftActionOutcome::MeltQuote(q) => q,
+        other => panic!("expected MeltQuote, got {other:?}"),
+    };
+    let melt_amount = 150_000 + mq2.fee_reserve_grains;
+    let nf3 = note3.nullifier().unwrap();
+    let melt_chg_cm = Note::new_bearer(fed_id, 0, note3.amount - melt_amount, [0xD2; 32])
+        .unwrap()
+        .commitment()
+        .unwrap();
+    let melt_bind = compute_melt_bind_digest_with_refund(
+        "sched_m2",
+        &mq2.quote_id,
+        ADDR_VERSION_SQISIGN_L1,
+        &rx_hash,
+        150_000,
+        &[0u8; 32],
+        &BEARER_LOCK_HASH,
+        &[],
+        None,
+    );
+    let stmt2 = SwapMeltStatement {
+        federation_id: fed_id,
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint3.new_root,
+        nullifiers: vec![nf3],
+        out_commitments: vec![melt_chg_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        melt_amount,
+        fee: 0,
+        bind_digest: melt_bind,
+    };
+    let melt_req2 = MeltRequest {
+        request_id: "sched_m2".into(),
+        quote_id: mq2.quote_id.clone(),
+        in_tree_id: 0,
+        out_tree_id: 0,
+        anchor_root: mint3.new_root,
+        nullifiers: vec![nf3],
+        out_commitments: vec![melt_chg_cm],
+        in_lock_hashes: vec![BEARER_LOCK_HASH],
+        fee: 0,
+        bind_digest: melt_bind,
+        stark_proof_b64: BASE64_STD.encode(TestDigestStarkVerifier::make_test_proof(&stmt2)),
+        lock_witnesses: vec![],
+        refund_note_id: None,
+        refund_lock_hash: None,
+        refund_recovery_hint: None,
+        recovery_hints: vec![],
+    };
+    let _ = run_bft_round(
+        &nodes,
+        &quorum3,
+        pick_view(&quorum3),
+        activate_at,
+        BftAction::Melt { req: melt_req2 },
+    );
+
+    let act_b2 = nodes[0]
+        .build_melt_batch_proposal_action()
+        .unwrap()
+        .expect("melt batch #2 above old hourly limit");
+    let batch_id2 = match &act_b2 {
+        BftAction::ProposeMeltBatch { batch_id, .. } => batch_id.clone(),
+        other => panic!("expected ProposeMeltBatch, got {other:?}"),
+    };
+    run_bft_round(&nodes, &quorum3, pick_view(&quorum3), activate_at, act_b2);
+    let partials2: Vec<_> = quorum3
+        .iter()
+        .map(|&i| nodes[i].sign_local_melt_batch(&batch_id2).unwrap())
+        .collect();
+    let (txid2, raw2) = nodes[0]
+        .verify_and_assemble_melt_batch(&batch_id2, &partials2)
+        .unwrap();
+    rpc.submit_tx(&Transaction::from_bytes(&raw2).unwrap(), true)
+        .unwrap();
+    rpc.mine_mempool_block();
+    let obs2: Vec<TxConfirmObservation> = quorum3
+        .iter()
+        .map(|&i| nodes[i].collect_local_tx_observations(&[txid2]).unwrap()[0].clone())
+        .collect();
+    run_bft_round(
+        &nodes,
+        &quorum3,
+        pick_view(&quorum3),
+        activate_at,
+        BftAction::ConfirmMeltBatch {
+            batch_id: batch_id2,
+            confirmations: 1,
+            observations: obs2,
+        },
+    );
+    assert_eq!(
+        nodes[0].get_melt_quote(&mq2.quote_id).unwrap().state,
+        MeltState::Confirmed
+    );
+
+    // 4. Lagging node 3 catches up across the `AdvanceClock` activation boundary via BFT log replay!
+    let from_seq = nodes[3].bft_replica_state().unwrap().current_epoch_seq + 1;
+    let missed = nodes[0].bft_log_from(from_seq, 64).unwrap();
+    assert!(!missed.is_empty());
+    for entry in &missed {
+        nodes[3].replay_committed_entry(entry).unwrap();
+    }
+    assert_eq!(
+        nodes[3].merkle_root(0).unwrap().anchor_root,
+        nodes[0].merkle_root(0).unwrap().anchor_root
+    );
+    let info3 = nodes[3].info().unwrap();
+    assert_eq!(info3.custody.hot_pool_cap_grains, 500_000);
+    assert_eq!(info3.custody.hot_hourly_rate_limit_grains, 250_000);
+    assert_eq!(info3.limits.max_total_deposits_grains, Some(500_000));
+    assert_eq!(
+        info3.supported_lock_tags,
+        vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+    );
+    assert_eq!(
+        nodes[3]
+            .reserves_snapshot()
+            .unwrap()
+            .hot_hourly_outflow_grains,
+        210_000
+    );
+    assert!(
+        !nodes[3]
+            .solvency_snapshot()
+            .unwrap()
+            .circuit_breaker_tripped
+    );
+
+    // 5. Restarting node 0 on the same persisted redb after activation preserves new limits & outflow_log!
+    drop(nodes);
+    let reopened0 = open_node(0);
+    assert_eq!(reopened0.federation_id(), fed_id);
+    assert_eq!(
+        reopened0
+            .info()
+            .unwrap()
+            .custody
+            .hot_hourly_rate_limit_grains,
+        250_000
+    );
+    assert_eq!(
+        reopened0
+            .reserves_snapshot()
+            .unwrap()
+            .hot_hourly_outflow_grains,
+        210_000
+    );
+}

@@ -30,12 +30,12 @@ pub use distributed::{
     DOMAIN_GOV_CERT, MAX_VIEW_JUMP,
 };
 pub use engine::{
-    FederationConfig, FederationEngine, L1SyncReport, MeltBatchReport, SolvencySnapshot,
-    VaultAddressSummary, VaultReserveUtxo, VaultReservesSnapshot,
-    DEFAULT_LATE_DEPOSIT_MONITOR_SECS, DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES,
-    DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES, DEFAULT_MAX_DEPOSIT_OBS_PER_POLL,
-    DEFAULT_SUBTREE_BUCKET_HEIGHT, DEFAULT_TREE_SUNSET_SECS, MAX_DEPOSIT_SPLIT_CHUNKS,
-    MIN_MAINNET_MIGRATION_GRACE_SECS, MIN_MAINNET_TREE_SUNSET_SECS,
+    EffectivePolicy, FederationConfig, FederationEngine, L1SyncReport, MeltBatchReport,
+    ScheduledPolicyUpdate, SolvencySnapshot, VaultAddressSummary, VaultReserveUtxo,
+    VaultReservesSnapshot, DEFAULT_LATE_DEPOSIT_MONITOR_SECS,
+    DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES, DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES,
+    DEFAULT_MAX_DEPOSIT_OBS_PER_POLL, DEFAULT_SUBTREE_BUCKET_HEIGHT, DEFAULT_TREE_SUNSET_SECS,
+    MAX_DEPOSIT_SPLIT_CHUNKS, MIN_MAINNET_MIGRATION_GRACE_SECS, MIN_MAINNET_TREE_SUNSET_SECS,
 };
 pub use error::{FedError, FedResult};
 pub use l1_tx::{

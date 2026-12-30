@@ -19,8 +19,10 @@ use scruple_cash_core::{
 use scruple_mint_api::{
     assemble_federation_dir, build_peer_router, build_router, build_router_with_peers,
     combine_governance_bundles_dir, combine_refill_offline, export_distributed_cold_refill_dir,
-    finalize_and_broadcast_refill, init_federation_dir, init_guardian_dir, inspect_refill_input,
-    load_federation_auto, load_federation_engine, load_federation_file_config, serve_listener,
+    finalize_and_broadcast_refill, format_unix_utc, init_federation_dir, init_guardian_dir,
+    inspect_refill_input, inspect_scheduled_policies_dir, load_federation_auto,
+    load_federation_engine, load_federation_file_config, parse_utc_or_unix_timestamp,
+    remove_scheduled_policy_dir, schedule_policy_update_dir, serve_listener,
     sign_governance_action_dir, sign_refill_offline, spawn_background_tasks,
     spawn_distributed_background_tasks, submit_governance_bundle_dir, ApiConfig, ApiState,
     AssembleFederationParams, BackgroundTaskConfig, DistributedBftDriver, InitFederationOutput,
@@ -30,7 +32,7 @@ use scruple_mint_api::{
 };
 use scruple_mint_fed::{
     FedStorage, FederationEngine, GovernanceActionSpec, GovernanceBundle, HttpScrupleL1Rpc,
-    RpcCookieSource, ScrupleCashZkVerifier, DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS,
+    RpcCookieSource, ScheduledPolicyUpdate, ScrupleCashZkVerifier, DEFAULT_BFT_LOG_MIN_KEEP_EPOCHS,
     DEFAULT_BFT_LOG_RETENTION_SECS, DEFAULT_COLD_HD_COUNT, DEFAULT_HOT_HD_COUNT,
     DEFAULT_SWAP_IDEMPOTENCY_RETENTION_SECS,
 };
@@ -301,6 +303,60 @@ enum Commands {
     Gov {
         #[command(subcommand)]
         action: GovCommand,
+    },
+    /// Schedule, list, or remove future policy limit updates in `<data-dir>/federation.json`
+    /// activated atomically across all guardians when BFT `epoch_timestamp >= activate_at_unix`
+    /// (zero downtime; never opens `federation.redb` or touches private keys).
+    /// Combine with global `--hot-cap`, `--hourly-limit`, and `--daily-limit` flags as needed.
+    SchedulePolicy {
+        /// Activation UTC time (`YYYY-MM-DDTHH:MM:SSZ` or Unix seconds). Required when scheduling.
+        #[arg(long, conflicts_with_all = ["list", "remove_at", "clear"])]
+        at: Option<String>,
+        /// New Hot Payout Pool refill threshold in grains.
+        #[arg(long)]
+        refill_threshold: Option<u64>,
+        /// New minimum single mint amount in grains (>= DUST_FLOOR).
+        #[arg(long)]
+        min_mint: Option<u64>,
+        /// New maximum single mint amount in grains (< 2^62).
+        #[arg(long)]
+        max_mint: Option<u64>,
+        /// New minimum single melt amount in grains (>= DUST_FLOOR).
+        #[arg(long)]
+        min_melt: Option<u64>,
+        /// New maximum single melt amount in grains (< 2^62).
+        #[arg(long)]
+        max_melt: Option<u64>,
+        /// New soft cap on total federation deposits / liabilities in grains.
+        #[arg(long, conflicts_with = "clear_max_total_deposits")]
+        max_total_deposits: Option<u64>,
+        /// Remove the total federation deposit cap (`max_total_deposits_grains: null`, unlimited).
+        #[arg(long, default_value_t = false, conflicts_with = "max_total_deposits")]
+        clear_max_total_deposits: bool,
+        /// Enable Lightning-compatible SHA-256 HTLC locks (tag 0x03) at `--at`.
+        #[arg(long, default_value_t = false, conflicts_with = "disable_sha256_htlc")]
+        enable_sha256_htlc: bool,
+        /// Disable Lightning-compatible SHA-256 HTLC locks (tag 0x03) at `--at`.
+        #[arg(long, default_value_t = false, conflicts_with = "enable_sha256_htlc")]
+        disable_sha256_htlc: bool,
+        /// Overwrite an existing scheduled policy update with the exact same `--at` timestamp.
+        #[arg(long, default_value_t = false)]
+        replace: bool,
+        /// List base policy, all scheduled updates, and canonical `policy_fingerprint`.
+        #[arg(long, default_value_t = false, conflicts_with_all = ["remove_at", "clear"])]
+        list: bool,
+        /// Remove a pending scheduled policy update at this UTC time (`YYYY-MM-DDTHH:MM:SSZ` or Unix seconds).
+        #[arg(long, conflicts_with = "clear")]
+        remove_at: Option<String>,
+        /// Remove all pending future scheduled policy updates.
+        #[arg(long, default_value_t = false)]
+        clear: bool,
+        /// Allow scheduling a past timestamp or removing an active/imminent entry (expert use only).
+        #[arg(long, default_value_t = false)]
+        force: bool,
+        /// Validate and print the resulting schedule and `policy_fingerprint` without modifying `federation.json`.
+        #[arg(long, default_value_t = false)]
+        dry_run: bool,
     },
     /// Start the HTTP/JSON guardian gateway server and background L1 sync / melt batch tasks.
     Serve {
@@ -1036,6 +1092,144 @@ async fn run(cli: Cli) -> Result<(), String> {
                 print_json(&outcome)
             }
         },
+        Commands::SchedulePolicy {
+            at,
+            refill_threshold,
+            min_mint,
+            max_mint,
+            min_melt,
+            max_melt,
+            max_total_deposits,
+            clear_max_total_deposits,
+            enable_sha256_htlc,
+            disable_sha256_htlc,
+            replace,
+            list,
+            remove_at,
+            clear,
+            force,
+            dry_run,
+        } => {
+            let has_patch_flags = cli.hot_cap.is_some()
+                || cli.hourly_limit.is_some()
+                || cli.daily_limit.is_some()
+                || refill_threshold.is_some()
+                || min_mint.is_some()
+                || max_mint.is_some()
+                || min_melt.is_some()
+                || max_melt.is_some()
+                || max_total_deposits.is_some()
+                || *clear_max_total_deposits
+                || *enable_sha256_htlc
+                || *disable_sha256_htlc;
+
+            if *list {
+                if has_patch_flags || *replace || *force {
+                    return Err(
+                        "--list cannot be combined with policy update flags (--hot-cap, --hourly-limit, etc.)"
+                            .into(),
+                    );
+                }
+                let out = inspect_scheduled_policies_dir(&cli.data_dir, Some(network))
+                    .map_err(|e| e.to_string())?;
+                return print_json(&out);
+            }
+            if let Some(raw_ts) = remove_at {
+                if has_patch_flags || *replace {
+                    return Err("--remove-at cannot be combined with policy update flags".into());
+                }
+                let ts = parse_utc_or_unix_timestamp(raw_ts).map_err(|e| e.to_string())?;
+                let out = remove_scheduled_policy_dir(
+                    &cli.data_dir,
+                    Some(network),
+                    Some(ts),
+                    *force,
+                    *dry_run,
+                )
+                .map_err(|e| e.to_string())?;
+                print_json(&out)?;
+                if !*dry_run {
+                    eprintln!(
+                        "Removed scheduled policy at {ts} ({}) from {}. Restart `scruple-mint` to load the updated config.",
+                        format_unix_utc(ts),
+                        out.config_path.display(),
+                    );
+                }
+                return Ok(());
+            }
+            if *clear {
+                if has_patch_flags || *replace {
+                    return Err("--clear cannot be combined with policy update flags".into());
+                }
+                let out = remove_scheduled_policy_dir(
+                    &cli.data_dir,
+                    Some(network),
+                    None,
+                    *force,
+                    *dry_run,
+                )
+                .map_err(|e| e.to_string())?;
+                print_json(&out)?;
+                if !*dry_run {
+                    eprintln!(
+                        "Cleared scheduled policy updates in {}. Restart `scruple-mint` to load the updated config.",
+                        out.config_path.display(),
+                    );
+                }
+                return Ok(());
+            }
+
+            let raw_at = at.as_deref().ok_or_else(|| {
+                "pass --at <YYYY-MM-DDTHH:MM:SSZ or UNIX_SECS> to schedule a policy update, or use --list / --remove-at / --clear"
+                    .to_string()
+            })?;
+            let activate_at_unix =
+                parse_utc_or_unix_timestamp(raw_at).map_err(|e| e.to_string())?;
+            let max_total_patch = if *clear_max_total_deposits {
+                Some(None)
+            } else {
+                max_total_deposits.map(Some)
+            };
+            let sha256_patch = if *enable_sha256_htlc {
+                Some(true)
+            } else if *disable_sha256_htlc {
+                Some(false)
+            } else {
+                None
+            };
+            let update = ScheduledPolicyUpdate {
+                activate_at_unix,
+                hot_pool_cap_grains: cli.hot_cap,
+                hot_refill_threshold_grains: *refill_threshold,
+                hot_hourly_rate_limit_grains: cli.hourly_limit,
+                hot_daily_rate_limit_grains: cli.daily_limit,
+                min_mint_grains: *min_mint,
+                max_mint_grains: *max_mint,
+                min_melt_grains: *min_melt,
+                max_melt_grains: *max_melt,
+                max_total_deposits_grains: max_total_patch,
+                enable_sha256_htlc: sha256_patch,
+            };
+            let out = schedule_policy_update_dir(
+                &cli.data_dir,
+                Some(network),
+                update,
+                *replace,
+                *force,
+                *dry_run,
+            )
+            .map_err(|e| e.to_string())?;
+            print_json(&out)?;
+            if !*dry_run {
+                eprintln!(
+                    "Scheduled policy update for {activate_at_unix} ({}) in {} (policy_fingerprint {}). Verify policy_fingerprint matches across all guardians and restart `scruple-mint` before activation; limits will flip atomically on BFT consensus clock with zero downtime.",
+                    format_unix_utc(activate_at_unix),
+                    out.config_path.display(),
+                    out.policy_fingerprint,
+                );
+            }
+            Ok(())
+        }
         Commands::Status => {
             let rpc = HttpScrupleL1Rpc::with_cookie_source(rpc_url, rpc_cookie);
             let engine = load_federation_engine(&cli.data_dir, rpc, Some(network), None)
@@ -1045,8 +1239,20 @@ async fn run(cli: Cli) -> Result<(), String> {
             let replica = engine.bft_replica_state().map_err(|e| e.to_string())?;
             let (epoch_rows, bft_log_rows, swap_idempotency_rows) =
                 engine.storage_table_counts().map_err(|e| e.to_string())?;
+            let next_scheduled = engine
+                .config()
+                .next_scheduled_policy_after(info.epoch_timestamp)
+                .map(|u| {
+                    serde_json::json!({
+                        "activate_at_unix": u.activate_at_unix,
+                        "activate_at_utc": format_unix_utc(u.activate_at_unix),
+                        "update": u,
+                    })
+                });
             print_json(&serde_json::json!({
                 "policy_fingerprint": hex::encode(engine.policy_fingerprint()),
+                "scheduled_policy_updates": engine.config().scheduled_policy_updates,
+                "next_scheduled_policy_update": next_scheduled,
                 "bft": {
                     "current_epoch_seq": replica.current_epoch_seq,
                     "current_view": replica.current_view,
@@ -1368,6 +1574,8 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .await
                 .map_err(|e| format!("failed to bind {}: {e}", cli.bind))?;
             let bound = listener.local_addr().map_err(|e| e.to_string())?;
+            let current_info = engine.info().map_err(|e| e.to_string())?;
+            let current_eff = engine.effective_policy().map_err(|e| e.to_string())?;
             eprintln!(
                 "[scruple-mint] serving federation {} (policy {}, {network}, {}, enable_sha256_htlc={}, supported_lock_tags={:?}) on http://{bound} (L1 RPC: {rpc_url})",
                 hex::encode(engine.federation_id()),
@@ -1377,9 +1585,30 @@ async fn run(cli: Cli) -> Result<(), String> {
                 } else {
                     "single-host"
                 },
-                engine.config().enable_sha256_htlc,
-                engine.config().supported_lock_tags(),
+                current_eff.enable_sha256_htlc,
+                current_eff.supported_lock_tags(),
             );
+            for pending in engine
+                .config()
+                .scheduled_policy_updates
+                .iter()
+                .filter(|u| u.activate_at_unix > current_info.epoch_timestamp)
+            {
+                let after = engine
+                    .config()
+                    .effective_policy_at(pending.activate_at_unix);
+                eprintln!(
+                    "[scruple-mint] pending scheduled policy update at {} ({}): hot_cap={} hourly={} daily={} refill={} max_total={:?} enable_sha256_htlc={}",
+                    pending.activate_at_unix,
+                    format_unix_utc(pending.activate_at_unix),
+                    after.hot_signer_policy.hot_pool_cap_grains,
+                    after.hot_signer_policy.hot_hourly_rate_limit_grains,
+                    after.hot_signer_policy.hot_daily_rate_limit_grains,
+                    after.hot_signer_policy.hot_refill_threshold_grains,
+                    after.limits.max_total_deposits_grains,
+                    after.enable_sha256_htlc,
+                );
+            }
 
             let sig_tx = shutdown_tx.clone();
             tokio::spawn(async move {
@@ -1520,6 +1749,99 @@ mod tests {
             "serve",
             "--enable-sha256-htlc",
             "--disable-sha256-htlc",
+        ])
+        .is_err());
+    }
+
+    #[test]
+    fn cli_schedule_policy_flags_parse_and_reject_conflicts() {
+        let sched = Cli::try_parse_from([
+            "scruple-mint",
+            "--network",
+            "mainnet",
+            "schedule-policy",
+            "--at",
+            "2027-01-02T18:00:00Z",
+            "--hot-cap",
+            "100000000000",
+            "--max-total-deposits",
+            "100000000000",
+            "--hourly-limit",
+            "5000000000",
+            "--daily-limit",
+            "25000000000",
+            "--refill-threshold",
+            "20000000000",
+            "--max-melt",
+            "5000000000",
+            "--enable-sha256-htlc",
+        ])
+        .unwrap();
+        assert_eq!(sched.hot_cap, Some(100_000_000_000));
+        assert_eq!(sched.hourly_limit, Some(5_000_000_000));
+        assert_eq!(sched.daily_limit, Some(25_000_000_000));
+        assert!(matches!(
+            sched.command,
+            Commands::SchedulePolicy {
+                at: Some(_),
+                refill_threshold: Some(20_000_000_000),
+                max_melt: Some(5_000_000_000),
+                max_total_deposits: Some(100_000_000_000),
+                clear_max_total_deposits: false,
+                enable_sha256_htlc: true,
+                disable_sha256_htlc: false,
+                ..
+            }
+        ));
+
+        let clear_cap = Cli::try_parse_from([
+            "scruple-mint",
+            "schedule-policy",
+            "--at",
+            "1798912800",
+            "--clear-max-total-deposits",
+        ])
+        .unwrap();
+        assert!(matches!(
+            clear_cap.command,
+            Commands::SchedulePolicy {
+                clear_max_total_deposits: true,
+                max_total_deposits: None,
+                ..
+            }
+        ));
+
+        let list = Cli::try_parse_from(["scruple-mint", "schedule-policy", "--list"]).unwrap();
+        assert!(matches!(
+            list.command,
+            Commands::SchedulePolicy { list: true, .. }
+        ));
+
+        // Conflicting flag combinations rejected by clap.
+        assert!(Cli::try_parse_from([
+            "scruple-mint",
+            "schedule-policy",
+            "--at",
+            "1798912800",
+            "--max-total-deposits",
+            "100000000000",
+            "--clear-max-total-deposits",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "scruple-mint",
+            "schedule-policy",
+            "--at",
+            "1798912800",
+            "--list",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from([
+            "scruple-mint",
+            "schedule-policy",
+            "--remove-at",
+            "1798912800",
+            "--clear",
         ])
         .is_err());
     }

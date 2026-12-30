@@ -109,6 +109,162 @@ pub(crate) fn parse_melt_batch_seq(batch_id: &str) -> Option<u64> {
     u64::from_str_radix(hex_seq, 16).ok()
 }
 
+/// Deserialize an `Option<Option<u64>>` field distinguishing between:
+/// - key omitted (`#[serde(default)]` -> `None`, keep current value),
+/// - key set to `null` (`Some(None)`, explicitly clear cap / unlimited),
+/// - key set to an integer (`Some(Some(v))`, set new cap).
+fn deserialize_double_option_u64<'de, D>(deserializer: D) -> Result<Option<Option<u64>>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    Option::<u64>::deserialize(deserializer).map(Some)
+}
+
+/// Consensus-time-resolved federation policy limits and feature flags at a given BFT
+/// `epoch_timestamp`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EffectivePolicy {
+    pub limits: MintLimits,
+    pub hot_signer_policy: HotSignerPolicy,
+    pub enable_sha256_htlc: bool,
+}
+
+impl EffectivePolicy {
+    /// Return the canonical conditional lock descriptor wire tags advertised by this policy.
+    pub fn supported_lock_tags(&self) -> Vec<u8> {
+        if self.enable_sha256_htlc {
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC, LOCK_TAG_HTLC_SHA256]
+        } else {
+            vec![LOCK_TAG_P2PK, LOCK_TAG_HTLC]
+        }
+    }
+
+    /// Maximum single/aggregate confirmed L1 deposit absorbable across auto-split chunks.
+    pub fn max_confirmable_deposit_grains(&self) -> u64 {
+        self.limits
+            .max_mint_grains
+            .saturating_mul(MAX_DEPOSIT_SPLIT_CHUNKS as u64)
+    }
+}
+
+/// A future policy limit / feature-flag update staged in `federation.json` and activated
+/// deterministically across all guardians on the exact BFT epoch where
+/// `state.epoch_timestamp >= activate_at_unix` (zero downtime, zero wall-clock skew, and
+/// deterministic historical BFT log replay).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ScheduledPolicyUpdate {
+    /// BFT consensus Unix timestamp (`epoch_timestamp`) at or after which this update applies.
+    /// Must be strictly positive (`> 0`) and strictly ascending across entries.
+    pub activate_at_unix: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_pool_cap_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_refill_threshold_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_hourly_rate_limit_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub hot_daily_rate_limit_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_mint_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_mint_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub min_melt_grains: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_melt_grains: Option<u64>,
+    /// `None` = keep current value; `Some(Some(cap))` = set cap; `Some(None)` (`null` in JSON) =
+    /// remove total deposit cap (unlimited).
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "deserialize_double_option_u64"
+    )]
+    pub max_total_deposits_grains: Option<Option<u64>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_sha256_htlc: Option<bool>,
+}
+
+impl ScheduledPolicyUpdate {
+    /// Return `true` if no policy field is specified in this scheduled update.
+    pub fn is_empty(&self) -> bool {
+        self.hot_pool_cap_grains.is_none()
+            && self.hot_refill_threshold_grains.is_none()
+            && self.hot_hourly_rate_limit_grains.is_none()
+            && self.hot_daily_rate_limit_grains.is_none()
+            && self.min_mint_grains.is_none()
+            && self.max_mint_grains.is_none()
+            && self.min_melt_grains.is_none()
+            && self.max_melt_grains.is_none()
+            && self.max_total_deposits_grains.is_none()
+            && self.enable_sha256_htlc.is_none()
+    }
+
+    /// Apply this scheduled update's non-`None` fields onto `eff`.
+    pub fn apply_to(&self, eff: &mut EffectivePolicy) {
+        if let Some(v) = self.hot_pool_cap_grains {
+            eff.hot_signer_policy.hot_pool_cap_grains = v;
+        }
+        if let Some(v) = self.hot_refill_threshold_grains {
+            eff.hot_signer_policy.hot_refill_threshold_grains = v;
+        }
+        if let Some(v) = self.hot_hourly_rate_limit_grains {
+            eff.hot_signer_policy.hot_hourly_rate_limit_grains = v;
+        }
+        if let Some(v) = self.hot_daily_rate_limit_grains {
+            eff.hot_signer_policy.hot_daily_rate_limit_grains = v;
+        }
+        if let Some(v) = self.min_mint_grains {
+            eff.limits.min_mint_grains = v;
+        }
+        if let Some(v) = self.max_mint_grains {
+            eff.limits.max_mint_grains = v;
+        }
+        if let Some(v) = self.min_melt_grains {
+            eff.limits.min_melt_grains = v;
+        }
+        if let Some(v) = self.max_melt_grains {
+            eff.limits.max_melt_grains = v;
+        }
+        if let Some(v) = self.max_total_deposits_grains {
+            eff.limits.max_total_deposits_grains = v;
+        }
+        if let Some(v) = self.enable_sha256_htlc {
+            eff.enable_sha256_htlc = v;
+        }
+    }
+}
+
+fn validate_limits_snapshot(limits: &MintLimits, context: &str) -> FedResult<()> {
+    if limits.min_mint_grains < DUST_FLOOR || limits.min_melt_grains < DUST_FLOOR {
+        return Err(FedError::InvalidRequest(format!(
+            "{context}min_mint_grains and min_melt_grains must be >= DUST_FLOOR ({DUST_FLOOR})"
+        )));
+    }
+    if limits.min_mint_grains > limits.max_mint_grains
+        || limits.min_melt_grains > limits.max_melt_grains
+    {
+        return Err(FedError::InvalidRequest(format!(
+            "{context}invalid min/max limits"
+        )));
+    }
+    if limits.max_mint_grains >= MAX_NOTE_AMOUNT_EXCLUSIVE
+        || limits.max_melt_grains >= MAX_NOTE_AMOUNT_EXCLUSIVE
+    {
+        return Err(FedError::InvalidRequest(format!(
+            "{context}max_mint_grains and max_melt_grains must be < 2^62 ({MAX_NOTE_AMOUNT_EXCLUSIVE})"
+        )));
+    }
+    if let Some(cap) = limits.max_total_deposits_grains {
+        if cap < limits.min_mint_grains {
+            return Err(FedError::InvalidRequest(format!(
+                "{context}max_total_deposits_grains ({cap}) must be >= min_mint_grains ({})",
+                limits.min_mint_grains
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Configuration for initializing a `FederationEngine`.
 #[derive(Debug, Clone)]
 pub struct FederationConfig {
@@ -138,6 +294,9 @@ pub struct FederationConfig {
     /// Fresh federations created via `init-federation` / `assemble-federation` explicitly enable
     /// this flag unless `--disable-sha256-htlc` is passed.
     pub enable_sha256_htlc: bool,
+    /// Optional future policy updates activated deterministically when BFT `epoch_timestamp`
+    /// reaches each entry's `activate_at_unix` (strictly ascending by `activate_at_unix`).
+    pub scheduled_policy_updates: Vec<ScheduledPolicyUpdate>,
 }
 
 impl FederationConfig {
@@ -197,7 +356,49 @@ impl FederationConfig {
             max_active_unpaid_mint_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MINT_QUOTES,
             max_active_unpaid_melt_quotes: DEFAULT_MAX_ACTIVE_UNPAID_MELT_QUOTES,
             enable_sha256_htlc: false,
+            scheduled_policy_updates: Vec::new(),
         }
+    }
+
+    /// Return the effective policy (`limits`, `hot_signer_policy`, `enable_sha256_htlc`) at a
+    /// deterministic BFT consensus `epoch_timestamp`, cumulatively applying all scheduled updates
+    /// whose `activate_at_unix <= epoch_timestamp`.
+    pub fn effective_policy_at(&self, epoch_timestamp: u64) -> EffectivePolicy {
+        let mut eff = EffectivePolicy {
+            limits: self.limits.clone(),
+            hot_signer_policy: self.hot_signer_policy.clone(),
+            enable_sha256_htlc: self.enable_sha256_htlc,
+        };
+        for u in &self.scheduled_policy_updates {
+            if epoch_timestamp < u.activate_at_unix {
+                break;
+            }
+            u.apply_to(&mut eff);
+        }
+        eff
+    }
+
+    /// Return the next pending scheduled policy update strictly after `epoch_timestamp`, if any.
+    pub fn next_scheduled_policy_after(
+        &self,
+        epoch_timestamp: u64,
+    ) -> Option<&ScheduledPolicyUpdate> {
+        self.scheduled_policy_updates
+            .iter()
+            .find(|u| u.activate_at_unix > epoch_timestamp)
+    }
+
+    /// Return `true` when at least one scheduled policy update has `current_epoch_timestamp <
+    /// activate_at_unix <= wall_now_unix`, signaling the BFT leader to advance the consensus clock
+    /// promptly so all guardians activate the update together.
+    pub fn has_due_scheduled_policy(
+        &self,
+        current_epoch_timestamp: u64,
+        wall_now_unix: u64,
+    ) -> bool {
+        self.scheduled_policy_updates.iter().any(|u| {
+            u.activate_at_unix > current_epoch_timestamp && u.activate_at_unix <= wall_now_unix
+        })
     }
 
     /// Return the canonical conditional lock descriptor wire tags advertised by this config.
@@ -214,30 +415,37 @@ impl FederationConfig {
             .map_err(|_| FedError::InvalidRequest("too many guardians".into()))?;
         validate_federation_quorum(self.custody_mode, self.threshold, n)?;
         let fed_id = compute_federation_id(self.threshold, n, self.suite_id, &self.guardians)?;
-        if self.limits.min_mint_grains < DUST_FLOOR || self.limits.min_melt_grains < DUST_FLOOR {
-            return Err(FedError::InvalidRequest(format!(
-                "min_mint_grains and min_melt_grains must be >= DUST_FLOOR ({DUST_FLOOR})"
-            )));
-        }
-        if self.limits.min_mint_grains > self.limits.max_mint_grains
-            || self.limits.min_melt_grains > self.limits.max_melt_grains
-        {
-            return Err(FedError::InvalidRequest("invalid min/max limits".into()));
-        }
-        if self.limits.max_mint_grains >= MAX_NOTE_AMOUNT_EXCLUSIVE
-            || self.limits.max_melt_grains >= MAX_NOTE_AMOUNT_EXCLUSIVE
-        {
-            return Err(FedError::InvalidRequest(format!(
-                "max_mint_grains and max_melt_grains must be < 2^62 ({MAX_NOTE_AMOUNT_EXCLUSIVE})"
-            )));
-        }
-        if let Some(cap) = self.limits.max_total_deposits_grains {
-            if cap < self.limits.min_mint_grains {
+        validate_limits_snapshot(&self.limits, "")?;
+        let mut eff = EffectivePolicy {
+            limits: self.limits.clone(),
+            hot_signer_policy: self.hot_signer_policy.clone(),
+            enable_sha256_htlc: self.enable_sha256_htlc,
+        };
+        let mut prev_ts = 0u64;
+        for u in &self.scheduled_policy_updates {
+            if u.activate_at_unix == 0 {
+                return Err(FedError::InvalidRequest(
+                    "scheduled policy update activate_at_unix must be > 0".into(),
+                ));
+            }
+            if u.activate_at_unix <= prev_ts {
                 return Err(FedError::InvalidRequest(format!(
-                    "max_total_deposits_grains ({cap}) must be >= min_mint_grains ({})",
-                    self.limits.min_mint_grains
+                    "scheduled_policy_updates must be strictly ascending by activate_at_unix ({} <= {prev_ts})",
+                    u.activate_at_unix
                 )));
             }
+            if u.is_empty() {
+                return Err(FedError::InvalidRequest(format!(
+                    "scheduled policy update at {} must specify at least one policy field",
+                    u.activate_at_unix
+                )));
+            }
+            u.apply_to(&mut eff);
+            validate_limits_snapshot(
+                &eff.limits,
+                &format!("scheduled policy update at {}: ", u.activate_at_unix),
+            )?;
+            prev_ts = u.activate_at_unix;
         }
         if self.l1_policy.standard_confirmations == 0 {
             return Err(FedError::InvalidRequest(
@@ -352,6 +560,45 @@ impl FederationConfig {
         h.update(&(self.max_active_unpaid_mint_quotes as u64).to_le_bytes());
         h.update(&(self.max_active_unpaid_melt_quotes as u64).to_le_bytes());
         h.update(&[u8::from(self.enable_sha256_htlc)]);
+
+        // Include scheduled future policy updates so operators comparing `policy_fingerprint`
+        // out-of-band catch any mismatch in staged limits or activation timestamps before cutover.
+        // Omitted when empty to keep bit-identical fingerprints for unscheduled configs.
+        if !self.scheduled_policy_updates.is_empty() {
+            h.update(b"scruple-ecash-scheduled-policy-v1");
+            h.update(&(self.scheduled_policy_updates.len() as u32).to_le_bytes());
+            for u in &self.scheduled_policy_updates {
+                h.update(&u.activate_at_unix.to_le_bytes());
+                push_opt_u64(&mut h, u.hot_pool_cap_grains);
+                push_opt_u64(&mut h, u.hot_refill_threshold_grains);
+                push_opt_u64(&mut h, u.hot_hourly_rate_limit_grains);
+                push_opt_u64(&mut h, u.hot_daily_rate_limit_grains);
+                push_opt_u64(&mut h, u.min_mint_grains);
+                push_opt_u64(&mut h, u.max_mint_grains);
+                push_opt_u64(&mut h, u.min_melt_grains);
+                push_opt_u64(&mut h, u.max_melt_grains);
+                match u.max_total_deposits_grains {
+                    None => {
+                        h.update(&[0u8]);
+                    }
+                    Some(None) => {
+                        h.update(&[1u8]);
+                    }
+                    Some(Some(cap)) => {
+                        h.update(&[2u8]);
+                        h.update(&cap.to_le_bytes());
+                    }
+                }
+                match u.enable_sha256_htlc {
+                    None => {
+                        h.update(&[0u8]);
+                    }
+                    Some(b) => {
+                        h.update(&[1u8, u8::from(b)]);
+                    }
+                }
+            }
+        }
 
         *h.finalize().as_bytes()
     }
@@ -496,14 +743,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     ));
                 }
                 let _ = storage.backfill_pending_melt_htlc_preimages()?;
+                let eff = config.effective_policy_at(existing.epoch_timestamp);
                 let signer = match storage.load_hot_signer()? {
                     Some(mut signer) => {
-                        // Sync policy parameters from the active FederationConfig so restarts with
-                        // updated limits/fees (or CLI overrides) enforce the same HotSignerPolicy
-                        // as GET /v1/info, policy_fingerprint(), and freshly synced guardians,
-                        // while strictly preserving persisted outflow_log and circuit_breaker_reason.
-                        if signer.policy != config.hot_signer_policy {
-                            signer.policy = config.hot_signer_policy.clone();
+                        // Sync policy parameters from the active effective FederationConfig at
+                        // `existing.epoch_timestamp` so restarts with updated limits/fees (or CLI
+                        // overrides / scheduled updates) enforce the same HotSignerPolicy as
+                        // GET /v1/info and freshly synced guardians, while strictly preserving
+                        // persisted outflow_log and circuit_breaker_reason.
+                        if signer.policy != eff.hot_signer_policy {
+                            signer.policy = eff.hot_signer_policy;
                             let wtx = storage.begin_write()?;
                             FedStorage::write_hot_signer_in_wtx(&wtx, &signer)?;
                             commit_wtx(wtx)?;
@@ -511,7 +760,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         signer
                     }
                     None => {
-                        let signer = IsolatedHotSigner::new(config.hot_signer_policy.clone());
+                        let signer = IsolatedHotSigner::new(eff.hot_signer_policy);
                         let wtx = storage.begin_write()?;
                         FedStorage::write_hot_signer_in_wtx(&wtx, &signer)?;
                         commit_wtx(wtx)?;
@@ -562,7 +811,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     anchor_root: tree0.current_root,
                     guardian_sigs: sigs,
                 };
-                let signer = IsolatedHotSigner::new(config.hot_signer_policy.clone());
+                let eff = config.effective_policy_at(init_state.epoch_timestamp);
+                let signer = IsolatedHotSigner::new(eff.hot_signer_policy);
                 let replica_state = BftReplicaState::genesis(&federation_id);
 
                 let wtx = storage.begin_write()?;
@@ -626,6 +876,22 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         &self.config
     }
 
+    /// Return the currently effective policy (`limits`, `hot_signer_policy`, `enable_sha256_htlc`)
+    /// resolved at the federation's committed BFT consensus `epoch_timestamp`.
+    pub fn effective_policy(&self) -> FedResult<EffectivePolicy> {
+        let state = self.load_state()?;
+        Ok(self.config.effective_policy_at(state.epoch_timestamp))
+    }
+
+    /// Return whether any scheduled policy update has `current_epoch_timestamp < activate_at_unix
+    /// <= wall_now_unix` and should trigger a prompt `AdvanceClock` round.
+    pub fn has_due_scheduled_policy(&self, wall_now_unix: u64) -> FedResult<bool> {
+        let state = self.load_state()?;
+        Ok(self
+            .config
+            .has_due_scheduled_policy(state.epoch_timestamp, wall_now_unix))
+    }
+
     /// Check whether a `GovernanceCert` digest has already been committed (#9).
     pub fn is_gov_cert_used(&self, cert_digest: &Hash32) -> FedResult<bool> {
         self.storage.is_gov_cert_used(cert_digest)
@@ -655,10 +921,15 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// Maximum total grains accepted in a single `ConfirmDeposit` observation before hitting the
     /// per-epoch auto-split chunk cap (`max_mint_grains * MAX_DEPOSIT_SPLIT_CHUNKS`).
     pub fn max_confirmable_deposit_grains(&self) -> u64 {
+        let ts = self.load_state().map(|s| s.epoch_timestamp).unwrap_or(0);
+        self.max_confirmable_deposit_grains_at(ts)
+    }
+
+    /// Maximum confirmable deposit grains at a specific BFT consensus `epoch_timestamp`.
+    pub fn max_confirmable_deposit_grains_at(&self, epoch_timestamp: u64) -> u64 {
         self.config
-            .limits
-            .max_mint_grains
-            .saturating_mul(MAX_DEPOSIT_SPLIT_CHUNKS as u64)
+            .effective_policy_at(epoch_timestamp)
+            .max_confirmable_deposit_grains()
     }
 
     /// Verify that a [`MintQuote`] carries `>= M` distinct valid ML-DSA-65 guardian signatures
@@ -709,6 +980,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             )
         };
 
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
         let mut l1_policy = self.config.l1_policy.clone();
         if state.fast_confirmations_paused {
             l1_policy.fast_confirmations = None;
@@ -728,26 +1000,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 guardians: self.config.guardians.clone(),
                 cold_vault_addrs,
                 hot_pool_addrs,
-                hot_pool_cap_grains: self.config.hot_signer_policy.hot_pool_cap_grains,
-                hot_hourly_rate_limit_grains: self
-                    .config
-                    .hot_signer_policy
-                    .hot_hourly_rate_limit_grains,
-                hot_daily_rate_limit_grains: self
-                    .config
-                    .hot_signer_policy
-                    .hot_daily_rate_limit_grains,
-                hot_refill_threshold_grains: self
-                    .config
-                    .hot_signer_policy
-                    .hot_refill_threshold_grains,
+                hot_pool_cap_grains: eff.hot_signer_policy.hot_pool_cap_grains,
+                hot_hourly_rate_limit_grains: eff.hot_signer_policy.hot_hourly_rate_limit_grains,
+                hot_daily_rate_limit_grains: eff.hot_signer_policy.hot_daily_rate_limit_grains,
+                hot_refill_threshold_grains: eff.hot_signer_policy.hot_refill_threshold_grains,
             },
             trees: TreesInfo {
                 active_tree_id: state.active_tree_id,
                 retired_trees,
             },
             fees: self.config.fees.clone(),
-            limits: self.config.limits.clone(),
+            limits: eff.limits.clone(),
             l1_policy,
             epoch_id: state.epoch_id,
             epoch_timestamp: state.epoch_timestamp,
@@ -755,7 +1018,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .storage
                 .load_bft_replica_state()?
                 .map(|r| r.current_epoch_seq),
-            supported_lock_tags: self.config.supported_lock_tags(),
+            supported_lock_tags: eff.supported_lock_tags(),
             htlc_preimage_disclosure: true,
         })
     }
@@ -880,10 +1143,30 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             .clock
             .advance(guardian_timestamps, self.config.threshold)?;
         let mut state = self.load_state()?;
+        let prev_eff = self.config.effective_policy_at(state.epoch_timestamp);
+        let next_eff = self.config.effective_policy_at(next_ts);
+        let signer_changed = guard.hot_signer.policy != next_eff.hot_signer_policy;
+        if signer_changed {
+            guard.hot_signer.policy = next_eff.hot_signer_policy.clone();
+        }
         state.epoch_timestamp = next_ts;
         let wtx = self.storage.begin_write()?;
+        if signer_changed {
+            FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        }
         FedStorage::write_fed_state(&wtx, &state)?;
         commit_wtx(wtx)?;
+        if prev_eff != next_eff {
+            eprintln!(
+                "[scruple-mint] scheduled policy activated at consensus epoch_timestamp={next_ts}: hot_cap={} hourly={} daily={} refill={} max_total={:?} enable_sha256_htlc={}",
+                next_eff.hot_signer_policy.hot_pool_cap_grains,
+                next_eff.hot_signer_policy.hot_hourly_rate_limit_grains,
+                next_eff.hot_signer_policy.hot_daily_rate_limit_grains,
+                next_eff.hot_signer_policy.hot_refill_threshold_grains,
+                next_eff.limits.max_total_deposits_grains,
+                next_eff.enable_sha256_htlc,
+            );
+        }
         Ok(next_ts)
     }
 
@@ -892,9 +1175,17 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let mut guard = self.inner.lock().unwrap();
         let mut state = self.load_state()?;
         let next_ts = timestamp_unix.max(state.epoch_timestamp);
+        let next_eff = self.config.effective_policy_at(next_ts);
+        let signer_changed = guard.hot_signer.policy != next_eff.hot_signer_policy;
+        if signer_changed {
+            guard.hot_signer.policy = next_eff.hot_signer_policy;
+        }
         guard.clock.epoch_timestamp = next_ts;
         state.epoch_timestamp = next_ts;
         let wtx = self.storage.begin_write()?;
+        if signer_changed {
+            FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        }
         FedStorage::write_fed_state(&wtx, &state)?;
         commit_wtx(wtx)?;
         Ok(next_ts)

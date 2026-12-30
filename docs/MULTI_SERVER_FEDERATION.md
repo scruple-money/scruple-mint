@@ -272,6 +272,38 @@ curl -s https://g1.example.com/v1/info | jq .bft_epoch_seq
   enter-migrating --target-fed-id <NEW_FED_ID_64_HEX> --deadline-unix <UNIX_TS>
 ```
 
+### Scheduling Zero-Downtime Policy / Limit Updates Across Timezones (`schedule-policy`)
+
+To raise federation limits (`--hot-cap`, `--max-total-deposits`, `--hourly-limit`, `--daily-limit`, `--refill-threshold`, `--max-mint`, `--max-melt`) or toggle `--enable-sha256-htlc` across a multi-timezone federation **without changing `federation_id`, without stopping all servers at once, and without splitting wallet `/v1/info` quorum**, agree on a future UTC activation timestamp (e.g. 48 hours out) and run `scruple-mint schedule-policy` asynchronously on each guardian:
+
+```bash
+# Run asynchronously on each guardian while `serve` is still running (never opens `federation.redb`
+# or touches private keys; atomically writes `scheduled_policy_updates` into `federation.json`):
+./target/release/scruple-mint \
+  --network mainnet \
+  --data-dir /var/lib/scruple-mint/g1 \
+  schedule-policy \
+  --at "2027-01-02T18:00:00Z" \
+  --hot-cap 100000000000 \
+  --max-total-deposits 100000000000 \
+  --hourly-limit 5000000000 \
+  --daily-limit 25000000000 \
+  --refill-threshold 20000000000 \
+  --max-melt 5000000000
+
+# Inspect the staged schedule and `policy_fingerprint` at any time (read-only):
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 \
+  schedule-policy --list
+
+# Remove a future unactivated entry before cutover if plans change:
+./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 \
+  schedule-policy --remove-at "2027-01-02T18:00:00Z"
+```
+
+1. **Out-of-band check:** Every operator posts the printed `policy_fingerprint` (which commits to both the base policy and `scheduled_policy_updates`) in group chat and confirms all $N$ match bit-for-bit (`federation_id` remains unchanged).
+2. **Async restart before `--at`:** Each operator ensures their systemd `serve` unit has no conflicting `--hot-cap`/`--hourly-limit`/`--daily-limit` CLI overrides and restarts `scruple-mint` whenever convenient before `--at`. Until `--at` arrives, upgraded guardians continue enforcing and advertising the **old** limits, staying 100% compatible with peers.
+3. **Atomic zero-downtime activation:** Activation keys off the deterministic **BFT consensus clock (`state.epoch_timestamp >= activate_at_unix`)**, never local wall clock. As soon as wall time reaches `--at`, the current BFT leader proactively runs `AdvanceClock` across `--at` and all guardians atomically switch `GET /v1/info`, BFT validation, and `IsolatedHotSigner` policy in the exact same BFT epoch (and offline guardians catch up cleanly across the boundary via `/internal/v1/bft/log`). Keep activated entries in `federation.json` so historical BFT log replay stays deterministic.
+
 ### Upgrading a Live Multi-Server Federation (Protocol / BFT Action Changes)
 
 Whenever a release changes serialized `BftAction` variants, `MintQuote` / `MintRequest` fields, or consensus validation rules (such as owner-bound mint quotes and SQIsign `claim_sig` verification):

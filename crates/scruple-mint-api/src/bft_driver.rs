@@ -3903,11 +3903,19 @@ where
         let now_unix = unix_now_secs();
         let max_lag = clock_max_lag_secs.max(1);
         let clock_needs_bootstrap = current_ts == 0;
-        let clock_is_stale =
-            now_unix > current_ts && now_unix.saturating_sub(current_ts) >= max_lag;
+        let has_due_scheduled_policy = self
+            .engine
+            .config()
+            .has_due_scheduled_policy(current_ts, now_unix);
+        let clock_is_stale = (now_unix > current_ts
+            && now_unix.saturating_sub(current_ts) >= max_lag)
+            || has_due_scheduled_policy;
 
         let mut clock_attempted = false;
-        if clock_needs_bootstrap || (clock_is_stale && next_seq % 2 == 0) {
+        if clock_needs_bootstrap
+            || has_due_scheduled_policy
+            || (clock_is_stale && next_seq % 2 == 0)
+        {
             clock_attempted = true;
             match self.tick_distributed_clock().await {
                 Ok(ts) => report.clock_advanced_to = ts,

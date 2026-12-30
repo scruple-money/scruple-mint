@@ -2196,7 +2196,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         avail_hot_utxos: &[VaultUtxoRecord],
         confirmed_hot_grains: u64,
     ) -> FedResult<Option<Hash32>> {
-        let cap = self.config.hot_signer_policy.hot_pool_cap_grains;
+        let cap = self
+            .config
+            .effective_policy_at(state.epoch_timestamp)
+            .hot_signer_policy
+            .hot_pool_cap_grains;
         if confirmed_hot_grains <= cap {
             return Ok(None);
         }
