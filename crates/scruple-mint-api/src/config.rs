@@ -21,7 +21,8 @@ use scruple_mint_fed::{
     build_single_guardian_setup, generate_local_guardian_keys, transpose_pubkey_batches, FedError,
     FedResult, FedStorage, FedStorageProbe, FederationConfig, FederationEngine, GuardianBftKeypair,
     GuardianPublicBundle, GuardianQuorum, HotSignerPolicy, LocalGuardianSecretFile,
-    ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager, COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
+    ScheduledPolicyUpdate, ScrupleCashZkVerifier, ScrupleL1Rpc, VaultKeyManager,
+    COLD_VAULT_ACCOUNT, HOT_POOL_ACCOUNT,
 };
 
 pub const FEDERATION_CONFIG_FILE: &str = "federation.json";
@@ -100,6 +101,10 @@ pub struct FederationFileConfig {
     /// write `true` unless `--disable-sha256-htlc` is passed.
     #[serde(default)]
     pub enable_sha256_htlc: bool,
+    /// Optional future policy updates activated deterministically when BFT `epoch_timestamp`
+    /// reaches each entry's `activate_at_unix` (strictly ascending by `activate_at_unix`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub scheduled_policy_updates: Vec<ScheduledPolicyUpdate>,
     /// Pre-derived air-gapped Cold Reserve SQIsign pubkey batches (`index -> hex(pk83)[]`).
     pub cold_pubkey_batches: BTreeMap<u32, Vec<String>>,
     /// When `true`, this server runs in v0.2 distributed single-key BFT mode using
@@ -304,6 +309,7 @@ impl FederationFileConfig {
             max_active_unpaid_mint_quotes: Some(fed_cfg.max_active_unpaid_mint_quotes),
             max_active_unpaid_melt_quotes: Some(fed_cfg.max_active_unpaid_melt_quotes),
             enable_sha256_htlc: fed_cfg.enable_sha256_htlc,
+            scheduled_policy_updates: fed_cfg.scheduled_policy_updates.clone(),
             cold_pubkey_batches,
             distributed,
             peer_urls,
@@ -346,7 +352,18 @@ impl FederationFileConfig {
             fed_cfg.max_tree_age_epochs = self.max_tree_age_epochs;
         }
         fed_cfg.enable_sha256_htlc = self.enable_sha256_htlc;
+        fed_cfg.scheduled_policy_updates = self.scheduled_policy_updates;
         if let Some(ov) = policy_overrides {
+            if !fed_cfg.scheduled_policy_updates.is_empty()
+                && (ov.hot_pool_cap_grains.is_some()
+                    || ov.hot_hourly_rate_limit_grains.is_some()
+                    || ov.hot_daily_rate_limit_grains.is_some()
+                    || ov.enable_sha256_htlc.is_some())
+            {
+                eprintln!(
+                    "[scruple-mint] warning: CLI policy override flags (--hot-cap/--hourly-limit/--daily-limit/--*-sha256-htlc) override only the base policy before scheduled_policy_updates activate; remove stale flags from systemd when using scheduled updates"
+                );
+            }
             if let Some(cap) = ov.hot_pool_cap_grains {
                 fed_cfg.hot_signer_policy.hot_pool_cap_grains = cap;
             }
@@ -1105,6 +1122,423 @@ pub struct PolicyOverrides {
     pub enable_sha256_htlc: Option<bool>,
 }
 
+/// Minimum local-host wall-clock safety margin (seconds) before an upcoming activation time during
+/// which removing a scheduled policy entry requires `--force`. Because `schedule-policy`
+/// intentionally avoids opening `federation.redb` while `serve` holds the lock, this safety guard
+/// compares against the operator host's UTC wall clock (assuming NTP sync).
+const REMOVE_SCHEDULED_SAFETY_MARGIN_SECS: u64 = 600;
+
+/// Human-readable view of one scheduled policy update and the cumulative effective policy once it
+/// activates at `activate_at_unix`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ScheduledPolicyView {
+    pub activate_at_unix: u64,
+    pub activate_at_utc: String,
+    pub update: ScheduledPolicyUpdate,
+    pub effective_hot_pool_cap_grains: u64,
+    pub effective_hot_refill_threshold_grains: u64,
+    pub effective_hot_hourly_rate_limit_grains: u64,
+    pub effective_hot_daily_rate_limit_grains: u64,
+    pub effective_min_mint_grains: u64,
+    pub effective_max_mint_grains: u64,
+    pub effective_min_melt_grains: u64,
+    pub effective_max_melt_grains: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub effective_max_total_deposits_grains: Option<u64>,
+    pub effective_enable_sha256_htlc: bool,
+}
+
+/// Summary returned by `schedule_policy_update_dir`, `remove_scheduled_policy_dir`, and
+/// `inspect_scheduled_policies_dir`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SchedulePolicyOutput {
+    pub federation_id: String,
+    pub policy_fingerprint: String,
+    pub config_path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+    pub base_limits: MintLimits,
+    pub base_hot_signer_policy: HotSignerPolicy,
+    pub base_enable_sha256_htlc: bool,
+    pub scheduled_policy_updates: Vec<ScheduledPolicyView>,
+}
+
+fn is_leap_year(year: i64) -> bool {
+    (year % 4 == 0 && year % 100 != 0) || (year % 400 == 0)
+}
+
+fn days_in_month(year: i64, month: u32) -> u32 {
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 => {
+            if is_leap_year(year) {
+                29
+            } else {
+                28
+            }
+        }
+        _ => 0,
+    }
+}
+
+fn days_from_civil(year: i64, month: u32, day: u32) -> i64 {
+    let y = year - i64::from(month <= 2);
+    let era = y.div_euclid(400);
+    let yoe = y.rem_euclid(400) as u64;
+    let m = u64::from(month);
+    let d = u64::from(day);
+    let doy = (153 * (if m > 2 { m - 3 } else { m + 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + (doe as i64) - 719_468
+}
+
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = z.div_euclid(146_097);
+    let doe = z.rem_euclid(146_097) as u64;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = (yoe as i64) + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    let year = y + i64::from(m <= 2);
+    (year, m as u32, d as u32)
+}
+
+/// Format a Unix timestamp (seconds) as strict RFC-3339 UTC (`YYYY-MM-DDTHH:MM:SSZ`).
+pub fn format_unix_utc(ts: u64) -> String {
+    let days = (ts / 86_400) as i64;
+    let rem = ts % 86_400;
+    let hour = rem / 3_600;
+    let min = (rem % 3_600) / 60;
+    let sec = rem % 60;
+    let (year, month, day) = civil_from_days(days);
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z")
+}
+
+/// Parse an activation timestamp specified either as raw Unix seconds (`1798912800`) or as an
+/// explicit UTC ISO-8601/RFC-3339 timestamp (`2027-01-02T18:00:00Z`, `2027-01-02 18:00:00Z`, or
+/// `2027-01-02T18:00:00+00:00`). Non-UTC timezone offsets are rejected to avoid operator drift.
+pub fn parse_utc_or_unix_timestamp(raw: &str) -> FedResult<u64> {
+    let s = raw.trim();
+    if s.is_empty() {
+        return Err(FedError::InvalidRequest(
+            "empty activation timestamp".into(),
+        ));
+    }
+    if s.bytes().all(|b| b.is_ascii_digit()) {
+        let ts = s
+            .parse::<u64>()
+            .map_err(|e| FedError::InvalidRequest(format!("invalid Unix timestamp {s:?}: {e}")))?;
+        if ts == 0 {
+            return Err(FedError::InvalidRequest(
+                "activation timestamp must be > 0".into(),
+            ));
+        }
+        return Ok(ts);
+    }
+
+    let core = s
+        .strip_suffix('Z')
+        .or_else(|| s.strip_suffix('z'))
+        .or_else(|| s.strip_suffix("+00:00"))
+        .ok_or_else(|| {
+            FedError::InvalidRequest(format!(
+                "invalid UTC timestamp {s:?}: expected Unix seconds or UTC format YYYY-MM-DDTHH:MM:SSZ"
+            ))
+        })?;
+
+    let (date_str, time_str) = core
+        .split_once('T')
+        .or_else(|| core.split_once('t'))
+        .or_else(|| core.split_once(' '))
+        .ok_or_else(|| {
+            FedError::InvalidRequest(format!(
+                "invalid UTC timestamp {s:?}: expected YYYY-MM-DDTHH:MM:SSZ"
+            ))
+        })?;
+
+    let date_parts: Vec<&str> = date_str.split('-').collect();
+    let time_parts: Vec<&str> = time_str.split(':').collect();
+    if date_parts.len() != 3
+        || time_parts.len() != 3
+        || date_parts[0].len() != 4
+        || date_parts[1].len() != 2
+        || date_parts[2].len() != 2
+        || time_parts[0].len() != 2
+        || time_parts[1].len() != 2
+        || time_parts[2].len() != 2
+    {
+        return Err(FedError::InvalidRequest(format!(
+            "invalid UTC timestamp {s:?}: expected exact YYYY-MM-DDTHH:MM:SSZ"
+        )));
+    }
+
+    let year: i64 = date_parts[0]
+        .parse()
+        .map_err(|_| FedError::InvalidRequest(format!("invalid year in {s:?}")))?;
+    let month: u32 = date_parts[1]
+        .parse()
+        .map_err(|_| FedError::InvalidRequest(format!("invalid month in {s:?}")))?;
+    let day: u32 = date_parts[2]
+        .parse()
+        .map_err(|_| FedError::InvalidRequest(format!("invalid day in {s:?}")))?;
+    let hour: u64 = time_parts[0]
+        .parse()
+        .map_err(|_| FedError::InvalidRequest(format!("invalid hour in {s:?}")))?;
+    let min: u64 = time_parts[1]
+        .parse()
+        .map_err(|_| FedError::InvalidRequest(format!("invalid minute in {s:?}")))?;
+    let sec: u64 = time_parts[2]
+        .parse()
+        .map_err(|_| FedError::InvalidRequest(format!("invalid second in {s:?}")))?;
+
+    if year < 1970 {
+        return Err(FedError::InvalidRequest(format!(
+            "UTC timestamp year {year} must be >= 1970"
+        )));
+    }
+    if !(1..=12).contains(&month) {
+        return Err(FedError::InvalidRequest(format!(
+            "invalid month {month} in {s:?}"
+        )));
+    }
+    let max_day = days_in_month(year, month);
+    if day < 1 || day > max_day {
+        return Err(FedError::InvalidRequest(format!(
+            "invalid day {day} for {year:04}-{month:02} in {s:?}"
+        )));
+    }
+    if hour > 23 || min > 59 || sec > 59 {
+        return Err(FedError::InvalidRequest(format!(
+            "invalid time {time_str} in {s:?}"
+        )));
+    }
+
+    let days = days_from_civil(year, month, day);
+    if days < 0 {
+        return Err(FedError::InvalidRequest(format!(
+            "UTC timestamp {s:?} precedes Unix epoch"
+        )));
+    }
+    let ts = (days as u64)
+        .checked_mul(86_400)
+        .and_then(|d| d.checked_add(hour * 3_600 + min * 60 + sec))
+        .ok_or_else(|| FedError::InvalidRequest(format!("UTC timestamp overflow for {s:?}")))?;
+    if ts == 0 {
+        return Err(FedError::InvalidRequest(
+            "activation timestamp must be > 0".into(),
+        ));
+    }
+    Ok(ts)
+}
+
+fn build_schedule_policy_output(
+    data_dir: &Path,
+    file_cfg: &FederationFileConfig,
+    dry_run: bool,
+) -> FedResult<SchedulePolicyOutput> {
+    let (fed_cfg, _, _) = file_cfg.clone().into_federation_config(None);
+    let fed_id = fed_cfg.validate()?;
+    let policy_fingerprint = hex::encode(fed_cfg.policy_fingerprint());
+    let mut views = Vec::with_capacity(fed_cfg.scheduled_policy_updates.len());
+    for u in &fed_cfg.scheduled_policy_updates {
+        let eff = fed_cfg.effective_policy_at(u.activate_at_unix);
+        views.push(ScheduledPolicyView {
+            activate_at_unix: u.activate_at_unix,
+            activate_at_utc: format_unix_utc(u.activate_at_unix),
+            update: u.clone(),
+            effective_hot_pool_cap_grains: eff.hot_signer_policy.hot_pool_cap_grains,
+            effective_hot_refill_threshold_grains: eff
+                .hot_signer_policy
+                .hot_refill_threshold_grains,
+            effective_hot_hourly_rate_limit_grains: eff
+                .hot_signer_policy
+                .hot_hourly_rate_limit_grains,
+            effective_hot_daily_rate_limit_grains: eff
+                .hot_signer_policy
+                .hot_daily_rate_limit_grains,
+            effective_min_mint_grains: eff.limits.min_mint_grains,
+            effective_max_mint_grains: eff.limits.max_mint_grains,
+            effective_min_melt_grains: eff.limits.min_melt_grains,
+            effective_max_melt_grains: eff.limits.max_melt_grains,
+            effective_max_total_deposits_grains: eff.limits.max_total_deposits_grains,
+            effective_enable_sha256_htlc: eff.enable_sha256_htlc,
+        });
+    }
+    Ok(SchedulePolicyOutput {
+        federation_id: hex::encode(fed_id),
+        policy_fingerprint,
+        config_path: data_dir.join(FEDERATION_CONFIG_FILE),
+        dry_run,
+        base_limits: file_cfg.limits.clone(),
+        base_hot_signer_policy: file_cfg.hot_signer_policy.clone(),
+        base_enable_sha256_htlc: file_cfg.enable_sha256_htlc,
+        scheduled_policy_updates: views,
+    })
+}
+
+/// Inspect `<data-dir>/federation.json` scheduled policy updates without opening `federation.redb`
+/// or modifying disk.
+pub fn inspect_scheduled_policies_dir(
+    data_dir: &Path,
+    expected_network: Option<Network>,
+) -> FedResult<SchedulePolicyOutput> {
+    let file_cfg = load_federation_file_config(data_dir)?;
+    if let Some(net) = expected_network {
+        if file_cfg.network != net {
+            return Err(FedError::InvalidRequest(format!(
+                "network mismatch: data-dir is configured for {}, CLI requested {net}",
+                file_cfg.network
+            )));
+        }
+    }
+    build_schedule_policy_output(data_dir, &file_cfg, false)
+}
+
+/// Add (or with `replace = true`, overwrite) a scheduled policy update inside
+/// `<data-dir>/federation.json` atomically without opening `federation.redb` or reading any
+/// private keys.
+pub fn schedule_policy_update_dir(
+    data_dir: &Path,
+    expected_network: Option<Network>,
+    update: ScheduledPolicyUpdate,
+    replace: bool,
+    allow_past: bool,
+    dry_run: bool,
+) -> FedResult<SchedulePolicyOutput> {
+    let mut file_cfg = load_federation_file_config(data_dir)?;
+    if let Some(net) = expected_network {
+        if file_cfg.network != net {
+            return Err(FedError::InvalidRequest(format!(
+                "network mismatch: data-dir is configured for {}, CLI requested {net}",
+                file_cfg.network
+            )));
+        }
+    }
+    if update.activate_at_unix == 0 {
+        return Err(FedError::InvalidRequest(
+            "activate_at_unix must be > 0".into(),
+        ));
+    }
+    if update.is_empty() {
+        return Err(FedError::InvalidRequest(
+            "scheduled policy update must specify at least one limit or feature flag to change"
+                .into(),
+        ));
+    }
+    let now = unix_now();
+    if !allow_past && update.activate_at_unix <= now {
+        return Err(FedError::InvalidRequest(format!(
+            "activation time {} ({}) is not in the future (now={} / {}); refusing to schedule a past cutover that would activate immediately on restart (pass --force to override)",
+            update.activate_at_unix,
+            format_unix_utc(update.activate_at_unix),
+            now,
+            format_unix_utc(now),
+        )));
+    }
+
+    if let Some(existing) = file_cfg
+        .scheduled_policy_updates
+        .iter_mut()
+        .find(|u| u.activate_at_unix == update.activate_at_unix)
+    {
+        if !replace {
+            return Err(FedError::Conflict(format!(
+                "a scheduled policy update already exists at {} ({}); pass --replace to overwrite it",
+                update.activate_at_unix,
+                format_unix_utc(update.activate_at_unix),
+            )));
+        }
+        *existing = update;
+    } else {
+        file_cfg.scheduled_policy_updates.push(update);
+        file_cfg
+            .scheduled_policy_updates
+            .sort_by_key(|u| u.activate_at_unix);
+    }
+
+    let output = build_schedule_policy_output(data_dir, &file_cfg, dry_run)?;
+    if !dry_run {
+        let bytes = serde_json::to_vec_pretty(&file_cfg)
+            .map_err(|e| FedError::Storage(format!("serialize federation.json: {e}")))?;
+        write_file_atomic(&data_dir.join(FEDERATION_CONFIG_FILE), &bytes, false)?;
+    }
+    Ok(output)
+}
+
+/// Remove one scheduled policy update (`activate_at_unix = Some(ts)`) or clear pending future
+/// scheduled updates (`activate_at_unix = None`) from `<data-dir>/federation.json` atomically.
+///
+/// Safety guard (evaluated against the local host's UTC wall clock with a 10-minute margin so
+/// `federation.redb` does not need to be opened while `serve` is running; assumes NTP sync):
+/// - For `Some(ts)`: refuses to remove an entry whose `activate_at_unix <= local_now + 600s`
+///   unless `force = true`, because removing an already-activated entry reverts limits and can
+///   break BFT log catch-up replay.
+/// - For `None`: when `force = false`, removes only pending future entries (`> local_now + 600s`)
+///   while preserving activated/imminent entries so `--clear` stays safe after past cutovers.
+///   When `force = true`, clears every entry including activated/imminent ones.
+pub fn remove_scheduled_policy_dir(
+    data_dir: &Path,
+    expected_network: Option<Network>,
+    activate_at_unix: Option<u64>,
+    force: bool,
+    dry_run: bool,
+) -> FedResult<SchedulePolicyOutput> {
+    let mut file_cfg = load_federation_file_config(data_dir)?;
+    if let Some(net) = expected_network {
+        if file_cfg.network != net {
+            return Err(FedError::InvalidRequest(format!(
+                "network mismatch: data-dir is configured for {}, CLI requested {net}",
+                file_cfg.network
+            )));
+        }
+    }
+    let cutoff = unix_now().saturating_add(REMOVE_SCHEDULED_SAFETY_MARGIN_SECS);
+    match activate_at_unix {
+        Some(ts) => {
+            let pos = file_cfg
+                .scheduled_policy_updates
+                .iter()
+                .position(|u| u.activate_at_unix == ts)
+                .ok_or_else(|| {
+                    FedError::NotFound(format!(
+                        "no scheduled policy update found at {ts} ({})",
+                        format_unix_utc(ts)
+                    ))
+                })?;
+            if !force && ts <= cutoff {
+                return Err(FedError::PolicyViolation(format!(
+                    "refusing to remove scheduled policy update at {ts} ({}) because it is already active or within {REMOVE_SCHEDULED_SAFETY_MARGIN_SECS}s of local host UTC wall clock; removing an active entry reverts limits and can break BFT log replay (pass --force only if you are sure it has not activated)",
+                    format_unix_utc(ts),
+                )));
+            }
+            file_cfg.scheduled_policy_updates.remove(pos);
+        }
+        None => {
+            if force {
+                file_cfg.scheduled_policy_updates.clear();
+            } else {
+                // Retain activated or imminent entries (<= local wall clock + margin) so clearing
+                // newly staged future schedules never reverts past cutovers or breaks BFT replay.
+                file_cfg
+                    .scheduled_policy_updates
+                    .retain(|u| u.activate_at_unix <= cutoff);
+            }
+        }
+    }
+
+    let output = build_schedule_policy_output(data_dir, &file_cfg, dry_run)?;
+    if !dry_run {
+        let bytes = serde_json::to_vec_pretty(&file_cfg)
+            .map_err(|e| FedError::Storage(format!("serialize federation.json: {e}")))?;
+        write_file_atomic(&data_dir.join(FEDERATION_CONFIG_FILE), &bytes, false)?;
+    }
+    Ok(output)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1325,5 +1759,279 @@ mod tests {
             serde_json::from_slice(&fs::read(g_dirs[1].join(FEDERATION_CONFIG_FILE)).unwrap())
                 .unwrap();
         assert_eq!(raw_dist_dis["enable_sha256_htlc"], serde_json::json!(false));
+    }
+
+    #[test]
+    fn utc_timestamp_parser_and_formatter_round_trip_and_reject_invalid() {
+        // Known exact epochs including leap days and late-2026 mainnet date.
+        assert_eq!(
+            parse_utc_or_unix_timestamp("2026-12-30T21:48:17Z").unwrap(),
+            1_798_667_297
+        );
+        assert_eq!(format_unix_utc(1_798_667_297), "2026-12-30T21:48:17Z");
+        assert_eq!(
+            parse_utc_or_unix_timestamp("2027-01-02 18:00:00+00:00").unwrap(),
+            parse_utc_or_unix_timestamp("2027-01-02T18:00:00Z").unwrap()
+        );
+        assert_eq!(
+            parse_utc_or_unix_timestamp("1798912800").unwrap(),
+            1_798_912_800
+        );
+        assert_eq!(format_unix_utc(1_798_912_800), "2027-01-02T18:00:00Z");
+        // Leap day valid in 2024 & 2000, invalid in 2025 & 2100.
+        let leap2024 = parse_utc_or_unix_timestamp("2024-02-29T00:00:00Z").unwrap();
+        assert_eq!(format_unix_utc(leap2024), "2024-02-29T00:00:00Z");
+        let leap2000 = parse_utc_or_unix_timestamp("2000-02-29T12:34:56Z").unwrap();
+        assert_eq!(format_unix_utc(leap2000), "2000-02-29T12:34:56Z");
+        assert!(parse_utc_or_unix_timestamp("2025-02-29T00:00:00Z").is_err());
+        assert!(parse_utc_or_unix_timestamp("2100-02-29T00:00:00Z").is_err());
+        // Non-UTC offsets, zero, and malformed strings rejected.
+        assert!(parse_utc_or_unix_timestamp("2027-01-02T18:00:00-05:00").is_err());
+        assert!(parse_utc_or_unix_timestamp("2027-01-02T18:00:00+02:00").is_err());
+        assert!(parse_utc_or_unix_timestamp("1970-01-01T00:00:00Z").is_err());
+        assert!(parse_utc_or_unix_timestamp("0").is_err());
+        assert!(parse_utc_or_unix_timestamp("").is_err());
+        assert!(parse_utc_or_unix_timestamp("2027-13-01T00:00:00Z").is_err());
+        assert!(parse_utc_or_unix_timestamp("2027-01-01T24:00:00Z").is_err());
+    }
+
+    #[test]
+    fn schedule_policy_dir_persists_validates_and_works_while_db_is_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let init_out = init_federation_dir(
+            dir.path(),
+            InitFederationParams {
+                network: Network::Devnet,
+                mode: CustodyMode::SingleNodeDev,
+                threshold: 1,
+                guardians_total: 1,
+                base_url: "http://127.0.0.1:3338".into(),
+                hot_pool_cap_grains: 25_000_000_000,
+                hot_hourly_rate_limit_grains: 1_000_000_000,
+                hot_daily_rate_limit_grains: 2_500_000_000,
+                standard_confirmations: Some(1),
+                max_total_deposits_grains: Some(25_000_000_000),
+                cold_pool_size: 8,
+                enable_sha256_htlc: false,
+                force: false,
+            },
+        )
+        .unwrap();
+
+        // Keep FederationEngine open (holding federation.redb lock) while running schedule-policy!
+        let live_engine = load_federation_engine(
+            dir.path(),
+            MockScrupleL1Rpc::new(Network::Devnet),
+            Some(Network::Devnet),
+            None,
+        )
+        .unwrap();
+        let fp_before = hex::encode(live_engine.policy_fingerprint());
+        assert_eq!(fp_before, init_out.policy_fingerprint);
+
+        let now = unix_now();
+        let t_future = now + 2 * 86_400;
+        let t_past = now.saturating_sub(60).max(1);
+
+        // 1. Past timestamp refused unless allow_past = true.
+        let past_err = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            ScheduledPolicyUpdate {
+                activate_at_unix: t_past,
+                hot_pool_cap_grains: Some(100_000_000_000),
+                hot_refill_threshold_grains: None,
+                hot_hourly_rate_limit_grains: None,
+                hot_daily_rate_limit_grains: None,
+                min_mint_grains: None,
+                max_mint_grains: None,
+                min_melt_grains: None,
+                max_melt_grains: None,
+                max_total_deposits_grains: None,
+                enable_sha256_htlc: None,
+            },
+            false,
+            false,
+            false,
+        )
+        .unwrap_err();
+        assert!(past_err.to_string().contains("not in the future"));
+
+        // 2. Dry run validates and computes new policy_fingerprint without modifying federation.json.
+        let update = ScheduledPolicyUpdate {
+            activate_at_unix: t_future,
+            hot_pool_cap_grains: Some(100_000_000_000),
+            hot_refill_threshold_grains: Some(20_000_000_000),
+            hot_hourly_rate_limit_grains: Some(5_000_000_000),
+            hot_daily_rate_limit_grains: Some(25_000_000_000),
+            min_mint_grains: None,
+            max_mint_grains: None,
+            min_melt_grains: None,
+            max_melt_grains: Some(5_000_000_000),
+            max_total_deposits_grains: Some(Some(100_000_000_000)),
+            enable_sha256_htlc: Some(true),
+        };
+        let dry = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            update.clone(),
+            false,
+            false,
+            true,
+        )
+        .unwrap();
+        assert!(dry.dry_run);
+        assert!(serde_json::to_string(&dry)
+            .unwrap()
+            .contains("\"dry_run\":true"));
+        assert_eq!(dry.federation_id, init_out.federation_id);
+        assert_ne!(dry.policy_fingerprint, fp_before);
+        let listed = inspect_scheduled_policies_dir(dir.path(), Some(Network::Devnet)).unwrap();
+        assert!(!listed.dry_run);
+        assert!(!serde_json::to_string(&listed).unwrap().contains("dry_run"));
+        assert!(listed.scheduled_policy_updates.is_empty());
+
+        // 3. Real write succeeds while redb is locked and matches dry-run fingerprint.
+        let written = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            update.clone(),
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(written.federation_id, init_out.federation_id);
+        assert_eq!(written.policy_fingerprint, dry.policy_fingerprint);
+        assert_eq!(written.scheduled_policy_updates.len(), 1);
+        assert_eq!(
+            written.scheduled_policy_updates[0].effective_hot_pool_cap_grains,
+            100_000_000_000
+        );
+        assert_eq!(
+            written.scheduled_policy_updates[0].effective_max_total_deposits_grains,
+            Some(100_000_000_000)
+        );
+        assert!(written.scheduled_policy_updates[0].effective_enable_sha256_htlc);
+
+        // 4. Duplicate timestamp refused without --replace, allowed with --replace.
+        assert!(schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            update.clone(),
+            false,
+            false,
+            false,
+        )
+        .is_err());
+
+        let mut replacement = update;
+        replacement.max_total_deposits_grains = Some(None); // unlimited
+        let replaced = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            replacement,
+            true,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            replaced.scheduled_policy_updates[0].effective_max_total_deposits_grains,
+            None
+        );
+
+        // 5. Removing future entry works cleanly and restores original fingerprint.
+        let cleared = remove_scheduled_policy_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            Some(t_future),
+            false,
+            false,
+        )
+        .unwrap();
+        assert!(cleared.scheduled_policy_updates.is_empty());
+        assert_eq!(cleared.policy_fingerprint, fp_before);
+
+        // 6. Removing an active/imminent entry with --remove-at is refused unless force = true,
+        //    while `--clear` without force removes ONLY future entries and preserves activated ones!
+        let _ = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            ScheduledPolicyUpdate {
+                activate_at_unix: t_past,
+                hot_pool_cap_grains: Some(100_000_000_000),
+                hot_refill_threshold_grains: None,
+                hot_hourly_rate_limit_grains: None,
+                hot_daily_rate_limit_grains: None,
+                min_mint_grains: None,
+                max_mint_grains: None,
+                min_melt_grains: None,
+                max_melt_grains: None,
+                max_total_deposits_grains: None,
+                enable_sha256_htlc: None,
+            },
+            false,
+            true,
+            false,
+        )
+        .unwrap();
+        let _ = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            ScheduledPolicyUpdate {
+                activate_at_unix: t_future,
+                hot_pool_cap_grains: Some(200_000_000_000),
+                hot_refill_threshold_grains: None,
+                hot_hourly_rate_limit_grains: None,
+                hot_daily_rate_limit_grains: None,
+                min_mint_grains: None,
+                max_mint_grains: None,
+                min_melt_grains: None,
+                max_melt_grains: None,
+                max_total_deposits_grains: None,
+                enable_sha256_htlc: None,
+            },
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_scheduled_policies_dir(dir.path(), Some(Network::Devnet))
+                .unwrap()
+                .scheduled_policy_updates
+                .len(),
+            2
+        );
+        // `--remove-at <past>` refused without force.
+        assert!(remove_scheduled_policy_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            Some(t_past),
+            false,
+            false,
+        )
+        .is_err());
+        // `--clear` (force=false) drops ONLY the future entry and preserves the activated entry.
+        let after_clear =
+            remove_scheduled_policy_dir(dir.path(), Some(Network::Devnet), None, false, false)
+                .unwrap();
+        assert_eq!(after_clear.scheduled_policy_updates.len(), 1);
+        assert_eq!(
+            after_clear.scheduled_policy_updates[0].activate_at_unix,
+            t_past
+        );
+        assert!(!after_clear.dry_run);
+        assert!(!serde_json::to_string(&after_clear)
+            .unwrap()
+            .contains("dry_run"));
+        // `--clear --force` removes even the activated entry.
+        let after_force_clear =
+            remove_scheduled_policy_dir(dir.path(), Some(Network::Devnet), None, true, false)
+                .unwrap();
+        assert!(after_force_clear.scheduled_policy_updates.is_empty());
+
+        drop(live_engine);
     }
 }

@@ -318,15 +318,16 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
             // Handle additional confirmed deposits on already-Paid or already-Issued quotes (#4),
             // auto-splitting oversized deposits (> max_mint_grains) into <= max_mint_grains quotes.
+            let eff = self.config.effective_policy_at(now);
             if matches!(q.state, MintQuoteState::Paid | MintQuoteState::Issued) {
-                let max_confirmable = self.max_confirmable_deposit_grains();
+                let max_confirmable = eff.max_confirmable_deposit_grains();
                 if scan.ready_amount > max_confirmable && !scan.ready_outpoints.is_empty() {
                     report.deposits_exceeding_split_cap += 1;
                     eprintln!(
                         "[scruple-mint] warning: top-up deposit on quote {} ({} grains) exceeds auto-split cap ({max_confirmable} grains = {MAX_DEPOSIT_SPLIT_CHUNKS} x max_mint_grains); manual intervention required",
                         q.quote_id, scan.ready_amount
                     );
-                } else if scan.ready_amount >= self.config.limits.min_mint_grains
+                } else if scan.ready_amount >= eff.limits.min_mint_grains
                     && scan.ready_amount <= max_confirmable
                     && !scan.ready_outpoints.is_empty()
                 {
@@ -341,8 +342,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         q.credited_grains,
                         scan.ready_amount,
                         &scan.ready_outpoints,
-                        self.config.limits.min_mint_grains,
-                        self.config.limits.max_mint_grains,
+                        eff.limits.min_mint_grains,
+                        eff.limits.max_mint_grains,
                     );
                     if let Some(new_credited) = primary_new_credit {
                         q.credited_grains = new_credited;
@@ -385,7 +386,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     q.l1_txid = Some(txid);
                 }
                 q.confirmations = scan.ready_min_confs.unwrap_or(scan.needed);
-                let max_confirmable = self.max_confirmable_deposit_grains();
+                let max_confirmable = eff.max_confirmable_deposit_grains();
                 if scan.ready_amount > max_confirmable && !scan.ready_outpoints.is_empty() {
                     report.deposits_exceeding_split_cap += 1;
                     eprintln!(
@@ -393,7 +394,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         q.quote_id, scan.ready_amount
                     );
                 }
-                let within_bounds = scan.ready_amount >= self.config.limits.min_mint_grains
+                let within_bounds = scan.ready_amount >= eff.limits.min_mint_grains
                     && scan.ready_amount <= max_confirmable;
                 if within_bounds {
                     let was_expired = q.state == MintQuoteState::Expired;
@@ -403,8 +404,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                         q.credited_grains,
                         scan.ready_amount,
                         &scan.ready_outpoints,
-                        self.config.limits.min_mint_grains,
-                        self.config.limits.max_mint_grains,
+                        eff.limits.min_mint_grains,
+                        eff.limits.max_mint_grains,
                     );
                     let primary_txid = q.l1_txid.unwrap_or(scan.ready_outpoints[0].0);
                     q.state = MintQuoteState::Paid;
@@ -1057,7 +1058,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                     {
                         progress_updates.push((q.quote_id.clone(), l1_txid, confs));
                     }
-                    let max_confirmable = self.max_confirmable_deposit_grains();
+                    let eff = self.config.effective_policy_at(now);
+                    let max_confirmable = eff.max_confirmable_deposit_grains();
                     if scan.ready_amount > max_confirmable && !scan.ready_outpoints.is_empty() {
                         if update_progress {
                             eprintln!(
@@ -1066,7 +1068,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                             );
                         }
                     } else if out.len() < max_obs_effective
-                        && scan.ready_amount >= self.config.limits.min_mint_grains
+                        && scan.ready_amount >= eff.limits.min_mint_grains
                         && scan.ready_amount <= max_confirmable
                         && !scan.ready_outpoints.is_empty()
                     {

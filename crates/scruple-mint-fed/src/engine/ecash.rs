@@ -272,9 +272,10 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// M1B: Cheap local DB pre-validation for `POST /v1/swap` run BEFORE off-lock STARK
     /// verification and BEFORE forwarding to BFT consensus.
     pub fn pre_validate_swap(&self, req: &SwapRequest) -> FedResult<()> {
-        validate_swap_shape(req, &self.config.fees, &self.config.limits)?;
-        validate_enabled_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc)?;
         let state = self.load_state()?;
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
+        validate_swap_shape(req, &self.config.fees, &eff.limits)?;
+        validate_enabled_lock_witnesses(&req.lock_witnesses, eff.enable_sha256_htlc)?;
         self.validate_trees_and_anchor(
             state.active_tree_id,
             req.in_tree_id,
@@ -288,7 +289,9 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// verification and BEFORE forwarding to BFT consensus; rejects missing or `!= Unpaid` quotes
     /// immediately without ever entering STARK verification or BFT leader forwarding.
     pub fn pre_validate_melt(&self, req: &MeltRequest) -> FedResult<MeltQuote> {
-        validate_melt_shape(req, &self.config.limits)?;
+        let state = self.load_state()?;
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
+        validate_melt_shape(req, &eff.limits)?;
         if self
             .cached_melt_response_with_hash(req, hash_melt_request(req))?
             .is_some()
@@ -299,8 +302,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
                 .ok_or_else(|| FedError::NotFound(format!("melt quote {}", req.quote_id)))?;
             return Ok(melt_record_to_quote(&rec));
         }
-        validate_melt_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc, false)?;
-        let state = self.load_state()?;
+        validate_melt_lock_witnesses(&req.lock_witnesses, eff.enable_sha256_htlc, false)?;
         let quote = self.load_unpaid_melt_for_ts(&req.quote_id, state.epoch_timestamp)?;
         self.validate_trees_and_anchor(
             state.active_tree_id,
@@ -318,7 +320,11 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
 
     /// `POST /v1/swap`
     pub fn swap(&self, req: SwapRequest) -> FedResult<SwapResponse> {
-        validate_swap_shape(&req, &self.config.fees, &self.config.limits)?;
+        let snapshot_state = self.load_state()?;
+        let snapshot_eff = self
+            .config
+            .effective_policy_at(snapshot_state.epoch_timestamp);
+        validate_swap_shape(&req, &self.config.fees, &snapshot_eff.limits)?;
         let req_hash = hash_swap_request(&req);
 
         // 1. Idempotency check BEFORE rejecting spent nullifiers (SIP-0002 §6.3).
@@ -327,7 +333,6 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         // 2. Validate trees & anchor_root snapshot + off-lock bind_digest & STARK verification.
-        let snapshot_state = self.load_state()?;
         self.validate_trees_and_anchor(
             snapshot_state.active_tree_id,
             req.in_tree_id,
@@ -345,6 +350,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         let mut state = self.load_state()?;
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
         if req.out_tree_id != state.active_tree_id {
             return Err(FedError::Conflict(format!(
                 "active_tree_id rotated to {} during swap verification; retry against new active tree",
@@ -365,7 +371,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             &req.bind_digest,
             &req.lock_witnesses,
             state.epoch_timestamp,
-            self.config.enable_sha256_htlc,
+            eff.enable_sha256_htlc,
         )?;
 
         let wtx = self.storage.begin_write()?;
@@ -448,17 +454,20 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     ///   to `out_tree_id` until L1 reaches `>= standard_confirmations`.
     /// - Idempotent on retry by `(request_id)` or `(in_tree_id, nullifiers[0])`.
     pub fn melt(&self, req: MeltRequest) -> FedResult<MeltResponse> {
-        validate_melt_shape(&req, &self.config.limits)?;
+        let snapshot_state = self.load_state()?;
+        let snapshot_eff = self
+            .config
+            .effective_policy_at(snapshot_state.epoch_timestamp);
+        validate_melt_shape(&req, &snapshot_eff.limits)?;
         let req_hash = hash_melt_request(&req);
 
         // 1. Idempotency check BEFORE rejecting pending/spent nullifiers (SIP-0002 §6.4).
         if let Some(resp) = self.cached_melt_response_with_hash(&req, req_hash)? {
             return Ok(resp);
         }
-        validate_melt_lock_witnesses(&req.lock_witnesses, self.config.enable_sha256_htlc, false)?;
+        validate_melt_lock_witnesses(&req.lock_witnesses, snapshot_eff.enable_sha256_htlc, false)?;
 
         // 2. Load quote, validate trees/anchor snapshot, and verify bind_digest + STARK off-lock.
-        let snapshot_state = self.load_state()?;
         let quote_snap =
             self.load_unpaid_melt_for_ts(&req.quote_id, snapshot_state.epoch_timestamp)?;
         self.validate_trees_and_anchor(
@@ -476,6 +485,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         }
 
         let mut state = self.load_state()?;
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
         let quote = self.load_unpaid_melt_for_ts(&req.quote_id, state.epoch_timestamp)?;
         // C6: Re-verify out_tree_id == active_tree_id under lock in case a rotation occurred off-lock.
         if req.out_tree_id != state.active_tree_id {
@@ -498,7 +508,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             &req.bind_digest,
             &req.lock_witnesses,
             state.epoch_timestamp,
-            self.config.enable_sha256_htlc,
+            eff.enable_sha256_htlc,
         )?;
 
         // Check unreserved Hot Pool liquidity to decide PENDING vs AWAITING_REFILL.
@@ -553,12 +563,13 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         advance_counters: bool,
     ) -> FedResult<NewMintQuoteSlot> {
         self.validate_mint_quote_request(state, amount_grains, true)?;
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
         let utxos = self.storage.list_vault_utxos()?;
         let (_, hot_balance) = vault_tier_balances(&utxos);
         let tier = guard.vault_keys.select_deposit_tier(
             hot_balance,
             amount_grains,
-            &self.config.hot_signer_policy,
+            &eff.hot_signer_policy,
             state.next_cold_index.max(1),
         )?;
         let derivation_index = match tier {
@@ -623,12 +634,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         if state.status == FederationStatus::Migrating {
             return Err(FedError::FederationMigrating);
         }
-        if amount_grains < self.config.limits.min_mint_grains
-            || amount_grains > self.config.limits.max_mint_grains
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
+        if amount_grains < eff.limits.min_mint_grains || amount_grains > eff.limits.max_mint_grains
         {
             return Err(FedError::InvalidRequest(format!(
                 "mint amount {amount_grains} outside bounds {}..={}",
-                self.config.limits.min_mint_grains, self.config.limits.max_mint_grains
+                eff.limits.min_mint_grains, eff.limits.max_mint_grains
             )));
         }
         if check_cap && self.config.max_active_unpaid_mint_quotes > 0 {
@@ -643,7 +654,7 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             }
         }
         if check_cap {
-            if let Some(max_total) = self.config.limits.max_total_deposits_grains {
+            if let Some(max_total) = eff.limits.max_total_deposits_grains {
                 let outstanding_ecash = state
                     .total_minted_grains
                     .saturating_sub(state.total_confirmed_melted_grains)
@@ -672,11 +683,12 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         check_cap: bool,
     ) -> FedResult<(u8, Hash32, u64)> {
         let (addr_ver, addr_hash) = parse_bech32m_for_network(&req.address, self.config.network)?;
-        let min_melt = self.config.limits.min_melt_grains.max(DUST_FLOOR);
-        if req.amount_grains < min_melt || req.amount_grains > self.config.limits.max_melt_grains {
+        let eff = self.config.effective_policy_at(state.epoch_timestamp);
+        let min_melt = eff.limits.min_melt_grains.max(DUST_FLOOR);
+        if req.amount_grains < min_melt || req.amount_grains > eff.limits.max_melt_grains {
             return Err(FedError::InvalidRequest(format!(
                 "melt amount {} outside bounds {min_melt}..={}",
-                req.amount_grains, self.config.limits.max_melt_grains
+                req.amount_grains, eff.limits.max_melt_grains
             )));
         }
         if check_cap && self.config.max_active_unpaid_melt_quotes > 0 {

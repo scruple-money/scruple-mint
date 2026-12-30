@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+- **Zero-Downtime Scheduled Policy Updates (`scruple-mint-fed`, `scruple-mint-api`):**
+  - Added `scheduled_policy_updates` in `federation.json` and the `scruple-mint schedule-policy` CLI (`--at <YYYY-MM-DDTHH:MM:SSZ | UNIX>`, `--hot-cap`, `--max-total-deposits` / `--clear-max-total-deposits`, `--hourly-limit`, `--daily-limit`, `--refill-threshold`, `--min-mint`/`--max-mint`, `--min-melt`/`--max-melt`, `--enable-sha256-htlc`/`--disable-sha256-htlc`, `--list`, `--remove-at`, `--clear`, `--dry-run`) so multi-timezone operators can stage limit/feature changes asynchronously and have all guardians activate them atomically on the exact BFT consensus clock (`state.epoch_timestamp >= activate_at_unix`) with zero downtime, identical `federation_id`, updated `policy_fingerprint`, and deterministic BFT log catch-up replay.
+
 ## [0.2.0] - 2026-12-27
 
 First official GPG-verified release of `scruple-mint`, shipping lockstep `0.2.0` versions across all six Rust workspace crates (`scruple-cash-core`, `scruple-cash-zk`, `scruple-mint-fed`, `scruple-mint-api`, `scruple-cash-wallet`, `scruple-cash-ffi`) and the Kotlin/Android SDK (`money.scruple:scruple-cash-{core,android}:0.2.0`), with attested Linux `x86_64` and `aarch64` server packages (`.tar.gz` and `.deb`).
