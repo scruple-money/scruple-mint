@@ -1293,13 +1293,43 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         } else {
             FedStorage::write_epoch(&wtx, &hdr)?;
         }
+        let prev_ts = guard.clock.epoch_timestamp;
+        let prev_eff = self.config.effective_policy_at(prev_ts);
+        let next_eff = self.config.effective_policy_at(state.epoch_timestamp);
+        let next_signer = if guard.hot_signer.policy != next_eff.hot_signer_policy {
+            let mut s = guard.hot_signer.clone();
+            s.policy = next_eff.hot_signer_policy.clone();
+            Some(s)
+        } else {
+            None
+        };
+
         FedStorage::write_bft_log_entry_in_wtx(&wtx, log_entry)?;
         FedStorage::write_bft_replica_state_in_wtx(&wtx, replica)?;
-        FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        FedStorage::write_hot_signer_in_wtx(
+            &wtx,
+            next_signer.as_ref().unwrap_or(&guard.hot_signer),
+        )?;
         FedStorage::write_fed_state(&wtx, state)?;
         commit_wtx(wtx)?;
 
+        // Update in-memory hot-signer policy and consensus clock ONLY after `commit_wtx` succeeds.
+        if let Some(s) = next_signer {
+            guard.hot_signer = s;
+        }
         guard.clock.epoch_timestamp = state.epoch_timestamp;
+        if prev_eff != next_eff {
+            eprintln!(
+                "[scruple-mint] scheduled policy activated at BFT epoch_timestamp={}: hot_cap={} hourly={} daily={} refill={} max_total={:?} enable_sha256_htlc={}",
+                state.epoch_timestamp,
+                next_eff.hot_signer_policy.hot_pool_cap_grains,
+                next_eff.hot_signer_policy.hot_hourly_rate_limit_grains,
+                next_eff.hot_signer_policy.hot_daily_rate_limit_grains,
+                next_eff.hot_signer_policy.hot_refill_threshold_grains,
+                next_eff.limits.max_total_deposits_grains,
+                next_eff.enable_sha256_htlc,
+            );
+        }
         Ok(())
     }
 
@@ -3393,25 +3423,8 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
             BftAction::AdvanceClock {
                 epoch_timestamp, ..
             } => {
-                let prev_eff = self.config.effective_policy_at(state.epoch_timestamp);
-                let next_eff = self.config.effective_policy_at(*epoch_timestamp);
                 state.epoch_id += 1;
                 state.epoch_timestamp = *epoch_timestamp;
-                guard.clock.epoch_timestamp = *epoch_timestamp;
-                if guard.hot_signer.policy != next_eff.hot_signer_policy {
-                    guard.hot_signer.policy = next_eff.hot_signer_policy.clone();
-                }
-                if prev_eff != next_eff {
-                    eprintln!(
-                        "[scruple-mint] scheduled policy activated at BFT epoch_timestamp={epoch_timestamp}: hot_cap={} hourly={} daily={} refill={} max_total={:?} enable_sha256_htlc={}",
-                        next_eff.hot_signer_policy.hot_pool_cap_grains,
-                        next_eff.hot_signer_policy.hot_hourly_rate_limit_grains,
-                        next_eff.hot_signer_policy.hot_daily_rate_limit_grains,
-                        next_eff.hot_signer_policy.hot_refill_threshold_grains,
-                        next_eff.limits.max_total_deposits_grains,
-                        next_eff.enable_sha256_htlc,
-                    );
-                }
                 FedStorage::expire_unpaid_deposits_in_wtx(wtx, *epoch_timestamp)?;
                 FedStorage::expire_unpaid_melts_in_wtx(wtx, *epoch_timestamp)?;
                 ok_active(

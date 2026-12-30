@@ -1122,8 +1122,10 @@ pub struct PolicyOverrides {
     pub enable_sha256_htlc: Option<bool>,
 }
 
-/// Minimum safety margin (seconds) before an upcoming activation time during which removing a
-/// scheduled policy entry requires `--force` (prevents racing an active cutover or breaking replay).
+/// Minimum local-host wall-clock safety margin (seconds) before an upcoming activation time during
+/// which removing a scheduled policy entry requires `--force`. Because `schedule-policy`
+/// intentionally avoids opening `federation.redb` while `serve` holds the lock, this safety guard
+/// compares against the operator host's UTC wall clock (assuming NTP sync).
 const REMOVE_SCHEDULED_SAFETY_MARGIN_SECS: u64 = 600;
 
 /// Human-readable view of one scheduled policy update and the cumulative effective policy once it
@@ -1153,6 +1155,7 @@ pub struct SchedulePolicyOutput {
     pub federation_id: String,
     pub policy_fingerprint: String,
     pub config_path: PathBuf,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
     pub base_limits: MintLimits,
     pub base_hot_signer_policy: HotSignerPolicy,
@@ -1392,7 +1395,7 @@ pub fn inspect_scheduled_policies_dir(
             )));
         }
     }
-    build_schedule_policy_output(data_dir, &file_cfg, true)
+    build_schedule_policy_output(data_dir, &file_cfg, false)
 }
 
 /// Add (or with `replace = true`, overwrite) a scheduled policy update inside
@@ -1466,11 +1469,17 @@ pub fn schedule_policy_update_dir(
     Ok(output)
 }
 
-/// Remove one scheduled policy update (`activate_at_unix = Some(ts)`) or all scheduled updates
-/// (`activate_at_unix = None`) from `<data-dir>/federation.json` atomically.
+/// Remove one scheduled policy update (`activate_at_unix = Some(ts)`) or clear pending future
+/// scheduled updates (`activate_at_unix = None`) from `<data-dir>/federation.json` atomically.
 ///
-/// Refuses to remove entries that are already active or within 10 minutes of activating unless
-/// `force = true`, because removing an active entry reverts live limits and can break BFT replay.
+/// Safety guard (evaluated against the local host's UTC wall clock with a 10-minute margin so
+/// `federation.redb` does not need to be opened while `serve` is running; assumes NTP sync):
+/// - For `Some(ts)`: refuses to remove an entry whose `activate_at_unix <= local_now + 600s`
+///   unless `force = true`, because removing an already-activated entry reverts limits and can
+///   break BFT log catch-up replay.
+/// - For `None`: when `force = false`, removes only pending future entries (`> local_now + 600s`)
+///   while preserving activated/imminent entries so `--clear` stays safe after past cutovers.
+///   When `force = true`, clears every entry including activated/imminent ones.
 pub fn remove_scheduled_policy_dir(
     data_dir: &Path,
     expected_network: Option<Network>,
@@ -1502,27 +1511,22 @@ pub fn remove_scheduled_policy_dir(
                 })?;
             if !force && ts <= cutoff {
                 return Err(FedError::PolicyViolation(format!(
-                    "refusing to remove scheduled policy update at {ts} ({}) because it is already active or activating within {REMOVE_SCHEDULED_SAFETY_MARGIN_SECS}s; removing an active entry reverts limits and can break BFT log replay (pass --force only if you are sure it has not activated)",
+                    "refusing to remove scheduled policy update at {ts} ({}) because it is already active or within {REMOVE_SCHEDULED_SAFETY_MARGIN_SECS}s of local host UTC wall clock; removing an active entry reverts limits and can break BFT log replay (pass --force only if you are sure it has not activated)",
                     format_unix_utc(ts),
                 )));
             }
             file_cfg.scheduled_policy_updates.remove(pos);
         }
         None => {
-            if !force {
-                if let Some(active) = file_cfg
+            if force {
+                file_cfg.scheduled_policy_updates.clear();
+            } else {
+                // Retain activated or imminent entries (<= local wall clock + margin) so clearing
+                // newly staged future schedules never reverts past cutovers or breaks BFT replay.
+                file_cfg
                     .scheduled_policy_updates
-                    .iter()
-                    .find(|u| u.activate_at_unix <= cutoff)
-                {
-                    return Err(FedError::PolicyViolation(format!(
-                        "refusing to clear scheduled_policy_updates because entry at {} ({}) is already active or activating within {REMOVE_SCHEDULED_SAFETY_MARGIN_SECS}s; remove only future entries with --remove-at (or pass --force)",
-                        active.activate_at_unix,
-                        format_unix_utc(active.activate_at_unix),
-                    )));
-                }
+                    .retain(|u| u.activate_at_unix <= cutoff);
             }
-            file_cfg.scheduled_policy_updates.clear();
         }
     }
 
@@ -1877,14 +1881,15 @@ mod tests {
         )
         .unwrap();
         assert!(dry.dry_run);
+        assert!(serde_json::to_string(&dry)
+            .unwrap()
+            .contains("\"dry_run\":true"));
         assert_eq!(dry.federation_id, init_out.federation_id);
         assert_ne!(dry.policy_fingerprint, fp_before);
-        assert!(
-            inspect_scheduled_policies_dir(dir.path(), Some(Network::Devnet))
-                .unwrap()
-                .scheduled_policy_updates
-                .is_empty()
-        );
+        let listed = inspect_scheduled_policies_dir(dir.path(), Some(Network::Devnet)).unwrap();
+        assert!(!listed.dry_run);
+        assert!(!serde_json::to_string(&listed).unwrap().contains("dry_run"));
+        assert!(listed.scheduled_policy_updates.is_empty());
 
         // 3. Real write succeeds while redb is locked and matches dry-run fingerprint.
         let written = schedule_policy_update_dir(
@@ -1948,7 +1953,8 @@ mod tests {
         assert!(cleared.scheduled_policy_updates.is_empty());
         assert_eq!(cleared.policy_fingerprint, fp_before);
 
-        // 6. Removing an active/imminent entry is refused unless force = true.
+        // 6. Removing an active/imminent entry with --remove-at is refused unless force = true,
+        //    while `--clear` without force removes ONLY future entries and preserves activated ones!
         let _ = schedule_policy_update_dir(
             dir.path(),
             Some(Network::Devnet),
@@ -1970,6 +1976,35 @@ mod tests {
             false,
         )
         .unwrap();
+        let _ = schedule_policy_update_dir(
+            dir.path(),
+            Some(Network::Devnet),
+            ScheduledPolicyUpdate {
+                activate_at_unix: t_future,
+                hot_pool_cap_grains: Some(200_000_000_000),
+                hot_refill_threshold_grains: None,
+                hot_hourly_rate_limit_grains: None,
+                hot_daily_rate_limit_grains: None,
+                min_mint_grains: None,
+                max_mint_grains: None,
+                min_melt_grains: None,
+                max_melt_grains: None,
+                max_total_deposits_grains: None,
+                enable_sha256_htlc: None,
+            },
+            false,
+            false,
+            false,
+        )
+        .unwrap();
+        assert_eq!(
+            inspect_scheduled_policies_dir(dir.path(), Some(Network::Devnet))
+                .unwrap()
+                .scheduled_policy_updates
+                .len(),
+            2
+        );
+        // `--remove-at <past>` refused without force.
         assert!(remove_scheduled_policy_dir(
             dir.path(),
             Some(Network::Devnet),
@@ -1978,14 +2013,24 @@ mod tests {
             false,
         )
         .is_err());
-        assert!(remove_scheduled_policy_dir(
-            dir.path(),
-            Some(Network::Devnet),
-            Some(t_past),
-            true,
-            false,
-        )
-        .is_ok());
+        // `--clear` (force=false) drops ONLY the future entry and preserves the activated entry.
+        let after_clear =
+            remove_scheduled_policy_dir(dir.path(), Some(Network::Devnet), None, false, false)
+                .unwrap();
+        assert_eq!(after_clear.scheduled_policy_updates.len(), 1);
+        assert_eq!(
+            after_clear.scheduled_policy_updates[0].activate_at_unix,
+            t_past
+        );
+        assert!(!after_clear.dry_run);
+        assert!(!serde_json::to_string(&after_clear)
+            .unwrap()
+            .contains("dry_run"));
+        // `--clear --force` removes even the activated entry.
+        let after_force_clear =
+            remove_scheduled_policy_dir(dir.path(), Some(Network::Devnet), None, true, false)
+                .unwrap();
+        assert!(after_force_clear.scheduled_policy_updates.is_empty());
 
         drop(live_engine);
     }

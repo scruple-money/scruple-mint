@@ -295,7 +295,9 @@ To raise federation limits (`--hot-cap`, `--max-total-deposits`, `--hourly-limit
 ./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 \
   schedule-policy --list
 
-# Remove a future unactivated entry before cutover if plans change:
+# Remove a future unactivated entry before cutover if plans change (or `--clear` to drop all
+# pending future entries while preserving already-activated entries; safety guard checks local
+# host UTC wall clock with a 10-minute margin so `federation.redb` stays untouched, assuming NTP):
 ./target/release/scruple-mint --network mainnet --data-dir /var/lib/scruple-mint/g1 \
   schedule-policy --remove-at "2027-01-02T18:00:00Z"
 ```

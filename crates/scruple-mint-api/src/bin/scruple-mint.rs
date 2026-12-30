@@ -348,10 +348,12 @@ enum Commands {
         /// Remove a pending scheduled policy update at this UTC time (`YYYY-MM-DDTHH:MM:SSZ` or Unix seconds).
         #[arg(long, conflicts_with = "clear")]
         remove_at: Option<String>,
-        /// Remove all pending future scheduled policy updates.
+        /// Remove all pending future scheduled policy updates (> local host UTC clock + 10m;
+        /// preserves already-activated/imminent entries unless `--force` is passed).
         #[arg(long, default_value_t = false)]
         clear: bool,
-        /// Allow scheduling a past timestamp or removing an active/imminent entry (expert use only).
+        /// Allow scheduling a past timestamp or removing active/imminent entries based on local
+        /// host UTC wall clock (expert use only; removing active entries can break BFT replay).
         #[arg(long, default_value_t = false)]
         force: bool,
         /// Validate and print the resulting schedule and `policy_fingerprint` without modifying `federation.json`.
@@ -1171,10 +1173,18 @@ async fn run(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())?;
                 print_json(&out)?;
                 if !*dry_run {
-                    eprintln!(
-                        "Cleared scheduled policy updates in {}. Restart `scruple-mint` to load the updated config.",
-                        out.config_path.display(),
-                    );
+                    if out.scheduled_policy_updates.is_empty() {
+                        eprintln!(
+                            "Cleared scheduled policy updates in {}. Restart `scruple-mint` to load the updated config.",
+                            out.config_path.display(),
+                        );
+                    } else {
+                        eprintln!(
+                            "Cleared pending future scheduled policy updates in {} (preserved {} active/imminent entry/entries for BFT replay). Restart `scruple-mint` to load the updated config.",
+                            out.config_path.display(),
+                            out.scheduled_policy_updates.len(),
+                        );
+                    }
                 }
                 return Ok(());
             }

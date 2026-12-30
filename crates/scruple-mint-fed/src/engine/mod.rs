@@ -1139,23 +1139,31 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
     /// (`max(prev, median(votes))`, clamped by `max_clock_step_secs`).
     pub fn advance_consensus_clock(&self, guardian_timestamps: &[u64]) -> FedResult<u64> {
         let mut guard = self.inner.lock().unwrap();
-        let next_ts = guard
-            .clock
-            .advance(guardian_timestamps, self.config.threshold)?;
+        let mut next_clock = guard.clock;
+        let next_ts = next_clock.advance(guardian_timestamps, self.config.threshold)?;
         let mut state = self.load_state()?;
         let prev_eff = self.config.effective_policy_at(state.epoch_timestamp);
         let next_eff = self.config.effective_policy_at(next_ts);
         let signer_changed = guard.hot_signer.policy != next_eff.hot_signer_policy;
-        if signer_changed {
-            guard.hot_signer.policy = next_eff.hot_signer_policy.clone();
-        }
+        let next_signer = if signer_changed {
+            let mut s = guard.hot_signer.clone();
+            s.policy = next_eff.hot_signer_policy.clone();
+            Some(s)
+        } else {
+            None
+        };
         state.epoch_timestamp = next_ts;
         let wtx = self.storage.begin_write()?;
-        if signer_changed {
-            FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        if let Some(ref s) = next_signer {
+            FedStorage::write_hot_signer_in_wtx(&wtx, s)?;
         }
         FedStorage::write_fed_state(&wtx, &state)?;
         commit_wtx(wtx)?;
+        // Mutate in-memory clock and hot-signer policy ONLY after the redb write commits.
+        guard.clock = next_clock;
+        if let Some(s) = next_signer {
+            guard.hot_signer = s;
+        }
         if prev_eff != next_eff {
             eprintln!(
                 "[scruple-mint] scheduled policy activated at consensus epoch_timestamp={next_ts}: hot_cap={} hourly={} daily={} refill={} max_total={:?} enable_sha256_htlc={}",
@@ -1177,17 +1185,24 @@ impl<R: ScrupleL1Rpc, V: StarkVerifier> FederationEngine<R, V> {
         let next_ts = timestamp_unix.max(state.epoch_timestamp);
         let next_eff = self.config.effective_policy_at(next_ts);
         let signer_changed = guard.hot_signer.policy != next_eff.hot_signer_policy;
-        if signer_changed {
-            guard.hot_signer.policy = next_eff.hot_signer_policy;
-        }
-        guard.clock.epoch_timestamp = next_ts;
+        let next_signer = if signer_changed {
+            let mut s = guard.hot_signer.clone();
+            s.policy = next_eff.hot_signer_policy;
+            Some(s)
+        } else {
+            None
+        };
         state.epoch_timestamp = next_ts;
         let wtx = self.storage.begin_write()?;
-        if signer_changed {
-            FedStorage::write_hot_signer_in_wtx(&wtx, &guard.hot_signer)?;
+        if let Some(ref s) = next_signer {
+            FedStorage::write_hot_signer_in_wtx(&wtx, s)?;
         }
         FedStorage::write_fed_state(&wtx, &state)?;
         commit_wtx(wtx)?;
+        guard.clock.epoch_timestamp = next_ts;
+        if let Some(s) = next_signer {
+            guard.hot_signer = s;
+        }
         Ok(next_ts)
     }
 
