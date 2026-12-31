@@ -24,9 +24,9 @@ Embed [`scruple-cash-wallet`](../crates/scruple-cash-wallet) directly in Rust ap
 Add to your `Cargo.toml` (pinning to an official GPG-signed release tag):
 ```toml
 [dependencies]
-scruple-cash-core = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
-scruple-cash-zk = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
-scruple-cash-wallet = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+scruple-cash-core = { version = "0.2.1", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.1" }
+scruple-cash-zk = { version = "0.2.1", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.1" }
+scruple-cash-wallet = { version = "0.2.1", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.1" }
 tokio = { version = "1", features = ["rt-multi-thread", "macros"] }
 ```
 

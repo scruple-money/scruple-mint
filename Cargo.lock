@@ -1453,7 +1453,7 @@ dependencies = [
 
 [[package]]
 name = "scruple-cash-core"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "bip39",
@@ -1473,7 +1473,7 @@ dependencies = [
 
 [[package]]
 name = "scruple-cash-ffi"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "hex",
  "scruple-cash-core",
@@ -1488,7 +1488,7 @@ dependencies = [
 
 [[package]]
 name = "scruple-cash-wallet"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "argon2",
  "base64 0.22.1",
@@ -1514,7 +1514,7 @@ dependencies = [
 
 [[package]]
 name = "scruple-cash-zk"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "blake3",
  "rayon",
@@ -1528,7 +1528,7 @@ dependencies = [
 
 [[package]]
 name = "scruple-mint-api"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -1551,7 +1551,7 @@ dependencies = [
 
 [[package]]
 name = "scruple-mint-fed"
-version = "0.2.0"
+version = "0.2.1"
 dependencies = [
  "base64 0.22.1",
  "blake3",

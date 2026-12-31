@@ -10,7 +10,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.2.0"
+version = "0.2.1"
 edition = "2021"
 rust-version = "1.98"
 authors = ["Scruple Developers"]
@@ -44,8 +44,8 @@ uniffi = { version = "=0.29.5", features = ["tokio"] }
 winter-prover = { version = "=0.13.1", features = ["concurrent"] }
 winterfell = { version = "=0.13.1", features = ["concurrent"] }
 zeroize = { version = "1", features = ["derive"] }
-scruple-cash-core = { version = "0.2.0", path = "crates/scruple-cash-core" }
-scruple-cash-zk = { version = "0.2.0", path = "crates/scruple-cash-zk" }
-scruple-mint-fed = { version = "0.2.0", path = "crates/scruple-mint-fed" }
-scruple-mint-api = { version = "0.2.0", path = "crates/scruple-mint-api" }
-scruple-cash-wallet = { version = "0.2.0", path = "crates/scruple-cash-wallet" }
+scruple-cash-core = { version = "0.2.1", path = "crates/scruple-cash-core" }
+scruple-cash-zk = { version = "0.2.1", path = "crates/scruple-cash-zk" }
+scruple-mint-fed = { version = "0.2.1", path = "crates/scruple-mint-fed" }
+scruple-mint-api = { version = "0.2.1", path = "crates/scruple-mint-api" }
+scruple-cash-wallet = { version = "0.2.1", path = "crates/scruple-cash-wallet" }

@@ -89,8 +89,8 @@ Check out and verify the official signed release tag (ensuring Cargo builds `--l
 ```bash
 git clone https://github.com/scruple-money/scruple-mint.git
 cd scruple-mint
-git checkout v0.2.0
-git tag -v v0.2.0  # Expected fingerprint: 5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A
+git checkout v0.2.1
+git tag -v v0.2.1  # Expected fingerprint: 5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A
 ```
 
 From the `scruple-mint` repository root:
@@ -128,7 +128,7 @@ In your Android app's `settings.gradle.kts`, add `mavenLocal()`, then in `app/bu
 
 ```kotlin
 dependencies {
-    implementation("money.scruple:scruple-cash-android:0.2.0")
+    implementation("money.scruple:scruple-cash-android:0.2.1")
 }
 ```
 

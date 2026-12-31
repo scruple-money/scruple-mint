@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.2.1] - 2026-12-30
+
 ### Added
-- **Zero-Downtime Scheduled Policy Updates (`scruple-mint-fed`, `scruple-mint-api`):**
-  - Added `scheduled_policy_updates` in `federation.json` and the `scruple-mint schedule-policy` CLI (`--at <YYYY-MM-DDTHH:MM:SSZ | UNIX>`, `--hot-cap`, `--max-total-deposits` / `--clear-max-total-deposits`, `--hourly-limit`, `--daily-limit`, `--refill-threshold`, `--min-mint`/`--max-mint`, `--min-melt`/`--max-melt`, `--enable-sha256-htlc`/`--disable-sha256-htlc`, `--list`, `--remove-at`, `--clear`, `--dry-run`) so multi-timezone operators can stage limit/feature changes asynchronously and have all guardians activate them atomically on the exact BFT consensus clock (`state.epoch_timestamp >= activate_at_unix`) with zero downtime, identical `federation_id`, updated `policy_fingerprint`, and deterministic BFT log catch-up replay.
+- **Zero-Downtime Scheduled Policy Updates (`scruple-mint-fed`, `scruple-mint-api`, PR #44):**
+  - Added `scheduled_policy_updates` in `federation.json` and the `scruple-mint schedule-policy` CLI (`--at <YYYY-MM-DDTHH:MM:SSZ | UNIX>`, `--hot-cap`, `--max-total-deposits` / `--clear-max-total-deposits`, `--hourly-limit`, `--daily-limit`, `--refill-threshold`, `--min-mint`/`--max-mint`, `--min-melt`/`--max-melt`, `--enable-sha256-htlc`/`--disable-sha256-htlc`, `--list`, `--remove-at`, `--clear`, `--replace`, `--dry-run`) so multi-timezone operators can stage limit and feature-flag changes asynchronously and have all guardians activate them atomically on the exact BFT consensus clock (`state.epoch_timestamp >= activate_at_unix`) with zero downtime, identical `federation_id`, committed `policy_fingerprint`, proactive idle-mint `AdvanceClock` activation, and deterministic BFT log catch-up replay.
 
 ## [0.2.0] - 2026-12-27
 
@@ -38,5 +40,6 @@ First official GPG-verified release of `scruple-mint`, shipping lockstep `0.2.0`
 - **Legacy Pre-SIP-0003 Wallet Slot Confirmation (#43):** Defaulted missing `subseed_allocation_confirmed` on pre-SIP-0003 `wallet.json` files to `false` and always serialize `true` explicitly for fresh `Wallet::init` wallets, preventing previously imported multi-device wallets from handing out colliding slot `1` sub-seeds without one-time confirmation.
 - **Four Rounds of Pre-Mainnet & Adversarial Pen-Test Hardening:** Remediated findings across Rounds 1–4 including SQIsign mint-quote owner authentication (`scruple-ecash-mint-claim-v1`), distributed melt batch dispatch, smart hot-pool UTXO selection & relay fees, BFT determinism, `--force` key preservation, and wallet lock/overwrite guards (PR #1–#5, #8, #20, #22–#23, #27–#29, #31–#33).
 
-[Unreleased]: https://github.com/scruple-money/scruple-mint/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/scruple-money/scruple-mint/compare/v0.2.1...HEAD
+[0.2.1]: https://github.com/scruple-money/scruple-mint/compare/v0.2.0...v0.2.1
 [0.2.0]: https://github.com/scruple-money/scruple-mint/releases/tag/v0.2.0

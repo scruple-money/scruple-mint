@@ -103,7 +103,7 @@ Official Linux server builds (`.tar.gz` and `.deb` packages containing `scruple-
 
 ```bash
 sha256sum --ignore-missing -c SHA256SUMS.txt
-gh attestation verify scruple-mint-v0.2.0-*.tar.gz --repo scruple-money/scruple-mint
+gh attestation verify scruple-mint-v0.2.1-*.tar.gz --repo scruple-money/scruple-mint
 # Expected GPG fingerprint: 5D25 3CCE 56A9 C4D7 71F0 7181 017B 5EE0 BF31 899A
 gpg --verify SHA256SUMS.txt.asc SHA256SUMS.txt
 ```
@@ -116,16 +116,16 @@ cargo build --workspace --release --locked
 
 ### Pinning the Rust & Kotlin SDKs
 
-All six Rust workspace crates and the Kotlin/Android SDK (`sdk/kotlin`) are versioned in lockstep with each GPG-signed Git release tag (e.g., `v0.2.0`):
+All six Rust workspace crates and the Kotlin/Android SDK (`sdk/kotlin`) are versioned in lockstep with each GPG-signed Git release tag (e.g., `v0.2.1`):
 
 ```toml
 # Cargo.toml
-scruple-cash-core   = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
-scruple-cash-zk     = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
-scruple-cash-wallet = { version = "0.2.0", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.0" }
+scruple-cash-core   = { version = "0.2.1", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.1" }
+scruple-cash-zk     = { version = "0.2.1", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.1" }
+scruple-cash-wallet = { version = "0.2.1", git = "https://github.com/scruple-money/scruple-mint.git", tag = "v0.2.1" }
 ```
 
-For Android/JVM apps (`money.scruple:scruple-cash-{core,android}:0.2.0`), check out the signed `v0.2.0` tag and follow [`sdk/kotlin/README.md`](sdk/kotlin/README.md).
+For Android/JVM apps (`money.scruple:scruple-cash-{core,android}:0.2.1`), check out the signed `v0.2.1` tag and follow [`sdk/kotlin/README.md`](sdk/kotlin/README.md).
 
 ### 1. Local Devnet (`dxsl1...`, L1 RPC default `127.0.0.1:18332`)
 
